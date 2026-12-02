@@ -1,0 +1,239 @@
+package api
+
+import (
+	"context"
+	"net/http"
+
+	"github.com/danielgtaylor/huma/v2"
+
+	"github.com/powerstomp/sovlseek/internal/config"
+)
+
+type healthOutput struct {
+	Body struct {
+		Status string `json:"status"`
+	}
+}
+
+type statusOutput struct {
+	Body StatusSnapshot
+}
+
+type configOutput struct {
+	Body ConfigView
+}
+
+type updateConfigInput struct {
+	Body ConfigUpdateRequest
+}
+
+type sharesOutput struct {
+	Body SharesSummary
+}
+
+type rescanSharesInput struct {
+	Body struct {
+		Force bool `json:"force,omitempty"`
+	}
+}
+
+func registerSystemRoutes(api huma.API, deps Dependencies) {
+	huma.Register(api, huma.Operation{
+		OperationID: "healthz",
+		Method:      http.MethodGet,
+		Path:        "/healthz",
+		Summary:     "Daemon liveness probe",
+		Tags:        []string{"System"},
+	}, func(_ context.Context, _ *struct{}) (*healthOutput, error) {
+		out := &healthOutput{}
+		out.Body.Status = "ok"
+		return out, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "get-status",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/status",
+		Summary:     "Get daemon connection, share, and transfer status",
+		Tags:        []string{"System"},
+	}, func(ctx context.Context, _ *struct{}) (*statusOutput, error) {
+		var st StatusSnapshot
+		if deps.Conn != nil {
+			st = deps.Conn.Status(ctx)
+		} else {
+			st = StatusSnapshot{State: "disconnected"}
+		}
+		if deps.Shares != nil && st.SharesCount == 0 {
+			sh := deps.Shares.Summary(ctx)
+			st.SharesCount = sh.FileCount
+			st.SharesScanning = sh.Scanning
+		}
+		if deps.Transfers != nil {
+			dls := deps.Transfers.ListDownloads()
+			uls := deps.Transfers.ListUploads()
+			var activeDL, activeUL int
+			var dlBps, ulBps uint64
+			for _, d := range dls {
+				if d.StateName == "transferring" || d.StateName == "awaiting_file_conn" || d.StateName == "requesting" || d.StateName == "queued" || d.StateName == "remote_queued" {
+					activeDL++
+				}
+				dlBps += d.SpeedBps
+			}
+			for _, u := range uls {
+				if u.StateName == "transferring" || u.StateName == "awaiting_file_conn" || u.StateName == "queued" {
+					activeUL++
+				}
+				ulBps += u.SpeedBps
+			}
+			st.ActiveDownloads = activeDL
+			st.ActiveUploads = activeUL
+			st.DownloadBps = dlBps
+			st.UploadBps = ulBps
+		}
+		return &statusOutput{Body: st}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "connect",
+		Method:      http.MethodPost,
+		Path:        "/api/v1/connection/connect",
+		Summary:     "Connect to the Soulseek server",
+		Tags:        []string{"System"},
+	}, func(ctx context.Context, _ *struct{}) (*statusMessageOutput, error) {
+		if deps.Conn == nil {
+			return nil, mapErr(ErrUnavailable)
+		}
+		if err := deps.Conn.Connect(ctx); err != nil {
+			return nil, mapErr(err)
+		}
+		return okStatus(), nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "disconnect",
+		Method:      http.MethodPost,
+		Path:        "/api/v1/connection/disconnect",
+		Summary:     "Disconnect from the Soulseek server",
+		Tags:        []string{"System"},
+	}, func(ctx context.Context, _ *struct{}) (*statusMessageOutput, error) {
+		if deps.Conn == nil {
+			return nil, mapErr(ErrUnavailable)
+		}
+		if err := deps.Conn.Disconnect(ctx); err != nil {
+			return nil, mapErr(err)
+		}
+		return okStatus(), nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "get-config",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/config",
+		Summary:     "Get daemon configuration (password redacted)",
+		Tags:        []string{"Config"},
+	}, func(ctx context.Context, _ *struct{}) (*configOutput, error) {
+		if deps.Config == nil {
+			return nil, mapErr(ErrUnavailable)
+		}
+		cfg, err := deps.Config.Get(ctx)
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		return &configOutput{Body: redactConfig(cfg)}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "update-config",
+		Method:      http.MethodPut,
+		Path:        "/api/v1/config",
+		Summary:     "Validate, save, and apply daemon configuration",
+		Tags:        []string{"Config"},
+	}, func(ctx context.Context, in *updateConfigInput) (*configOutput, error) {
+		if deps.Config == nil {
+			return nil, mapErr(ErrUnavailable)
+		}
+		cfg, err := deps.Config.Update(ctx, in.Body)
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		return &configOutput{Body: redactConfig(cfg)}, nil
+	})
+}
+
+func registerShareRoutes(api huma.API, deps Dependencies) {
+	huma.Register(api, huma.Operation{
+		OperationID: "list-shares",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/shares",
+		Summary:     "List configured share roots and catalog summary",
+		Tags:        []string{"Shares"},
+	}, func(ctx context.Context, _ *struct{}) (*sharesOutput, error) {
+		if deps.Shares == nil {
+			return nil, mapErr(ErrUnavailable)
+		}
+		summary := deps.Shares.Summary(ctx)
+		if summary.Roots == nil {
+			summary.Roots = []config.ShareDir{}
+		}
+		return &sharesOutput{Body: summary}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "rescan-shares",
+		Method:      http.MethodPost,
+		Path:        "/api/v1/shares/rescan",
+		Summary:     "Trigger a local share catalog rescan",
+		Tags:        []string{"Shares"},
+	}, func(ctx context.Context, in *rescanSharesInput) (*statusMessageOutput, error) {
+		if deps.Shares == nil {
+			return nil, mapErr(ErrUnavailable)
+		}
+		if err := deps.Shares.Rescan(ctx, in.Body.Force); err != nil {
+			return nil, mapErr(err)
+		}
+		return okStatus(), nil
+	})
+}
+
+func redactConfig(cfg config.Config) ConfigView {
+	view := cfg.Clone()
+	hasPass := view.Password != ""
+	if view.Shares == nil {
+		view.Shares = []config.ShareDir{}
+	}
+	if view.ShareFilters == nil {
+		view.ShareFilters = []string{}
+	}
+	return ConfigView{
+		ServerAddr:           view.ServerAddr,
+		Username:             view.Username,
+		Password:             "",
+		PasswordSet:          hasPass,
+		ListenPort:           view.ListenPort,
+		HTTPListenAddr:       view.HTTPListenAddr,
+		HTTPAuthToken:        view.HTTPAuthToken,
+		AllowedOrigins:       view.AllowedOrigins,
+		DataDir:              view.DataDir,
+		DownloadDir:          view.DownloadDir,
+		IncompleteDir:        view.IncompleteDir,
+		MaxSearchResults:     view.MaxSearchResults,
+		MinSearchChars:       view.MinSearchChars,
+		SearchEnabled:        view.SearchEnabled,
+		RevealBuddyShares:    view.RevealBuddyShares,
+		UploadSlots:          view.UploadSlots,
+		MaxDownloadSpeedKBps: view.MaxDownloadSpeedKBps,
+		MaxUploadSpeedKBps:   view.MaxUploadSpeedKBps,
+		MaxQueueSize:         view.MaxQueueSize,
+		MaxUserQueueFiles:    view.MaxUserQueueFiles,
+		PreferBuddies:        view.PreferBuddies,
+		BuddiesNoLimits:      view.BuddiesNoLimits,
+		UsernameSubfolders:   view.UsernameSubfolders,
+		RescanOnStartup:      view.RescanOnStartup,
+		AutoConnect:          view.AutoConnect,
+		AutoJoinRooms:        view.AutoJoinRooms,
+		UserInfoDescription:  view.UserInfoDescription,
+		UserInfoPicture:      view.UserInfoPicture,
+		ShareFilters:         view.ShareFilters,
+		Shares:               view.Shares,
+	}
+}

@@ -1,0 +1,962 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/powerstomp/sovlseek/internal/api"
+	"github.com/powerstomp/sovlseek/internal/browse"
+	"github.com/powerstomp/sovlseek/internal/config"
+	"github.com/powerstomp/sovlseek/internal/events"
+	"github.com/powerstomp/sovlseek/internal/search"
+	"github.com/powerstomp/sovlseek/internal/shares"
+	"github.com/powerstomp/sovlseek/internal/slsk"
+	"github.com/powerstomp/sovlseek/internal/store"
+	"github.com/powerstomp/sovlseek/internal/transfers"
+)
+
+func entriesToSharedFiles(entries []shares.FileEntry) []slsk.SharedFile {
+	out := make([]slsk.SharedFile, len(entries))
+	for i, e := range entries {
+		var attrs slsk.FileAttributes
+		if e.IsLossless() || e.BitDepth > 0 {
+			attrs.Length = e.Duration
+			attrs.SampleRate = e.SampleRate
+			attrs.BitDepth = uint32(e.BitDepth)
+			if e.Duration > 0 || e.SampleRate > 0 || e.BitDepth > 0 {
+				attrs.Present |= slsk.AttrPresentLength
+			}
+			if e.SampleRate > 0 {
+				attrs.Present |= slsk.AttrPresentSampleRate
+			}
+			if e.BitDepth > 0 {
+				attrs.Present |= slsk.AttrPresentBitDepth
+			}
+		} else {
+			attrs.Bitrate = e.Bitrate
+			attrs.Length = e.Duration
+			if e.IsVBR() {
+				attrs.VBR = 1
+			}
+			if e.Bitrate > 0 {
+				attrs.Present |= slsk.AttrPresentBitrate | slsk.AttrPresentVBR
+			}
+			if e.Duration > 0 || e.Bitrate > 0 {
+				attrs.Present |= slsk.AttrPresentLength
+			}
+		}
+		out[i] = slsk.SharedFile{
+			Code:  1,
+			Path:  e.VirtPath,
+			Size:  e.Size,
+			Attrs: attrs,
+		}
+	}
+	return out
+}
+
+func sharedFileToSearchFile(f slsk.SharedFile, isPrivate bool) search.ResponseFile {
+	return search.ResponseFile{
+		VirtPath:   f.Path,
+		Size:       f.Size,
+		Duration:   f.Attrs.Length,
+		Bitrate:    f.Attrs.Bitrate,
+		SampleRate: f.Attrs.SampleRate,
+		BitDepth:   uint8(f.Attrs.BitDepth),
+		IsVBR:      f.Attrs.VBR != 0,
+		IsPrivate:  isPrivate,
+	}
+}
+
+func shareFolderToBrowse(f slsk.ShareFolder, isPrivate bool) browse.Folder {
+	files := make([]browse.RemoteFile, len(f.Files))
+	for i, sf := range f.Files {
+		ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(sf.Path), "."))
+		files[i] = browse.RemoteFile{
+			Name:       sf.Path,
+			Ext:        ext,
+			Size:       sf.Size,
+			Duration:   sf.Attrs.Length,
+			Bitrate:    sf.Attrs.Bitrate,
+			SampleRate: sf.Attrs.SampleRate,
+			BitDepth:   uint8(sf.Attrs.BitDepth),
+			IsVBR:      sf.Attrs.VBR != 0,
+		}
+	}
+	return browse.Folder{
+		Path:      f.Path,
+		IsPrivate: isPrivate,
+		Files:     files,
+	}
+}
+
+type connService struct {
+	d *daemon
+}
+
+func (s connService) Status(_ context.Context) api.StatusSnapshot {
+	cfg := s.d.snapshotConfig()
+	s.d.netMu.Lock()
+	st := s.d.netState
+	errText := s.d.netErr
+	nm := s.d.netMgr
+	s.d.netMu.Unlock()
+
+	var lp uint16
+	if nm != nil {
+		lp = nm.ListenPort()
+	}
+	return api.StatusSnapshot{
+		State:      st.String(),
+		Online:     st == slsk.StateOnline,
+		Username:   cfg.Username,
+		ServerAddr: cfg.ServerAddr,
+		ListenPort: lp,
+		NeedSetup:  cfg.NeedSetup(),
+		Error:      errText,
+	}
+}
+
+func (s connService) Connect(ctx context.Context) error {
+	return s.d.connectNet(ctx)
+}
+
+func (s connService) Disconnect(_ context.Context) error {
+	return s.d.disconnectNet()
+}
+
+type configService struct {
+	d *daemon
+}
+
+func (s configService) Get(_ context.Context) (config.Config, error) {
+	return s.d.snapshotConfig(), nil
+}
+
+func (s configService) Update(ctx context.Context, req api.ConfigUpdateRequest) (config.Config, error) {
+	next := req.ToConfig().Clone()
+	s.d.cfgMu.RLock()
+	prev := s.d.cfg.Clone()
+	s.d.cfgMu.RUnlock()
+
+	if !req.ClearPassword && next.Password == "" {
+		next.Password = prev.Password
+	}
+	next.Normalize()
+	if err := next.Validate(); err != nil {
+		return config.Config{}, fmt.Errorf("%w: %w", api.ErrInvalidInput, err)
+	}
+	if s.d.cfgPath != "" {
+		if err := next.Save(s.d.cfgPath); err != nil {
+			return config.Config{}, err
+		}
+	}
+
+	s.d.cfgMu.Lock()
+	s.d.cfg = next.Clone()
+	s.d.cfgMu.Unlock()
+
+	s.d.transferMgr.UpdateConfig(transfersConfigFromApp(next))
+
+	if !slices.Equal(prev.Shares, next.Shares) || prev.RevealBuddyShares != next.RevealBuddyShares {
+		s.d.bgWG.Go(func() {
+			_ = s.d.rescanShares(context.Background(), false)
+		})
+	}
+	_ = ctx
+	return next, nil
+}
+
+type shareService struct {
+	d *daemon
+}
+
+func (s shareService) Summary(_ context.Context) api.SharesSummary {
+	cfg := s.d.snapshotConfig()
+	cat := s.d.sharesStore.Current()
+	s.d.sharesMu.Lock()
+	scanning := s.d.sharesScanning
+	lastScan := s.d.lastScanAt
+	s.d.sharesMu.Unlock()
+
+	var totalSize uint64
+	var fileCount int
+	if cat != nil {
+		fileCount = len(cat.Files)
+		for _, f := range cat.Files {
+			totalSize += f.Size
+		}
+	}
+	return api.SharesSummary{
+		Roots:      slices.Clone(cfg.Shares),
+		FileCount:  fileCount,
+		TotalSize:  totalSize,
+		Scanning:   scanning,
+		LastScanAt: lastScan,
+	}
+}
+
+func (s shareService) Rescan(ctx context.Context, force bool) error {
+	return s.d.rescanShares(ctx, force)
+}
+
+type searchService struct {
+	d *daemon
+}
+
+func searchModeName(m search.Mode) string {
+	switch m {
+	case search.ModeGlobal:
+		return "global"
+	case search.ModeRoom:
+		return "room"
+	case search.ModeBuddy:
+		return "buddy"
+	case search.ModeUser:
+		return "user"
+	case search.ModeWishlist:
+		return "wishlist"
+	default:
+		return "global"
+	}
+}
+
+func parseSearchMode(s string) search.Mode {
+	switch s {
+	case "room":
+		return search.ModeRoom
+	case "buddy":
+		return search.ModeBuddy
+	case "user":
+		return search.ModeUser
+	case "wishlist":
+		return search.ModeWishlist
+	default:
+		return search.ModeGlobal
+	}
+}
+
+func toSearchSessionDTO(sum search.SessionSummary) api.SearchSessionDTO {
+	return api.SearchSessionDTO{
+		ID:        sum.ID,
+		Token:     sum.Token,
+		Query:     sum.Query,
+		Mode:      searchModeName(sum.Mode),
+		Idle:      sum.Idle,
+		Revision:  sum.Revision,
+		HitCount:  sum.HitCount,
+		PeerCount: sum.PeerCount,
+		CreatedAt: sum.CreatedAt,
+		LastHitAt: sum.LastHitAt,
+	}
+}
+
+func (s searchService) ListSearches(_ context.Context) []api.SearchSessionDTO {
+	list := s.d.searchMgr.List()
+	out := make([]api.SearchSessionDTO, len(list))
+	for i, item := range list {
+		out[i] = toSearchSessionDTO(item)
+	}
+	return out
+}
+
+func (s searchService) GetSearch(_ context.Context, id string) (api.SearchSessionDTO, error) {
+	sess, ok := s.d.searchMgr.Get(id)
+	if !ok {
+		return api.SearchSessionDTO{}, api.ErrNotFound
+	}
+	return toSearchSessionDTO(sess.Summary()), nil
+}
+
+func (s searchService) StartSearch(ctx context.Context, req api.StartSearchRequest) (api.SearchSessionDTO, error) {
+	mode := parseSearchMode(req.Mode)
+	sess, err := s.d.searchMgr.StartSession(req.Query, mode)
+	if err != nil {
+		return api.SearchSessionDTO{}, fmt.Errorf("%w: %w", api.ErrInvalidInput, err)
+	}
+	_ = s.d.db.RecordSearchHistory(ctx, sess.Query, time.Now().UTC())
+
+	if nm := s.d.currentNet(); nm != nil && nm.State() == slsk.StateOnline {
+		var sendErr error
+		switch mode {
+		case search.ModeRoom:
+			sendErr = nm.SendServer(ctx, &slsk.RoomSearch{RoomName: req.Room, Token: sess.Token, SearchTerm: sess.Query})
+		case search.ModeUser:
+			sendErr = nm.SendServer(ctx, &slsk.UserSearch{Username: req.Username, Token: sess.Token, SearchTerm: sess.Query})
+		case search.ModeWishlist:
+			sendErr = nm.SendServer(ctx, &slsk.WishlistSearch{Token: sess.Token, SearchTerm: sess.Query})
+		default:
+			sendErr = nm.SendServer(ctx, &slsk.FileSearch{Token: sess.Token, SearchTerm: sess.Query})
+		}
+		if sendErr != nil {
+			s.d.log.Warn("send outbound search", "err", sendErr)
+		}
+	}
+
+	return toSearchSessionDTO(sess.Summary()), nil
+}
+
+func (s searchService) StopSearch(_ context.Context, id string) error {
+	sess, ok := s.d.searchMgr.Get(id)
+	if !ok {
+		return api.ErrNotFound
+	}
+	if nm := s.d.currentNet(); nm != nil {
+		nm.UnregisterSearchToken(sess.Token)
+	}
+	s.d.searchMgr.Remove(id)
+	return nil
+}
+
+func (s searchService) Results(_ context.Context, id string, q api.SearchResultsQuery) (api.SearchResultsPage, error) {
+	sess, ok := s.d.searchMgr.Get(id)
+	if !ok {
+		return api.SearchResultsPage{}, api.ErrNotFound
+	}
+	var exts []string
+	if q.Ext != "" {
+		exts = strings.Split(q.Ext, ",")
+	}
+	sortField := search.SortField(q.Sort)
+	if q.Sort == "username" {
+		sortField = search.SortUser
+	}
+	res := sess.QueryResults(search.QueryParams{
+		Offset:     q.Offset,
+		Limit:      q.Limit,
+		Sort:       sortField,
+		Dir:        search.SortOrder(q.Dir),
+		Include:    q.Query,
+		Exts:       exts,
+		MinBitrate: q.MinBitrate,
+		MinSize:    q.MinSize,
+		MaxSize:    q.MaxSize,
+		SlotOnly:   q.SlotAvailable != nil && *q.SlotAvailable,
+	})
+	items := make([]api.SearchHitDTO, len(res.Items))
+	for i, it := range res.Items {
+		virtPath := it.Filename
+		if it.Dir != "" {
+			virtPath = it.Dir + `\` + it.Filename
+		}
+		items[i] = api.SearchHitDTO{
+			Username:      it.Username,
+			Country:       it.Country,
+			UploadSpeed:   it.UploadSpeed,
+			QueueLen:      it.QueueLen,
+			SlotAvailable: it.SlotAvailable,
+			VirtPath:      virtPath,
+			Dir:           it.Dir,
+			Filename:      it.Filename,
+			Ext:           it.Ext,
+			Size:          it.Size,
+			Duration:      it.Duration,
+			Bitrate:       it.Bitrate,
+			SampleRate:    it.SampleRate,
+			BitDepth:      it.BitDepth,
+			IsVBR:         it.IsVBR,
+			IsPrivate:     it.IsPrivate,
+		}
+	}
+	return api.SearchResultsPage{
+		SearchID: res.SessionID,
+		Revision: res.Revision,
+		Total:    res.FilteredHits,
+		Offset:   res.Offset,
+		Limit:    res.Limit,
+		Items:    items,
+	}, nil
+}
+
+func (s searchService) ListWishlists(ctx context.Context) ([]api.WishlistDTO, error) {
+	rows, err := s.d.db.ListWishlists(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]api.WishlistDTO, len(rows))
+	for i, r := range rows {
+		out[i] = api.WishlistDTO{
+			ID:         r.ID,
+			Query:      r.Query,
+			AutoSearch: r.AutoSearch,
+			FilterJSON: r.FilterJSON,
+			CreatedAt:  r.CreatedAt,
+		}
+	}
+	return out, nil
+}
+
+func (s searchService) UpsertWishlist(ctx context.Context, req api.CreateWishlistRequest) (api.WishlistDTO, error) {
+	id := strings.TrimSpace(req.ID)
+	if id == "" {
+		id = uuid.NewString()
+	}
+	auto := true
+	if req.AutoSearch != nil {
+		auto = *req.AutoSearch
+	}
+	filterJSON := req.FilterJSON
+	if strings.TrimSpace(filterJSON) == "" {
+		filterJSON = "{}"
+	}
+	entry := store.WishlistEntry{
+		ID:         id,
+		Query:      strings.TrimSpace(req.Query),
+		AutoSearch: auto,
+		FilterJSON: filterJSON,
+		CreatedAt:  time.Now().UTC(),
+	}
+	if err := s.d.db.UpsertWishlist(ctx, entry); err != nil {
+		return api.WishlistDTO{}, err
+	}
+	dto := api.WishlistDTO{
+		ID:         entry.ID,
+		Query:      entry.Query,
+		AutoSearch: entry.AutoSearch,
+		FilterJSON: entry.FilterJSON,
+		CreatedAt:  entry.CreatedAt,
+	}
+	s.d.broker.Publish(events.TypeWishlistUpdated, dto)
+	return dto, nil
+}
+
+func (s searchService) DeleteWishlist(ctx context.Context, id string) error {
+	err := s.d.db.DeleteWishlist(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return api.ErrNotFound
+	}
+	return err
+}
+
+func (s searchService) ListHistory(ctx context.Context, limit int) ([]api.SearchHistoryDTO, error) {
+	rows, err := s.d.db.ListSearchHistory(ctx, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]api.SearchHistoryDTO, len(rows))
+	for i, r := range rows {
+		out[i] = api.SearchHistoryDTO{
+			Query:      r.Query,
+			LastUsedAt: r.LastUsedAt,
+		}
+	}
+	return out, nil
+}
+
+func (s searchService) DeleteHistory(ctx context.Context, query string) error {
+	err := s.d.db.DeleteSearchHistory(ctx, query)
+	if errors.Is(err, store.ErrNotFound) {
+		return api.ErrNotFound
+	}
+	return err
+}
+
+func (s searchService) ClearHistory(ctx context.Context) error {
+	return s.d.db.ClearSearchHistory(ctx)
+}
+
+type browseService struct {
+	d *daemon
+}
+
+func (s browseService) GetTree(ctx context.Context, username, pathFilter string, refresh bool) (api.BrowseTreeDTO, error) {
+	tree, ok := s.d.browseMgr.Get(username)
+	if !ok || refresh {
+		nm := s.d.currentNet()
+		if nm == nil {
+			if !ok {
+				return api.BrowseTreeDTO{}, fmt.Errorf("%w: not connected", api.ErrUnavailable)
+			}
+		} else {
+			ch := make(chan *browse.Tree, 1)
+			s.d.userMetaMu.Lock()
+			s.d.browseWaiters[username] = append(s.d.browseWaiters[username], ch)
+			s.d.userMetaMu.Unlock()
+			defer removeWaiter(&s.d.userMetaMu, s.d.browseWaiters, username, ch)
+
+			if err := nm.SendPeer(ctx, username, &slsk.SharedFileListRequest{}); err != nil {
+				if !ok {
+					return api.BrowseTreeDTO{}, err
+				}
+			} else {
+				waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				select {
+				case t := <-ch:
+					tree = t
+					ok = true
+				case <-waitCtx.Done():
+					if !ok {
+						return api.BrowseTreeDTO{}, waitCtx.Err()
+					}
+				}
+			}
+		}
+	}
+	if !ok || tree == nil {
+		return api.BrowseTreeDTO{}, api.ErrNotFound
+	}
+
+	var folders []browse.Folder
+	if pathFilter != "" {
+		folders = tree.ListFolders(pathFilter, true)
+	} else {
+		folders = tree.Folders
+	}
+	dtoFolders := make([]api.BrowseFolderDTO, len(folders))
+	for i, f := range folders {
+		files := make([]api.RemoteFileDTO, len(f.Files))
+		for j, rf := range f.Files {
+			files[j] = api.RemoteFileDTO{
+				Name:       rf.Name,
+				Ext:        rf.Ext,
+				Size:       rf.Size,
+				Duration:   rf.Duration,
+				Bitrate:    rf.Bitrate,
+				SampleRate: rf.SampleRate,
+				BitDepth:   rf.BitDepth,
+				IsVBR:      rf.IsVBR,
+			}
+		}
+		dtoFolders[i] = api.BrowseFolderDTO{
+			Path:      f.Path,
+			IsPrivate: f.IsPrivate,
+			Files:     files,
+		}
+	}
+	return api.BrowseTreeDTO{
+		Username:  tree.Username,
+		FetchedAt: tree.FetchedAt,
+		Folders:   dtoFolders,
+	}, nil
+}
+
+func (s browseService) RefreshTree(ctx context.Context, username string) error {
+	nm := s.d.currentNet()
+	if nm == nil {
+		return fmt.Errorf("%w: not connected", api.ErrUnavailable)
+	}
+	return nm.SendPeer(ctx, username, &slsk.SharedFileListRequest{})
+}
+
+func (s browseService) DownloadFolder(ctx context.Context, username string, req api.DownloadFolderRequest) ([]transfers.Snapshot, error) {
+	tree, ok := s.d.browseMgr.Get(username)
+	if !ok || tree == nil {
+		return nil, api.ErrNotFound
+	}
+	folders := tree.ListFolders(req.FolderPath, req.Recursive)
+	if len(folders) == 0 {
+		return nil, api.ErrNotFound
+	}
+
+	out := make([]transfers.Snapshot, 0)
+	for _, folder := range folders {
+		destDir := req.DestDir
+		if destDir != "" && req.Recursive {
+			rel := strings.TrimPrefix(folder.Path, req.FolderPath)
+			rel = strings.TrimPrefix(rel, `\`)
+			if rel != "" {
+				destDir = filepath.Join(destDir, filepath.FromSlash(strings.ReplaceAll(rel, `\`, "/")))
+			}
+		}
+		for _, f := range folder.Files {
+			virtPath := folder.Path + `\` + f.Name
+			snap, err := s.d.transferMgr.EnqueueDownload(ctx, transfers.DownloadRequest{
+				Username: username,
+				VirtPath: virtPath,
+				DestDir:  destDir,
+				Size:     f.Size,
+			})
+			if err != nil {
+				return out, err
+			}
+			out = append(out, snap)
+		}
+	}
+	return out, nil
+}
+
+type chatService struct {
+	d *daemon
+}
+
+func (s chatService) ListRooms(_ context.Context) (api.RoomsSnapshot, error) {
+	s.d.roomsMu.RLock()
+	joined := make([]string, 0, len(s.d.joinedRooms))
+	for r := range s.d.joinedRooms {
+		joined = append(joined, r)
+	}
+	slices.Sort(joined)
+	avail := slices.Clone(s.d.availableRooms)
+	s.d.roomsMu.RUnlock()
+	if avail == nil {
+		avail = []api.RoomInfo{}
+	}
+	return api.RoomsSnapshot{
+		Joined:    joined,
+		Available: avail,
+	}, nil
+}
+
+func (s chatService) JoinRoom(ctx context.Context, room string) error {
+	nm := s.d.currentNet()
+	if nm == nil {
+		return fmt.Errorf("%w: not connected", api.ErrUnavailable)
+	}
+	if err := nm.SendServer(ctx, &slsk.JoinRoom{RoomName: room}); err != nil {
+		return err
+	}
+	s.d.roomsMu.Lock()
+	s.d.joinedRooms[room] = struct{}{}
+	s.d.roomsMu.Unlock()
+	return nil
+}
+
+func (s chatService) LeaveRoom(ctx context.Context, room string) error {
+	nm := s.d.currentNet()
+	if nm == nil {
+		return fmt.Errorf("%w: not connected", api.ErrUnavailable)
+	}
+	if err := nm.SendServer(ctx, &slsk.LeaveRoom{RoomName: room}); err != nil {
+		return err
+	}
+	s.d.roomsMu.Lock()
+	delete(s.d.joinedRooms, room)
+	s.d.roomsMu.Unlock()
+	return nil
+}
+
+func (s chatService) SayRoom(ctx context.Context, room, body string) (api.ChatMessageDTO, error) {
+	nm := s.d.currentNet()
+	if nm == nil {
+		return api.ChatMessageDTO{}, fmt.Errorf("%w: not connected", api.ErrUnavailable)
+	}
+	if err := nm.SendServer(ctx, &slsk.SayChatroom{RoomName: room, Message: body}); err != nil {
+		return api.ChatMessageDTO{}, err
+	}
+	now := time.Now().UTC()
+	sender := s.d.snapshotConfig().Username
+	id, err := s.d.db.InsertChatMessage(ctx, store.ChatMessage{
+		Kind:       store.ChatRoom,
+		Channel:    room,
+		Sender:     sender,
+		Body:       body,
+		IsOutgoing: true,
+		Timestamp:  now,
+	})
+	if err != nil {
+		return api.ChatMessageDTO{}, err
+	}
+	s.d.broker.Publish(events.TypeChatMessage, events.ChatMessagePayload{
+		ID:         id,
+		Room:       room,
+		Sender:     sender,
+		Body:       body,
+		IsOutgoing: true,
+		Timestamp:  now.Unix(),
+	})
+	return api.ChatMessageDTO{
+		ID:         id,
+		Kind:       "room",
+		Channel:    room,
+		Sender:     sender,
+		Body:       body,
+		IsOutgoing: true,
+		Timestamp:  now,
+	}, nil
+}
+
+func (s chatService) ListRoomMessages(ctx context.Context, room string, beforeID int64, limit, offset int) ([]api.ChatMessageDTO, error) {
+	rows, err := s.d.db.ListChatMessages(ctx, store.ChatListQuery{
+		Kind:     store.ChatRoom,
+		Channel:  room,
+		BeforeID: beforeID,
+		Limit:    limit,
+		Offset:   offset,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return toChatDTOs(rows), nil
+}
+
+func (s chatService) SendPM(ctx context.Context, username, body string) (api.ChatMessageDTO, error) {
+	nm := s.d.currentNet()
+	if nm == nil {
+		return api.ChatMessageDTO{}, fmt.Errorf("%w: not connected", api.ErrUnavailable)
+	}
+	if err := nm.SendServer(ctx, &slsk.MessageUser{Username: username, Message: body}); err != nil {
+		return api.ChatMessageDTO{}, err
+	}
+	now := time.Now().UTC()
+	sender := s.d.snapshotConfig().Username
+	id, err := s.d.db.InsertChatMessage(ctx, store.ChatMessage{
+		Kind:       store.ChatPrivate,
+		Channel:    username,
+		Sender:     sender,
+		Body:       body,
+		IsOutgoing: true,
+		Timestamp:  now,
+	})
+	if err != nil {
+		return api.ChatMessageDTO{}, err
+	}
+	s.d.broker.Publish(events.TypePrivateMessage, events.PrivateMessagePayload{
+		ID:         id,
+		Peer:       username,
+		Sender:     sender,
+		Body:       body,
+		IsOutgoing: true,
+		Timestamp:  now.Unix(),
+	})
+	return api.ChatMessageDTO{
+		ID:         id,
+		Kind:       "pm",
+		Channel:    username,
+		Sender:     sender,
+		Body:       body,
+		IsOutgoing: true,
+		Timestamp:  now,
+	}, nil
+}
+
+func (s chatService) ListPMs(ctx context.Context, username string, beforeID int64, limit, offset int) ([]api.ChatMessageDTO, error) {
+	rows, err := s.d.db.ListChatMessages(ctx, store.ChatListQuery{
+		Kind:     store.ChatPrivate,
+		Channel:  username,
+		BeforeID: beforeID,
+		Limit:    limit,
+		Offset:   offset,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return toChatDTOs(rows), nil
+}
+
+func (s chatService) SearchMessages(ctx context.Context, query, kind, channel string, limit, offset int) ([]api.ChatMessageDTO, error) {
+	var kindPtr *store.ChatKind
+	switch kind {
+	case "room":
+		k := store.ChatRoom
+		kindPtr = &k
+	case "pm":
+		k := store.ChatPrivate
+		kindPtr = &k
+	}
+	rows, err := s.d.db.SearchChatMessages(ctx, store.ChatSearchQuery{
+		Query:   query,
+		Kind:    kindPtr,
+		Channel: channel,
+		Limit:   limit,
+		Offset:  offset,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return toChatDTOs(rows), nil
+}
+
+func removeWaiter[T any](mu *sync.RWMutex, waiters map[string][]chan T, username string, ch chan T) {
+	mu.Lock()
+	defer mu.Unlock()
+	list := waiters[username]
+	for i, item := range list {
+		if item == ch {
+			list = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(list) == 0 {
+		delete(waiters, username)
+	} else {
+		waiters[username] = list
+	}
+}
+
+func toChatDTOs(rows []store.ChatMessage) []api.ChatMessageDTO {
+	out := make([]api.ChatMessageDTO, len(rows))
+	for i, r := range rows {
+		kind := "room"
+		if r.Kind == store.ChatPrivate {
+			kind = "pm"
+		}
+		out[i] = api.ChatMessageDTO{
+			ID:         r.ID,
+			Kind:       kind,
+			Channel:    r.Channel,
+			Sender:     r.Sender,
+			Body:       r.Body,
+			IsOutgoing: r.IsOutgoing,
+			Timestamp:  r.Timestamp,
+		}
+	}
+	return out
+}
+
+type peerService struct {
+	d *daemon
+}
+
+func (s peerService) ListPeers(ctx context.Context, filter string) ([]api.PeerDTO, error) {
+	var (
+		rows []store.PeerRecord
+		err  error
+	)
+	switch filter {
+	case "buddy":
+		rows, err = s.d.db.ListBuddies(ctx)
+	case "banned":
+		rows, err = s.d.db.ListBannedPeers(ctx)
+	case "ignored":
+		rows, err = s.d.db.ListIgnoredPeers(ctx)
+	default:
+		rows, err = s.d.db.ListPeers(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]api.PeerDTO, len(rows))
+	for i, r := range rows {
+		out[i] = s.enrichPeer(r)
+	}
+	return out, nil
+}
+
+func (s peerService) GetPeer(ctx context.Context, username string) (api.PeerDTO, error) {
+	rec, ok, err := s.d.db.GetPeer(ctx, username)
+	if err != nil {
+		return api.PeerDTO{}, err
+	}
+	if !ok {
+		rec = store.PeerRecord{Username: username}
+	}
+	return s.enrichPeer(rec), nil
+}
+
+func (s peerService) UpdatePeer(ctx context.Context, username string, req api.PeerUpdateRequest) (api.PeerDTO, error) {
+	rec, ok, err := s.d.db.GetPeer(ctx, username)
+	if err != nil {
+		return api.PeerDTO{}, err
+	}
+	if !ok {
+		rec = store.PeerRecord{Username: username}
+	}
+	wasBuddy := rec.IsBuddy
+	wasBanned := rec.IsBanned
+
+	if req.IsBuddy != nil {
+		rec.IsBuddy = *req.IsBuddy
+	}
+	if req.IsBanned != nil {
+		rec.IsBanned = *req.IsBanned
+	}
+	if req.IsIgnored != nil {
+		rec.IsIgnored = *req.IsIgnored
+	}
+	if req.Note != nil {
+		rec.Note = *req.Note
+	}
+	rec.UpdatedAt = time.Now().UTC()
+
+	if err := s.d.db.UpsertPeer(ctx, rec); err != nil {
+		return api.PeerDTO{}, err
+	}
+	s.d.policy.UpdateFlags(username, rec.IsBuddy, rec.IsBanned, rec.IsIgnored)
+
+	if !wasBanned && rec.IsBanned {
+		s.d.transferMgr.BanUser(ctx, username)
+	}
+	if !wasBuddy && rec.IsBuddy {
+		if nm := s.d.currentNet(); nm != nil && nm.State() == slsk.StateOnline {
+			_ = nm.SendServer(ctx, &slsk.WatchUser{Username: username})
+		}
+	}
+
+	dto := s.enrichPeer(rec)
+	s.d.broker.Publish(events.TypePeerUpdated, dto)
+	return dto, nil
+}
+
+func (s peerService) DeletePeer(ctx context.Context, username string) error {
+	err := s.d.db.DeletePeer(ctx, username)
+	if errors.Is(err, store.ErrNotFound) {
+		return api.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	s.d.policy.Remove(username)
+	return nil
+}
+
+func (s peerService) RequestUserInfo(ctx context.Context, username string) (api.PeerDTO, error) {
+	nm := s.d.currentNet()
+	if nm == nil {
+		return api.PeerDTO{}, fmt.Errorf("%w: not connected", api.ErrUnavailable)
+	}
+
+	ch := make(chan *slsk.UserInfoResponse, 1)
+	s.d.userMetaMu.Lock()
+	s.d.userInfoWaiters[username] = append(s.d.userInfoWaiters[username], ch)
+	s.d.userMetaMu.Unlock()
+	defer removeWaiter(&s.d.userMetaMu, s.d.userInfoWaiters, username, ch)
+
+	_ = nm.SendServer(ctx, &slsk.GetUserStats{Username: username})
+	if err := nm.SendPeer(ctx, username, &slsk.UserInfoRequest{}); err != nil {
+		return api.PeerDTO{}, err
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	select {
+	case <-ch:
+	case <-waitCtx.Done():
+	}
+
+	return s.GetPeer(ctx, username)
+}
+
+func (s peerService) enrichPeer(rec store.PeerRecord) api.PeerDTO {
+	dto := api.PeerDTO{
+		Username:  rec.Username,
+		IsBuddy:   rec.IsBuddy,
+		IsBanned:  rec.IsBanned,
+		IsIgnored: rec.IsIgnored,
+		Note:      rec.Note,
+		Online:    s.d.policy.IsOnline(rec.Username),
+		UpdatedAt: rec.UpdatedAt,
+	}
+
+	s.d.userMetaMu.RLock()
+	if st, ok := s.d.userStats[rec.Username]; ok {
+		dto.UploadSpeed = st.UploadSpeed
+		dto.FilesCount = st.NumFiles
+		dto.DirsCount = st.NumFolders
+		if st.HasStatus {
+			dto.Online = st.Status != slsk.StatusOffline
+			switch st.Status {
+			case slsk.StatusOnline:
+				dto.Status = "online"
+			case slsk.StatusAway:
+				dto.Status = "away"
+			default:
+				dto.Status = "offline"
+			}
+		}
+	}
+	if info, ok := s.d.userInfo[rec.Username]; ok && info != nil {
+		dto.Description = info.Description
+		dto.HasPicture = len(info.Picture) > 0
+	}
+	s.d.userMetaMu.RUnlock()
+	return dto
+}

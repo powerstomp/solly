@@ -1,0 +1,722 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/powerstomp/sovlseek/internal/api"
+	"github.com/powerstomp/sovlseek/internal/browse"
+	"github.com/powerstomp/sovlseek/internal/config"
+	"github.com/powerstomp/sovlseek/internal/events"
+	"github.com/powerstomp/sovlseek/internal/search"
+	"github.com/powerstomp/sovlseek/internal/shares"
+	"github.com/powerstomp/sovlseek/internal/slsk"
+	"github.com/powerstomp/sovlseek/internal/store"
+	"github.com/powerstomp/sovlseek/internal/transfers"
+)
+
+type daemon struct {
+	log     *slog.Logger
+	cfgPath string
+
+	cfgMu sync.RWMutex
+	cfg   config.Config
+
+	db          *store.DB
+	broker      *events.Broker
+	sharesStore *shares.Store
+	scanner     *shares.Scanner
+	searchMgr   *search.Manager
+	browseMgr   *browse.Manager
+	transferMgr *transfers.Manager
+	policy      *peerPolicyCache
+
+	sharesMu       sync.Mutex
+	sharesScanning bool
+	lastScanAt     *time.Time
+
+	netMu         sync.Mutex
+	netMgr        *slsk.NetManager
+	netState      slsk.ConnState
+	netErr        string
+	myUploadSpeed atomic.Uint32
+
+	excludedMu      sync.RWMutex
+	excludedPhrases []string
+
+	roomsMu        sync.RWMutex
+	joinedRooms    map[string]struct{}
+	availableRooms []api.RoomInfo
+
+	userMetaMu      sync.RWMutex
+	userStats       map[string]slsk.UserStats
+	userInfo        map[string]*slsk.UserInfoResponse
+	userInfoWaiters map[string][]chan *slsk.UserInfoResponse
+	browseWaiters   map[string][]chan *browse.Tree
+
+	shuttingDown atomic.Bool
+	bgCancel     context.CancelFunc
+	bgWG         sync.WaitGroup
+}
+
+func newDaemon(ctx context.Context, logger *slog.Logger, cfgPath string, cfg config.Config) (*daemon, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o750); err != nil {
+		return nil, fmt.Errorf("create data_dir: %w", err)
+	}
+	if err := os.MkdirAll(cfg.DownloadDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create download_dir: %w", err)
+	}
+	if err := os.MkdirAll(cfg.IncompleteDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create incomplete_dir: %w", err)
+	}
+
+	dbPath := filepath.Join(cfg.DataDir, "sovlseek.db")
+	db, err := store.Open(ctx, dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open store: %w", err)
+	}
+
+	broker := events.NewBroker()
+	policy := newPeerPolicyCache()
+	peers, err := db.ListPeers(ctx)
+	if err != nil {
+		_ = db.Close()
+		broker.Close()
+		return nil, fmt.Errorf("load peers: %w", err)
+	}
+	policy.LoadFromRecords(peers)
+
+	sharesStore := shares.NewStore()
+	scanner := shares.NewScanner(metaCacheAdapter{db: db}, metaParserAdapter{})
+	browseMgr := browse.NewManager()
+
+	d := &daemon{
+		log:             logger,
+		cfgPath:         cfgPath,
+		cfg:             cfg.Clone(),
+		db:              db,
+		broker:          broker,
+		sharesStore:     sharesStore,
+		scanner:         scanner,
+		browseMgr:       browseMgr,
+		policy:          policy,
+		netState:        slsk.StateDisconnected,
+		joinedRooms:     make(map[string]struct{}),
+		userStats:       make(map[string]slsk.UserStats),
+		userInfo:        make(map[string]*slsk.UserInfoResponse),
+		userInfoWaiters: make(map[string][]chan *slsk.UserInfoResponse),
+		browseWaiters:   make(map[string][]chan *browse.Tree),
+	}
+	d.searchMgr = search.NewManagerWithOptions(search.ManagerOptions{
+		Publisher: searchEventAdapter{d: d},
+	})
+
+	tm := transfers.NewManager(
+		transfers.WithConfig(transfersConfigFromApp(cfg)),
+		transfers.WithDependencies(transfers.Dependencies{
+			Broker: broker,
+			Sender: transferNetAdapter{d: d},
+			Dialer: transferNetAdapter{d: d},
+			Shares: shareResolverAdapter{shares: sharesStore},
+			Policy: policy,
+			Store:  transferStoreAdapter{db: db},
+		}),
+	)
+	if err := tm.Restore(ctx); err != nil {
+		_ = db.Close()
+		broker.Close()
+		return nil, fmt.Errorf("restore transfers: %w", err)
+	}
+	d.transferMgr = tm
+
+	return d, nil
+}
+
+func (d *daemon) Start(ctx context.Context, noConnect, noScan bool) {
+	bgCtx, cancel := context.WithCancel(context.Background())
+	d.bgCancel = cancel
+
+	d.transferMgr.Start(bgCtx)
+	d.bgWG.Go(func() {
+		d.searchMgr.Run(bgCtx)
+	})
+
+	cfg := d.snapshotConfig()
+	if !noScan && cfg.RescanOnStartup && len(cfg.Shares) > 0 {
+		d.bgWG.Go(func() {
+			if err := d.rescanShares(bgCtx, false); err != nil && bgCtx.Err() == nil {
+				d.log.Warn("startup share scan failed", "err", err)
+			}
+		})
+	}
+
+	if !noConnect && cfg.AutoConnect && !cfg.NeedSetup() {
+		if err := d.connectNet(ctx); err != nil {
+			d.log.Warn("startup Soulseek connect failed", "err", err)
+		}
+	}
+}
+
+func (d *daemon) Shutdown(ctx context.Context) error {
+	// 1. Stop responding to inbound searches immediately before closing sockets.
+	d.shuttingDown.Store(true)
+
+	// 2. Cancel background tickers/scans and flush active transfer checkpoints.
+	if d.bgCancel != nil {
+		d.bgCancel()
+	}
+	var firstErr error
+	if err := d.transferMgr.Close(ctx); err != nil {
+		firstErr = err
+	}
+
+	// 3. Close Soulseek server, listener, peer, and distributed sockets.
+	if err := d.disconnectNet(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	d.bgWG.Wait()
+
+	// 4. Flush pending SQLite writes and close database.
+	if err := d.db.Flush(ctx); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if err := d.db.Close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+
+	// 5. Close SSE event broker.
+	d.broker.Close()
+	return firstErr
+}
+
+func (d *daemon) httpHandler() http.Handler {
+	cfg := d.snapshotConfig()
+	deps := api.Dependencies{
+		Broker:    d.broker,
+		Transfers: d.transferMgr,
+		Conn:      connService{d: d},
+		Config:    configService{d: d},
+		Shares:    shareService{d: d},
+		Search:    searchService{d: d},
+		Browse:    browseService{d: d},
+		Chat:      chatService{d: d},
+		Peers:     peerService{d: d},
+	}
+	return api.NewHandler(
+		api.WithDependencies(deps),
+		api.WithSecurity(api.SecurityConfig{
+			ListenAddr:     cfg.HTTPListenAddr,
+			AuthToken:      cfg.HTTPAuthToken,
+			AllowedOrigins: cfg.AllowedOrigins,
+		}),
+	)
+}
+
+func (d *daemon) snapshotConfig() config.Config {
+	d.cfgMu.RLock()
+	defer d.cfgMu.RUnlock()
+	return d.cfg.Clone()
+}
+
+func (d *daemon) currentNet() *slsk.NetManager {
+	d.netMu.Lock()
+	defer d.netMu.Unlock()
+	return d.netMgr
+}
+
+func (d *daemon) connectNet(ctx context.Context) error {
+	cfg := d.snapshotConfig()
+	if cfg.NeedSetup() {
+		return fmt.Errorf("%w: username and password are required", api.ErrInvalidInput)
+	}
+
+	d.netMu.Lock()
+	if d.netMgr != nil {
+		d.netMu.Unlock()
+		return nil
+	}
+	listenAddr := fmt.Sprintf(":%d", cfg.ListenPort)
+	nm := slsk.NewNetManager(slsk.Config{
+		ServerAddr:           cfg.ServerAddr,
+		Username:             cfg.Username,
+		Password:             cfg.Password,
+		ListenAddr:           listenAddr,
+		StrictResponseFilter: true,
+		Logger:               d.log,
+	}, d.slskHandlers())
+	d.netMgr = nm
+	d.netErr = ""
+	d.netMu.Unlock()
+
+	if err := nm.Start(ctx); err != nil {
+		d.netMu.Lock()
+		if d.netMgr == nm {
+			d.netMgr = nil
+			d.netState = slsk.StateDisconnected
+			d.netErr = err.Error()
+		}
+		d.netMu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (d *daemon) disconnectNet() error {
+	d.netMu.Lock()
+	nm := d.netMgr
+	d.netMgr = nil
+	d.netState = slsk.StateDisconnected
+	d.netErr = ""
+	d.netMu.Unlock()
+
+	if nm == nil {
+		return nil
+	}
+	d.transferMgr.SetOnline(context.Background(), false)
+	return nm.Close()
+}
+
+func (d *daemon) rescanShares(ctx context.Context, force bool) error {
+	d.sharesMu.Lock()
+	if d.sharesScanning {
+		d.sharesMu.Unlock()
+		return fmt.Errorf("%w: share scan already in progress", api.ErrConflict)
+	}
+	d.sharesScanning = true
+	d.sharesMu.Unlock()
+
+	defer func() {
+		d.sharesMu.Lock()
+		d.sharesScanning = false
+		d.sharesMu.Unlock()
+	}()
+
+	cfg := d.snapshotConfig()
+	var scanner *shares.Scanner
+	if force {
+		scanner = shares.NewScanner(nil, metaParserAdapter{})
+	} else {
+		scanner = d.scanner
+	}
+
+	cat, err := scanner.RescanAndSwap(ctx, d.sharesStore, shares.ScanOptions{
+		Roots:             shareRootsFromConfig(cfg),
+		RevealBuddyShares: cfg.RevealBuddyShares,
+		Filters:           cfg.ShareFilters,
+	})
+	if err != nil {
+		return err
+	}
+
+	now := time.Now().UTC()
+	d.sharesMu.Lock()
+	d.lastScanAt = &now
+	d.sharesMu.Unlock()
+
+	if nm := d.currentNet(); nm != nil && nm.State() == slsk.StateOnline {
+		numFolders, numFiles := cat.Stats(cfg.RevealBuddyShares)
+		_ = nm.SendServer(ctx, &slsk.SharedFoldersFiles{
+			NumFolders: numFolders,
+			NumFiles:   numFiles,
+		})
+	}
+
+	d.broker.Publish(events.TypeSharesUpdated, (shareService{d: d}).Summary(ctx))
+	return nil
+}
+
+func (d *daemon) slskHandlers() slsk.Handlers {
+	return slsk.Handlers{
+		OnStateChange: func(state slsk.ConnState, err error) {
+			d.netMu.Lock()
+			d.netState = state
+			if err != nil {
+				d.netErr = err.Error()
+			} else if state == slsk.StateOnline || state == slsk.StateDisconnected {
+				d.netErr = ""
+			}
+			errText := d.netErr
+			d.netMu.Unlock()
+
+			cfg := d.snapshotConfig()
+			d.transferMgr.SetOnline(context.Background(), state == slsk.StateOnline)
+
+			var lp uint16
+			if nm := d.currentNet(); nm != nil {
+				lp = nm.ListenPort()
+			}
+			d.broker.Publish(events.TypeConnStatus, events.ConnStatusPayload{
+				State:      state.String(),
+				Username:   cfg.Username,
+				ServerAddr: cfg.ServerAddr,
+				ListenPort: lp,
+				Error:      errText,
+			})
+		},
+
+		OnLogin: func(msg *slsk.Login) {
+			if !msg.Success {
+				return
+			}
+			nm := d.currentNet()
+			if nm == nil {
+				return
+			}
+			cfg := d.snapshotConfig()
+			ctx := context.Background()
+			if cat := d.sharesStore.Current(); cat != nil {
+				numFolders, numFiles := cat.Stats(cfg.RevealBuddyShares)
+				_ = nm.SendServer(ctx, &slsk.SharedFoldersFiles{
+					NumFolders: numFolders,
+					NumFiles:   numFiles,
+				})
+			}
+			if peers, err := d.db.ListBuddies(ctx); err == nil {
+				for _, p := range peers {
+					_ = nm.SendServer(ctx, &slsk.WatchUser{Username: p.Username})
+				}
+			}
+			for _, room := range cfg.AutoJoinRooms {
+				if strings.TrimSpace(room) != "" {
+					_ = nm.SendServer(ctx, &slsk.JoinRoom{RoomName: room})
+				}
+			}
+		},
+
+		OnFileSearchRequest: func(ctx context.Context, _ slsk.MessageType, username string, token uint32, query string) {
+			if d.shuttingDown.Load() {
+				return
+			}
+			cfg := d.snapshotConfig()
+			if !cfg.SearchEnabled {
+				return
+			}
+			tier := d.policy.TierFor(username)
+			if tier == shares.PermBanned {
+				return
+			}
+			cat := d.sharesStore.Current()
+			if cat == nil {
+				return
+			}
+
+			d.excludedMu.RLock()
+			excluded := d.excludedPhrases
+			d.excludedMu.RUnlock()
+
+			res := search.EvaluateInbound(cat, query, search.EvalOptions{
+				Tier:              tier,
+				RevealBuddyShares: cfg.RevealBuddyShares,
+				MaxResults:        cfg.MaxSearchResults,
+				MinSearchChars:    cfg.MinSearchChars,
+				ExcludedPhrases:   excluded,
+			})
+			if res.Total() == 0 {
+				return
+			}
+
+			nm := d.currentNet()
+			if nm == nil {
+				return
+			}
+			_, queued, slotAvail := d.transferMgr.UploadQueueStats()
+			resp := &slsk.FileSearchResponse{
+				SearchUsername:   cfg.Username,
+				Token:            token,
+				PublicFiles:      entriesToSharedFiles(res.Public),
+				SlotAvailable:    slotAvail,
+				UploadSpeed:      d.myUploadSpeed.Load(),
+				NumQueuedUploads: queued,
+				PrivateFiles:     entriesToSharedFiles(res.Private),
+			}
+			_ = nm.SendPeer(ctx, username, resp)
+		},
+
+		OnFileSearchResponse: func(username string, msg *slsk.FileSearchResponse) {
+			if d.shuttingDown.Load() {
+				return
+			}
+			files := make([]search.ResponseFile, 0, len(msg.PublicFiles)+len(msg.PrivateFiles))
+			for _, f := range msg.PublicFiles {
+				files = append(files, sharedFileToSearchFile(f, false))
+			}
+			for _, f := range msg.PrivateFiles {
+				files = append(files, sharedFileToSearchFile(f, true))
+			}
+			d.searchMgr.AddResponse(msg.Token, search.PeerResponse{
+				Username:      username,
+				UploadSpeed:   msg.UploadSpeed,
+				QueueLen:      msg.NumQueuedUploads,
+				SlotAvailable: msg.SlotAvailable,
+				Files:         files,
+			})
+		},
+
+		OnSharedFileListRequest: func(_ context.Context, username string, _ netip.AddrPort) (*slsk.SharedFileListResponse, error) {
+			tier := d.policy.TierFor(username)
+			if tier == shares.PermBanned {
+				return nil, nil
+			}
+			cat := d.sharesStore.Current()
+			if cat == nil {
+				return &slsk.SharedFileListResponse{}, nil
+			}
+			if tier == shares.PermBuddy {
+				return &slsk.SharedFileListResponse{RawZlib: cat.BrowseBuddy}, nil
+			}
+			return &slsk.SharedFileListResponse{RawZlib: cat.BrowsePublic}, nil
+		},
+
+		OnSharedFileListResponse: func(username string, msg *slsk.SharedFileListResponse) {
+			folders := make([]browse.Folder, 0, len(msg.PublicFolders)+len(msg.PrivateFolders))
+			for _, f := range msg.PublicFolders {
+				folders = append(folders, shareFolderToBrowse(f, false))
+			}
+			for _, f := range msg.PrivateFolders {
+				folders = append(folders, shareFolderToBrowse(f, true))
+			}
+			tree := browse.NewTree(username, folders)
+			d.browseMgr.Set(tree)
+
+			d.userMetaMu.Lock()
+			waiters := d.browseWaiters[username]
+			delete(d.browseWaiters, username)
+			d.userMetaMu.Unlock()
+			for _, ch := range waiters {
+				ch <- tree
+			}
+
+			d.broker.Publish(events.TypeBrowseUpdated, api.BrowseUpdatedEvent{
+				Username:    username,
+				FolderCount: len(tree.Folders),
+			})
+		},
+
+		OnFolderContentsRequest: func(_ context.Context, username string, _ netip.AddrPort, msg *slsk.FolderContentsRequest) (*slsk.FolderContentsResponse, error) {
+			tier := d.policy.TierFor(username)
+			if tier == shares.PermBanned {
+				return nil, nil
+			}
+			cat := d.sharesStore.Current()
+			if cat == nil {
+				return &slsk.FolderContentsResponse{Token: msg.Token, FolderPath: msg.FolderPath}, nil
+			}
+			cfg := d.snapshotConfig()
+			stream, ok := cat.FolderStream(msg.FolderPath, tier, cfg.RevealBuddyShares)
+			if !ok {
+				return &slsk.FolderContentsResponse{Token: msg.Token, FolderPath: msg.FolderPath}, nil
+			}
+			return &slsk.FolderContentsResponse{
+				Token:           msg.Token,
+				FolderPath:      msg.FolderPath,
+				RawFolderStream: stream,
+			}, nil
+		},
+
+		OnExcludedSearchPhrases: func(phrases []string) {
+			d.excludedMu.Lock()
+			d.excludedPhrases = slices.Clone(phrases)
+			d.excludedMu.Unlock()
+		},
+
+		OnQueueUpload: func(username string, addr netip.AddrPort, msg *slsk.QueueUpload) {
+			d.transferMgr.HandleQueueUpload(context.Background(), username, addr.Addr().String(), msg.FilePath)
+		},
+
+		OnPlaceInQueueRequest: func(username string, msg *slsk.PlaceInQueueRequest) {
+			d.transferMgr.HandlePlaceInQueueRequest(context.Background(), username, msg.FilePath)
+		},
+
+		OnPlaceInQueueResponse: func(username string, msg *slsk.PlaceInQueueResponse) {
+			d.transferMgr.HandlePlaceInQueueResponse(context.Background(), username, msg.FilePath, msg.Place)
+		},
+
+		OnTransferRequest: func(username string, msg *slsk.TransferRequest) {
+			dir := transfers.DirDownload
+			if msg.Direction == slsk.TransferUpload {
+				dir = transfers.DirUpload
+			}
+			ctx := context.Background()
+			allowed, reason := d.transferMgr.HandleTransferRequest(ctx, username, "", dir, msg.Token, msg.FilePath, msg.FileSize)
+			if nm := d.currentNet(); nm != nil {
+				_ = nm.SendPeer(ctx, username, &slsk.TransferResponse{
+					Token:   msg.Token,
+					Allowed: allowed,
+					Reason:  reason,
+				})
+			}
+		},
+
+		OnTransferResponse: func(username string, msg *slsk.TransferResponse) {
+			d.transferMgr.HandleTransferResponse(context.Background(), username, msg.Token, msg.Allowed, msg.Reason)
+		},
+
+		OnUploadFailed: func(username string, msg *slsk.UploadFailed) {
+			d.transferMgr.HandleUploadFailed(context.Background(), username, msg.FilePath)
+		},
+
+		OnUploadDenied: func(username string, msg *slsk.UploadDenied) {
+			d.transferMgr.HandleUploadDenied(context.Background(), username, msg.FilePath, msg.Reason)
+		},
+
+		OnIncomingFileConn: func(username string, token uint32, conn net.Conn) {
+			if d.shuttingDown.Load() {
+				_ = conn.Close()
+				return
+			}
+			d.bgWG.Go(func() {
+				_ = d.transferMgr.HandleFileDownloadInit(context.Background(), username, token, conn)
+			})
+		},
+
+		OnUserInfoRequest: func(_ string, _ netip.AddrPort) (*slsk.UserInfoResponse, error) {
+			cfg := d.snapshotConfig()
+			var pic []byte
+			if cfg.UserInfoPicture != "" {
+				pic, _ = os.ReadFile(cfg.UserInfoPicture)
+			}
+			slotsTotal, queued, slotAvail := d.transferMgr.UploadQueueStats()
+			return &slsk.UserInfoResponse{
+				Description:      cfg.UserInfoDescription,
+				Picture:          pic,
+				NumUploadSlots:   slotsTotal,
+				NumQueuedUploads: queued,
+				SlotAvailable:    slotAvail,
+			}, nil
+		},
+
+		OnUserInfoResponse: func(username string, msg *slsk.UserInfoResponse) {
+			d.userMetaMu.Lock()
+			d.userInfo[username] = msg
+			waiters := d.userInfoWaiters[username]
+			delete(d.userInfoWaiters, username)
+			d.userMetaMu.Unlock()
+			for _, ch := range waiters {
+				ch <- msg
+			}
+		},
+
+		OnSayChatroom: func(msg *slsk.SayChatroom) {
+			if d.policy.IsIgnored(msg.Username) {
+				return
+			}
+			now := time.Now().UTC()
+			id, err := d.db.InsertChatMessage(context.Background(), store.ChatMessage{
+				Kind:       store.ChatRoom,
+				Channel:    msg.RoomName,
+				Sender:     msg.Username,
+				Body:       msg.Message,
+				IsOutgoing: msg.Username == d.snapshotConfig().Username,
+				Timestamp:  now,
+			})
+			if err != nil {
+				d.log.Warn("persist chatroom message", "err", err)
+			}
+			d.broker.Publish(events.TypeChatMessage, events.ChatMessagePayload{
+				ID:         id,
+				Room:       msg.RoomName,
+				Sender:     msg.Username,
+				Body:       msg.Message,
+				IsOutgoing: msg.Username == d.snapshotConfig().Username,
+				Timestamp:  now.Unix(),
+			})
+		},
+
+		OnPrivateMessage: func(msg *slsk.MessageUser) {
+			if nm := d.currentNet(); nm != nil && msg.MessageID != 0 {
+				_ = nm.SendServer(context.Background(), &slsk.MessageAcked{MessageID: msg.MessageID})
+			}
+			if d.policy.IsIgnored(msg.Username) {
+				return
+			}
+			ts := time.Now().UTC()
+			if msg.Timestamp > 0 {
+				ts = time.Unix(int64(msg.Timestamp), 0).UTC()
+			}
+			id, err := d.db.InsertChatMessage(context.Background(), store.ChatMessage{
+				Kind:       store.ChatPrivate,
+				Channel:    msg.Username,
+				Sender:     msg.Username,
+				Body:       msg.Message,
+				IsOutgoing: false,
+				Timestamp:  ts,
+			})
+			if err != nil {
+				d.log.Warn("persist private message", "err", err)
+			}
+			d.broker.Publish(events.TypePrivateMessage, events.PrivateMessagePayload{
+				ID:         id,
+				Peer:       msg.Username,
+				Sender:     msg.Username,
+				Body:       msg.Message,
+				IsOutgoing: false,
+				Timestamp:  ts.Unix(),
+			})
+		},
+
+		OnJoinRoom: func(msg *slsk.JoinRoom) {
+			d.roomsMu.Lock()
+			d.joinedRooms[msg.RoomName] = struct{}{}
+			d.roomsMu.Unlock()
+		},
+
+		OnLeaveRoom: func(room string) {
+			d.roomsMu.Lock()
+			delete(d.joinedRooms, room)
+			d.roomsMu.Unlock()
+		},
+
+		OnRoomList: func(msg *slsk.RoomList) {
+			rooms := make([]api.RoomInfo, 0, len(msg.Rooms))
+			for _, r := range msg.Rooms {
+				rooms = append(rooms, api.RoomInfo{Name: r.Name, Users: r.NumUsers})
+			}
+			d.roomsMu.Lock()
+			d.availableRooms = rooms
+			d.roomsMu.Unlock()
+		},
+
+		OnUserStatus: func(msg *slsk.GetUserStatus) {
+			online := msg.Status != slsk.StatusOffline
+			d.policy.SetOnline(msg.Username, online)
+			d.transferMgr.HandleUserStatus(context.Background(), msg.Username, online)
+		},
+
+		OnUserStats: func(msg *slsk.GetUserStats) {
+			if msg.Username == d.snapshotConfig().Username {
+				d.myUploadSpeed.Store(msg.Stats.UploadSpeed)
+			}
+			d.userMetaMu.Lock()
+			d.userStats[msg.Username] = msg.Stats
+			d.userMetaMu.Unlock()
+		},
+
+		OnWatchUser: func(msg *slsk.WatchUser) {
+			if msg.Exists && msg.Stats != nil {
+				online := msg.Stats.Status != slsk.StatusOffline
+				d.policy.SetOnline(msg.Username, online)
+				d.userMetaMu.Lock()
+				d.userStats[msg.Username] = *msg.Stats
+				d.userMetaMu.Unlock()
+			}
+		},
+
+		OnPrivilegedUsers: func(usernames []string) {
+			d.transferMgr.SetPrivilegedUsers(usernames)
+		},
+	}
+}

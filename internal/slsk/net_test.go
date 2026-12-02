@@ -1,0 +1,742 @@
+package slsk
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type mockServer struct {
+	ln       net.Listener
+	mu       sync.Mutex
+	conns    []net.Conn
+	onClient func(c net.Conn, code uint32, payload []byte)
+}
+
+func startMockServer(t *testing.T, onClient func(c net.Conn, code uint32, payload []byte)) *mockServer {
+	t.Helper()
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms := &mockServer{ln: ln, onClient: onClient}
+	go ms.serve()
+	t.Cleanup(func() { ms.close() })
+	return ms
+}
+
+func (ms *mockServer) addr() string {
+	return ms.ln.Addr().String()
+}
+
+func (ms *mockServer) serve() {
+	for {
+		c, err := ms.ln.Accept()
+		if err != nil {
+			return
+		}
+		ms.mu.Lock()
+		ms.conns = append(ms.conns, c)
+		ms.mu.Unlock()
+		go ms.handleConn(c)
+	}
+}
+
+func (ms *mockServer) handleConn(c net.Conn) {
+	defer func() { _ = c.Close() }()
+	for {
+		code, payload, err := ReadUint32Frame(c, MaxMsgSize16M)
+		if err != nil {
+			return
+		}
+		if ms.onClient != nil {
+			ms.onClient(c, code, payload)
+		}
+	}
+}
+
+func (ms *mockServer) closeConns() {
+	ms.mu.Lock()
+	conns := ms.conns
+	ms.conns = nil
+	ms.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func (ms *mockServer) close() {
+	_ = ms.ln.Close()
+	ms.closeConns()
+}
+
+func sendServerFrame(c net.Conn, code uint32, payload []byte) {
+	_ = WriteUint32Frame(c, code, payload)
+}
+
+func packLoginSuccess(motd string, ip netip.Addr) []byte {
+	w := NewWriter(64)
+	w.WriteBool(true)
+	w.WriteString(motd)
+	_ = w.WriteIP(ip)
+	w.WriteString("checksum")
+	w.WriteBool(false)
+	return w.Bytes()
+}
+
+func packLoginFailure(reason string) []byte {
+	w := NewWriter(32)
+	w.WriteBool(false)
+	w.WriteString(reason)
+	return w.Bytes()
+}
+
+func packGetPeerAddressResp(user string, ap netip.AddrPort) []byte {
+	w := NewWriter(32)
+	w.WriteString(user)
+	_ = w.WriteIP(ap.Addr())
+	w.WriteUint32(uint32(ap.Port()))
+	w.WriteUint32(0)
+	w.WriteUint16(0)
+	return w.Bytes()
+}
+
+func packConnectToPeerEvent(user string, ct ConnType, ap netip.AddrPort, token uint32) []byte {
+	w := NewWriter(48)
+	w.WriteString(user)
+	w.WriteString(string(ct))
+	_ = w.WriteIP(ap.Addr())
+	w.WriteUint32(uint32(ap.Port()))
+	w.WriteUint32(token)
+	w.WriteBool(false)
+	w.WriteUint32(0)
+	w.WriteUint32(0)
+	return w.Bytes()
+}
+
+func TestNetManagerServerLoginAndReconnect(t *testing.T) {
+	var logins atomic.Int32
+	waitPortCh := make(chan uint32, 4)
+
+	ms := startMockServer(t, func(c net.Conn, code uint32, payload []byte) {
+		switch code {
+		case CodeLogin:
+			n := logins.Add(1)
+			sendServerFrame(c, CodeLogin, packLoginSuccess("hello", netip.MustParseAddr("127.0.0.1")))
+			if n == 1 {
+				// Force disconnect after SetWaitPort to trigger reconnect.
+				go func() {
+					time.Sleep(80 * time.Millisecond)
+					_ = c.Close()
+				}()
+			}
+		case CodeSetWaitPort:
+			port, _ := NewReader(payload).ReadUint32()
+			waitPortCh <- port
+		}
+	})
+
+	onlineCh := make(chan struct{}, 4)
+	reconnCh := make(chan struct{}, 4)
+
+	nm := NewNetManager(Config{
+		ServerAddr:          ms.addr(),
+		Username:            "alice",
+		Password:            "pw",
+		ListenAddr:          "127.0.0.1:0",
+		DialTimeout:         time.Second,
+		ReconnectMinBackoff: 20 * time.Millisecond,
+		ReconnectJitter:     10 * time.Millisecond,
+		ReconnectMaxBackoff: 80 * time.Millisecond,
+	}, Handlers{
+		OnStateChange: func(state ConnState, _ error) {
+			switch state {
+			case StateOnline:
+				select {
+				case onlineCh <- struct{}{}:
+				default:
+				}
+			case StateReconnecting:
+				select {
+				case reconnCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+
+	if err := nm.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nm.Close() }()
+
+	// First login + SetWaitPort.
+	select {
+	case <-onlineCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for initial online")
+	}
+	select {
+	case p := <-waitPortCh:
+		if p != uint32(nm.ListenPort()) || p == 0 {
+			t.Fatalf("unexpected SetWaitPort: %d vs %d", p, nm.ListenPort())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for SetWaitPort")
+	}
+
+	// Reconnect after forced drop.
+	select {
+	case <-reconnCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for StateReconnecting")
+	}
+	select {
+	case <-onlineCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for second StateOnline")
+	}
+}
+
+func TestNetManagerAuthFailedStopsReconnect(t *testing.T) {
+	var attempts atomic.Int32
+	ms := startMockServer(t, func(c net.Conn, code uint32, _ []byte) {
+		if code == CodeLogin {
+			attempts.Add(1)
+			sendServerFrame(c, CodeLogin, packLoginFailure(RejectInvalidPassword))
+		}
+	})
+
+	authFailedCh := make(chan struct{}, 1)
+	nm := NewNetManager(Config{
+		ServerAddr:          ms.addr(),
+		Username:            "alice",
+		Password:            "bad",
+		ListenAddr:          "127.0.0.1:0",
+		ReconnectMinBackoff: 10 * time.Millisecond,
+		ReconnectJitter:     5 * time.Millisecond,
+	}, Handlers{
+		OnStateChange: func(state ConnState, _ error) {
+			if state == StateAuthFailed {
+				select {
+				case authFailedCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+	if err := nm.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nm.Close() }()
+
+	select {
+	case <-authFailedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for StateAuthFailed")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("expected 1 login attempt after auth failure, got %d", got)
+	}
+}
+
+func TestNetManagerDirectAndIndirectPeerAndFileHandshake(t *testing.T) {
+	var mu sync.Mutex
+	serverConns := make(map[string]net.Conn)
+	peerAddrs := make(map[string]netip.AddrPort)
+
+	ms := startMockServer(t, func(c net.Conn, code uint32, payload []byte) {
+		r := NewReader(payload)
+		switch code {
+		case CodeLogin:
+			user, _ := r.ReadString()
+			mu.Lock()
+			serverConns[user] = c
+			mu.Unlock()
+			sendServerFrame(c, CodeLogin, packLoginSuccess("ok", netip.MustParseAddr("127.0.0.1")))
+
+		case CodeSetWaitPort:
+			port, _ := r.ReadUint32()
+			mu.Lock()
+			for u, sc := range serverConns {
+				if sc == c {
+					peerAddrs[u] = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port))
+				}
+			}
+			mu.Unlock()
+
+		case CodeGetPeerAddress:
+			target, _ := r.ReadString()
+			mu.Lock()
+			ap := peerAddrs[target]
+			mu.Unlock()
+			if !ap.IsValid() {
+				ap = netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
+			}
+			sendServerFrame(c, CodeGetPeerAddress, packGetPeerAddressResp(target, ap))
+
+		case CodeConnectToPeer:
+			tok, _ := r.ReadUint32()
+			target, _ := r.ReadString()
+			ct, _ := r.ReadString()
+			mu.Lock()
+			var caller string
+			for u, sc := range serverConns {
+				if sc == c {
+					caller = u
+				}
+			}
+			callerAP := peerAddrs[caller]
+			targetConn := serverConns[target]
+			mu.Unlock()
+			if targetConn != nil && callerAP.IsValid() {
+				sendServerFrame(targetConn, CodeConnectToPeer, packConnectToPeerEvent(caller, ConnType(ct), callerAP, tok))
+			}
+		}
+	})
+
+	// Alice and Bob both connect to the mock server.
+	aliceOnline := make(chan struct{}, 1)
+	bobOnline := make(chan struct{}, 1)
+	bobGotQueue := make(chan string, 2)
+	bobFileDone := make(chan []byte, 1)
+
+	var bob *NetManager
+	bob = NewNetManager(Config{
+		ServerAddr:  ms.addr(),
+		Username:    "bob",
+		Password:    "pw",
+		ListenAddr:  "127.0.0.1:0",
+		DialTimeout: time.Second,
+	}, Handlers{
+		OnStateChange: func(state ConnState, _ error) {
+			if state == StateOnline {
+				select {
+				case bobOnline <- struct{}{}:
+				default:
+				}
+			}
+		},
+		OnQueueUpload: func(username string, _ netip.AddrPort, msg *QueueUpload) {
+			bobGotQueue <- username + ":" + msg.FilePath
+			// Reply via PeerPool.
+			_ = bob.SendPeer(context.Background(), username, &PlaceInQueueResponse{
+				FilePath: msg.FilePath,
+				Place:    2,
+			})
+		},
+		OnIncomingFileConn: func(_ string, token uint32, conn net.Conn) {
+			defer func() { _ = conn.Close() }()
+			if token != 777 {
+				return
+			}
+			// Downloader sends FileOffset(4), then reads remaining bytes.
+			_, _ = conn.Write(FileOffset{Offset: 4}.Pack())
+			data, _ := io.ReadAll(conn)
+			bobFileDone <- data
+		},
+	})
+
+	alicePlaceCh := make(chan uint32, 1)
+	alice := NewNetManager(Config{
+		ServerAddr:  ms.addr(),
+		Username:    "alice",
+		Password:    "pw",
+		ListenAddr:  "127.0.0.1:0",
+		DialTimeout: time.Second,
+	}, Handlers{
+		OnStateChange: func(state ConnState, _ error) {
+			if state == StateOnline {
+				select {
+				case aliceOnline <- struct{}{}:
+				default:
+				}
+			}
+		},
+		OnPlaceInQueueResponse: func(_ string, msg *PlaceInQueueResponse) {
+			alicePlaceCh <- msg.Place
+		},
+	})
+
+	if err := alice.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = alice.Close() }()
+	if err := bob.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bob.Close() }()
+
+	<-aliceOnline
+	<-bobOnline
+	// Allow SetWaitPort to reach mockServer.
+	time.Sleep(30 * time.Millisecond)
+
+	// 1. Direct "P" peer message + pool reuse.
+	if err := alice.SendPeer(t.Context(), "bob", &QueueUpload{FilePath: `music\one.flac`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := alice.SendPeer(t.Context(), "bob", &QueueUpload{FilePath: `music\two.flac`}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := <-bobGotQueue; got != `alice:music\one.flac` {
+		t.Fatalf("got %q", got)
+	}
+	if got := <-bobGotQueue; got != `alice:music\two.flac` {
+		t.Fatalf("got %q", got)
+	}
+	if place := <-alicePlaceCh; place != 2 {
+		t.Fatalf("got place %d, want 2", place)
+	}
+
+	// 2. Indirect "P" fallback when Bob's advertised address is unreachable (port 1).
+	// Force Alice to re-lookup Bob at an unreachable port, so ConnectToPeer/PierceFireWall must succeed.
+	mu.Lock()
+	peerAddrs["bob"] = netip.MustParseAddrPort("127.0.0.1:1")
+	mu.Unlock()
+
+	carolOnline := make(chan struct{}, 1)
+	carol := NewNetManager(Config{
+		ServerAddr:      ms.addr(),
+		Username:        "carol",
+		Password:        "pw",
+		ListenAddr:      "127.0.0.1:0",
+		DialTimeout:     250 * time.Millisecond,
+		IndirectTimeout: 3 * time.Second,
+	}, Handlers{
+		OnStateChange: func(state ConnState, _ error) {
+			if state == StateOnline {
+				select {
+				case carolOnline <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+	if err := carol.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = carol.Close() }()
+	<-carolOnline
+	time.Sleep(30 * time.Millisecond)
+
+	if err := carol.SendPeer(t.Context(), "bob", &QueueUpload{FilePath: `music\indirect.flac`}); err != nil {
+		t.Fatalf("indirect SendPeer failed: %v", err)
+	}
+	if got := <-bobGotQueue; got != `carol:music\indirect.flac` {
+		t.Fatalf("got %q", got)
+	}
+
+	// 3. File ("F") handshake (indirect via Carol -> Bob using PierceFireWall + FileTransferInit + FileOffset).
+	fconn, err := carol.DialFile(t.Context(), "bob", 777)
+	if err != nil {
+		t.Fatalf("DialFile failed: %v", err)
+	}
+	fo, err := ReadFileOffset(fconn)
+	if err != nil || fo.Offset != 4 {
+		t.Fatalf("ReadFileOffset got %+v %v", fo, err)
+	}
+	payload := []byte("0123hello world")
+	if _, err := fconn.Write(payload[fo.Offset:]); err != nil {
+		t.Fatal(err)
+	}
+	_ = fconn.Close()
+
+	select {
+	case got := <-bobFileDone:
+		if !bytes.Equal(got, []byte("hello world")) {
+			t.Fatalf("file stream got %q", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for file stream")
+	}
+}
+
+func TestNetManagerDistribTreeAdoptionAndForwarding(t *testing.T) {
+	var mu sync.Mutex
+	serverConns := make(map[string]net.Conn)
+	branchRootUpdated := make(chan string, 4)
+
+	ms := startMockServer(t, func(c net.Conn, code uint32, payload []byte) {
+		r := NewReader(payload)
+		switch code {
+		case CodeLogin:
+			user, _ := r.ReadString()
+			mu.Lock()
+			serverConns[user] = c
+			mu.Unlock()
+			sendServerFrame(c, CodeLogin, packLoginSuccess("ok", netip.MustParseAddr("127.0.0.1")))
+		case CodeBranchRoot:
+			root, _ := r.ReadString()
+			branchRootUpdated <- root
+		}
+	})
+
+	// Spin up a fake parent listening for "D" PeerInit.
+	var lc net.ListenConfig
+	parentLn, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = parentLn.Close() }()
+	parentAP := netip.MustParseAddrPort(parentLn.Addr().String())
+
+	parentDone := make(chan struct{})
+	go func() {
+		defer close(parentDone)
+		c, err := parentLn.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		code, payload, err := ReadUint8Frame(c, MaxMsgSize16K)
+		if err != nil || code != CodePeerInit {
+			return
+		}
+		_, _ = UnpackPeerInitMessage(code, payload)
+
+		// Send branch level 1, branch root "rootnode", and a DistribSearch.
+		bLvl, _ := (&DistribBranchLevel{Level: 1}).Pack()
+		_ = WriteUint8Frame(c, CodeDistribBranchLevel, bLvl)
+		bRoot, _ := (&DistribBranchRoot{RootUsername: "rootnode"}).Pack()
+		_ = WriteUint8Frame(c, CodeDistribBranchRoot, bRoot)
+		bSearch, _ := (&DistribSearch{
+			Identifier:     DistribSearchIdentifier,
+			SearchUsername: "seeker",
+			Token:          555,
+			SearchTerm:     "boards of canada",
+		}).Pack()
+		_ = WriteUint8Frame(c, CodeDistribSearch, bSearch)
+		time.Sleep(200 * time.Millisecond)
+	}()
+
+	onlineCh := make(chan struct{}, 1)
+	searchCh := make(chan string, 1)
+
+	nm := NewNetManager(Config{
+		ServerAddr:  ms.addr(),
+		Username:    "leaf",
+		Password:    "pw",
+		ListenAddr:  "127.0.0.1:0",
+		DialTimeout: time.Second,
+	}, Handlers{
+		OnStateChange: func(state ConnState, _ error) {
+			if state == StateOnline {
+				select {
+				case onlineCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+		OnFileSearchRequest: func(_ context.Context, source MessageType, username string, token uint32, query string) {
+			if source == MsgTypeDistributed && token == 555 {
+				searchCh <- username + ":" + query
+			}
+		},
+	})
+	if err := nm.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nm.Close() }()
+
+	<-onlineCh
+
+	// Send PossibleParents to "leaf".
+	mu.Lock()
+	leafConn := serverConns["leaf"]
+	mu.Unlock()
+	w := NewWriter(32)
+	w.WriteUint32(1)
+	w.WriteString("parent1")
+	_ = w.WriteIP(parentAP.Addr())
+	w.WriteUint32(uint32(parentAP.Port()))
+	sendServerFrame(leafConn, CodePossibleParents, w.Bytes())
+
+	select {
+	case got := <-searchCh:
+		if got != "seeker:boards of canada" {
+			t.Fatalf("got %q", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for DistribSearch")
+	}
+
+	// Verify branch root updated to "rootnode" and branch level == 2.
+	foundRoot := false
+	timeout := time.After(2 * time.Second)
+	for !foundRoot {
+		select {
+		case r := <-branchRootUpdated:
+			if r == "rootnode" {
+				foundRoot = true
+			}
+		case <-timeout:
+			t.Fatal("timeout waiting for BranchRoot update to rootnode")
+		}
+	}
+	stats := nm.Stats()
+	if !stats.HasDistribParent || stats.DistribBranchLevel != 2 || stats.DistribBranchRoot != "rootnode" {
+		t.Fatalf("unexpected distrib stats: %+v", stats)
+	}
+	<-parentDone
+}
+
+func TestNetManagerCantConnectToPeerFastFail(t *testing.T) {
+	ms := startMockServer(t, func(c net.Conn, code uint32, payload []byte) {
+		r := NewReader(payload)
+		switch code {
+		case CodeLogin:
+			sendServerFrame(c, CodeLogin, packLoginSuccess("ok", netip.MustParseAddr("127.0.0.1")))
+		case CodeGetPeerAddress:
+			target, _ := r.ReadString()
+			// Unreachable port so direct dial fails quickly.
+			sendServerFrame(c, CodeGetPeerAddress, packGetPeerAddressResp(target, netip.MustParseAddrPort("127.0.0.1:1")))
+		case CodeConnectToPeer:
+			tok, _ := r.ReadUint32()
+			w := NewWriter(4)
+			w.WriteUint32(tok)
+			sendServerFrame(c, CodeCantConnectToPeer, w.Bytes())
+		}
+	})
+
+	onlineCh := make(chan struct{}, 1)
+	nm := NewNetManager(Config{
+		ServerAddr:      ms.addr(),
+		Username:        "alice",
+		Password:        "pw",
+		ListenAddr:      "127.0.0.1:0",
+		DialTimeout:     250 * time.Millisecond,
+		IndirectTimeout: 10 * time.Second, // long timeout; CantConnectToPeer must fast-fail
+	}, Handlers{
+		OnStateChange: func(state ConnState, _ error) {
+			if state == StateOnline {
+				select {
+				case onlineCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+	if err := nm.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nm.Close() }()
+	<-onlineCh
+
+	start := time.Now()
+	err := nm.SendPeer(t.Context(), "unreachable", &QueueUpload{FilePath: "a.mp3"})
+	if !errors.Is(err, ErrPeerConnectFailed) {
+		t.Fatalf("got %v, want ErrPeerConnectFailed", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("CantConnectToPeer took %v, expected fast fail", elapsed)
+	}
+}
+
+func TestNetManagerStrictResponseFilter(t *testing.T) {
+	ms := startMockServer(t, func(c net.Conn, code uint32, _ []byte) {
+		if code == CodeLogin {
+			sendServerFrame(c, CodeLogin, packLoginSuccess("ok", netip.MustParseAddr("127.0.0.1")))
+		}
+	})
+
+	onlineCh := make(chan struct{}, 1)
+	gotSearch := make(chan uint32, 2)
+	gotBrowse := make(chan string, 2)
+
+	nm := NewNetManager(Config{
+		ServerAddr:           ms.addr(),
+		Username:             "alice",
+		Password:             "pw",
+		ListenAddr:           "127.0.0.1:0",
+		DialTimeout:          time.Second,
+		StrictResponseFilter: true,
+	}, Handlers{
+		OnStateChange: func(state ConnState, _ error) {
+			if state == StateOnline {
+				select {
+				case onlineCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+		OnFileSearchResponse: func(_ string, msg *FileSearchResponse) {
+			gotSearch <- msg.Token
+		},
+		OnSharedFileListResponse: func(username string, _ *SharedFileListResponse) {
+			gotBrowse <- username
+		},
+	})
+	if err := nm.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nm.Close() }()
+	<-onlineCh
+
+	// Register search token 100 and expect browse from "friend".
+	nm.RegisterSearchToken(100)
+	nm.ExpectBrowse("friend")
+
+	// Simulate peer "stranger" connecting and sending unsolicited search token 999 and expected token 100.
+	var d net.Dialer
+	c1, err := d.DialContext(t.Context(), "tcp", netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), nm.ListenPort()).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	piPayload, _ := (&PeerInit{InitUsername: "stranger", ConnType: ConnPeer}).Pack()
+	_ = WriteUint8Frame(c1, CodePeerInit, piPayload)
+
+	badFSR, _ := (&FileSearchResponse{SearchUsername: "stranger", Token: 999}).Pack()
+	_ = WriteUint32Frame(c1, CodeFileSearchResponse, badFSR)
+	goodFSR, _ := (&FileSearchResponse{SearchUsername: "stranger", Token: 100}).Pack()
+	_ = WriteUint32Frame(c1, CodeFileSearchResponse, goodFSR)
+	_ = c1.Close()
+
+	select {
+	case tok := <-gotSearch:
+		if tok != 100 {
+			t.Fatalf("got unexpected search token %d", tok)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for allowed FileSearchResponse")
+	}
+
+	// Unsolicited SharedFileListResponse from "stranger" is dropped; from "friend" is delivered.
+	c2, err := d.DialContext(t.Context(), "tcp", netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), nm.ListenPort()).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	piBad, _ := (&PeerInit{InitUsername: "stranger", ConnType: ConnPeer}).Pack()
+	_ = WriteUint8Frame(c2, CodePeerInit, piBad)
+	sflBody, _ := (&SharedFileListResponse{}).Pack()
+	_ = WriteUint32Frame(c2, CodeSharedFileListResponse, sflBody)
+	_ = c2.Close()
+
+	c3, err := d.DialContext(t.Context(), "tcp", netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), nm.ListenPort()).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	piGood, _ := (&PeerInit{InitUsername: "friend", ConnType: ConnPeer}).Pack()
+	_ = WriteUint8Frame(c3, CodePeerInit, piGood)
+	_ = WriteUint32Frame(c3, CodeSharedFileListResponse, sflBody)
+	_ = c3.Close()
+
+	select {
+	case u := <-gotBrowse:
+		if u != "friend" {
+			t.Fatalf("got browse from %q, want friend", u)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for allowed SharedFileListResponse")
+	}
+}

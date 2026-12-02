@@ -1,0 +1,18 @@
+# Binaries & build outputs
+/sovlseekd
+/sovlseekd.exe
+*.exe
+*.test
+*.out
+
+# Local runtime data & config
+*.db
+*.db-wal
+*.db-shm
+*.log
+config.json
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+

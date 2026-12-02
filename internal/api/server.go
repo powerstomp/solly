@@ -1,0 +1,110 @@
+package api
+
+import (
+	"errors"
+	"net/http"
+
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/adapters/humago"
+
+	"github.com/powerstomp/sovlseek/internal/transfers"
+)
+
+// Option customizes API construction.
+type Option func(*options)
+
+type options struct {
+	deps     Dependencies
+	security SecurityConfig
+}
+
+// WithDependencies attaches backend services to the HTTP API.
+func WithDependencies(deps Dependencies) Option {
+	return func(o *options) {
+		o.deps = deps
+	}
+}
+
+// WithSecurity configures bind-address, auth-token, and Origin checks.
+func WithSecurity(sec SecurityConfig) Option {
+	return func(o *options) {
+		o.security = sec
+	}
+}
+
+// NewHandler constructs the HTTP handler with OpenAPI 3.1 routes and security middleware.
+func NewHandler(opts ...Option) http.Handler {
+	handler, _ := NewAPI(opts...)
+	return handler
+}
+
+// NewAPI constructs the HTTP handler and underlying huma.API instance.
+func NewAPI(opts ...Option) (http.Handler, huma.API) {
+	cfg := options{
+		security: SecurityConfig{
+			ListenAddr: "127.0.0.1:8080",
+		},
+	}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
+	mux := http.NewServeMux()
+	humaCfg := huma.DefaultConfig("sovlseek", "0.1.0")
+	humaCfg.Info.Description = "Headless Soulseek daemon control plane and SSE stream"
+	if cfg.security.AuthToken != "" {
+		humaCfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
+			"bearerAuth": {
+				Type:         "http",
+				Scheme:       "bearer",
+				BearerFormat: "token",
+			},
+		}
+		humaCfg.Security = []map[string][]string{
+			{"bearerAuth": {}},
+		}
+	}
+
+	api := humago.New(mux, humaCfg)
+
+	registerSystemRoutes(api, cfg.deps)
+	registerShareRoutes(api, cfg.deps)
+	registerSearchRoutes(api, cfg.deps)
+	registerBrowseRoutes(api, cfg.deps)
+	registerTransferRoutes(api, cfg.deps)
+	registerChatRoutes(api, cfg.deps)
+	registerPeerRoutes(api, cfg.deps)
+	registerSSERoute(api, cfg.deps)
+
+	return securityMiddleware(cfg.security, mux), api
+}
+
+type statusMessageOutput struct {
+	Body struct {
+		Status string `json:"status"`
+	}
+}
+
+func okStatus() *statusMessageOutput {
+	out := &statusMessageOutput{}
+	out.Body.Status = "ok"
+	return out
+}
+
+func mapErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, ErrNotFound), errors.Is(err, transfers.ErrTransferNotFound):
+		return huma.Error404NotFound(err.Error())
+	case errors.Is(err, ErrInvalidInput), errors.Is(err, transfers.ErrInvalidRequest):
+		return huma.Error400BadRequest(err.Error())
+	case errors.Is(err, ErrConflict), errors.Is(err, transfers.ErrInvalidState):
+		return huma.Error409Conflict(err.Error())
+	case errors.Is(err, ErrUnavailable):
+		return huma.Error503ServiceUnavailable(err.Error())
+	default:
+		return huma.Error500InternalServerError(err.Error())
+	}
+}

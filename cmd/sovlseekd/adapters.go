@@ -1,0 +1,449 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/powerstomp/sovlseek/internal/config"
+	"github.com/powerstomp/sovlseek/internal/events"
+	"github.com/powerstomp/sovlseek/internal/metadata"
+	"github.com/powerstomp/sovlseek/internal/search"
+	"github.com/powerstomp/sovlseek/internal/shares"
+	"github.com/powerstomp/sovlseek/internal/slsk"
+	"github.com/powerstomp/sovlseek/internal/store"
+	"github.com/powerstomp/sovlseek/internal/transfers"
+)
+
+// metaCacheAdapter bridges store.DB to shares.MetadataCache + shares.MetadataBulkLoader.
+type metaCacheAdapter struct {
+	db *store.DB
+}
+
+func (a metaCacheAdapter) GetMetadata(ctx context.Context, realPath string) (shares.CachedMetadata, bool, error) {
+	rec, ok, err := a.db.GetMetadata(ctx, realPath)
+	if err != nil || !ok {
+		return shares.CachedMetadata{}, ok, err
+	}
+	return toCachedMeta(rec), true, nil
+}
+
+func (a metaCacheAdapter) PutMetadataBatch(ctx context.Context, items []shares.CachedMetadata) error {
+	recs := make([]store.MetadataRecord, len(items))
+	for i, it := range items {
+		recs[i] = store.MetadataRecord{
+			RealPath:   it.RealPath,
+			MtimeNs:    it.MtimeNs,
+			Size:       it.Size,
+			Duration:   it.Duration,
+			Bitrate:    it.Bitrate,
+			SampleRate: it.SampleRate,
+			BitDepth:   it.BitDepth,
+			Flags:      it.Flags,
+		}
+	}
+	return a.db.UpsertMetadataBatch(ctx, recs)
+}
+
+func (a metaCacheAdapter) LoadAllMetadata(ctx context.Context) (map[string]shares.CachedMetadata, error) {
+	all, err := a.db.LoadAllMetadata(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]shares.CachedMetadata, len(all))
+	for k, rec := range all {
+		out[k] = toCachedMeta(rec)
+	}
+	return out, nil
+}
+
+func toCachedMeta(rec store.MetadataRecord) shares.CachedMetadata {
+	return shares.CachedMetadata{
+		RealPath:   rec.RealPath,
+		MtimeNs:    rec.MtimeNs,
+		Size:       rec.Size,
+		Duration:   rec.Duration,
+		Bitrate:    rec.Bitrate,
+		SampleRate: rec.SampleRate,
+		BitDepth:   rec.BitDepth,
+		Flags:      rec.Flags,
+	}
+}
+
+// metaParserAdapter bridges internal/metadata to shares.MetadataParser.
+type metaParserAdapter struct{}
+
+func (metaParserAdapter) ParseAudio(path string) (shares.AudioMeta, error) {
+	info, err := metadata.ParseFile(path)
+	if err != nil {
+		return shares.AudioMeta{}, err
+	}
+	var flags uint8
+	if info.IsVBR {
+		flags |= shares.FlagVBR
+	}
+	if info.IsLossless {
+		flags |= shares.FlagLossless
+	}
+	return shares.AudioMeta{
+		Duration:   info.Duration,
+		Bitrate:    info.Bitrate,
+		SampleRate: info.SampleRate,
+		BitDepth:   info.BitDepth,
+		Flags:      flags,
+	}, nil
+}
+
+// transferStoreAdapter bridges store.DB to transfers.TransferStore.
+type transferStoreAdapter struct {
+	db *store.DB
+}
+
+func (a transferStoreAdapter) UpsertTransfer(ctx context.Context, rec transfers.PersistenceRecord) error {
+	return a.db.UpsertTransfer(ctx, store.TransferRecord{
+		ID:        rec.ID,
+		Direction: uint8(rec.Dir),
+		State:     uint8(rec.State),
+		Username:  rec.Username,
+		VirtPath:  rec.VirtPath,
+		LocalPath: rec.LocalPath,
+		Size:      rec.Size,
+		BytesDone: rec.BytesDone,
+		Error:     rec.Err,
+		CreatedAt: rec.CreatedAt,
+		UpdatedAt: rec.UpdatedAt,
+	})
+}
+
+func (a transferStoreAdapter) UpdateTransferProgress(ctx context.Context, id string, state transfers.State, bytesDone uint64, errMsg string, updatedAt time.Time) error {
+	err := a.db.UpdateTransferState(ctx, store.TransferCheckpoint{
+		ID:        id,
+		State:     uint8(state),
+		BytesDone: bytesDone,
+		Error:     errMsg,
+		UpdatedAt: updatedAt,
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+func (a transferStoreAdapter) DeleteTransfer(ctx context.Context, id string) error {
+	err := a.db.DeleteTransfer(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+func (a transferStoreAdapter) ListTransfers(ctx context.Context) ([]transfers.PersistenceRecord, error) {
+	rows, err := a.db.ListTransfers(ctx, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]transfers.PersistenceRecord, len(rows))
+	for i, r := range rows {
+		out[i] = transfers.PersistenceRecord{
+			ID:        r.ID,
+			Dir:       transfers.Direction(r.Direction),
+			State:     transfers.State(r.State),
+			Username:  r.Username,
+			VirtPath:  r.VirtPath,
+			LocalPath: r.LocalPath,
+			Size:      r.Size,
+			BytesDone: r.BytesDone,
+			Err:       r.Error,
+			CreatedAt: r.CreatedAt,
+			UpdatedAt: r.UpdatedAt,
+		}
+	}
+	return out, nil
+}
+
+// shareResolverAdapter bridges shares.Store to transfers.ShareResolver.
+type shareResolverAdapter struct {
+	shares *shares.Store
+}
+
+func (a shareResolverAdapter) ResolveUpload(_ string, virtPath string, isBuddy bool) (string, uint64, bool) {
+	cat := a.shares.Current()
+	if cat == nil {
+		return "", 0, false
+	}
+	tier := shares.PermPublic
+	if isBuddy {
+		tier = shares.PermBuddy
+	}
+	realPath, entry, ok := cat.ResolveUpload(virtPath, tier)
+	if !ok {
+		return "", 0, false
+	}
+	return realPath, entry.Size, true
+}
+
+// peerPolicyCache caches buddy/ban/ignore/online peer flags for lock-free hot checks.
+type peerPolicyCache struct {
+	mu      sync.RWMutex
+	buddies map[string]bool
+	banned  map[string]bool
+	ignored map[string]bool
+	online  map[string]bool
+}
+
+func newPeerPolicyCache() *peerPolicyCache {
+	return &peerPolicyCache{
+		buddies: make(map[string]bool),
+		banned:  make(map[string]bool),
+		ignored: make(map[string]bool),
+		online:  make(map[string]bool),
+	}
+}
+
+func (p *peerPolicyCache) LoadFromRecords(recs []store.PeerRecord) {
+	p.mu.Lock()
+	clear(p.buddies)
+	clear(p.banned)
+	clear(p.ignored)
+	for _, r := range recs {
+		if r.IsBuddy {
+			p.buddies[r.Username] = true
+		}
+		if r.IsBanned {
+			p.banned[r.Username] = true
+		}
+		if r.IsIgnored {
+			p.ignored[r.Username] = true
+		}
+	}
+	p.mu.Unlock()
+}
+
+func (p *peerPolicyCache) UpdateFlags(username string, isBuddy, isBanned, isIgnored bool) {
+	p.mu.Lock()
+	if isBuddy {
+		p.buddies[username] = true
+	} else {
+		delete(p.buddies, username)
+	}
+	if isBanned {
+		p.banned[username] = true
+	} else {
+		delete(p.banned, username)
+	}
+	if isIgnored {
+		p.ignored[username] = true
+	} else {
+		delete(p.ignored, username)
+	}
+	p.mu.Unlock()
+}
+
+func (p *peerPolicyCache) Remove(username string) {
+	p.mu.Lock()
+	delete(p.buddies, username)
+	delete(p.banned, username)
+	delete(p.ignored, username)
+	p.mu.Unlock()
+}
+
+func (p *peerPolicyCache) SetOnline(username string, online bool) {
+	p.mu.Lock()
+	if online {
+		p.online[username] = true
+	} else {
+		p.online[username] = false
+	}
+	p.mu.Unlock()
+}
+
+func (p *peerPolicyCache) IsBuddy(username string) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.buddies[username]
+}
+
+func (p *peerPolicyCache) IsBanned(username string) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.banned[username]
+}
+
+func (p *peerPolicyCache) IsIgnored(username string) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.ignored[username]
+}
+
+func (p *peerPolicyCache) IsOnline(username string) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	v, known := p.online[username]
+	if !known {
+		return true
+	}
+	return v
+}
+
+func (p *peerPolicyCache) TierFor(username string) shares.PermTier {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.banned[username] {
+		return shares.PermBanned
+	}
+	if p.buddies[username] {
+		return shares.PermBuddy
+	}
+	return shares.PermPublic
+}
+
+// transferNetAdapter routes PeerSender + FileConnector calls to the active slsk.NetManager.
+type transferNetAdapter struct {
+	d *daemon
+}
+
+func (a transferNetAdapter) SendQueueUpload(ctx context.Context, username, virtPath string) error {
+	nm := a.d.currentNet()
+	if nm == nil {
+		return slsk.ErrNotConnected
+	}
+	return nm.SendPeer(ctx, username, &slsk.QueueUpload{FilePath: virtPath})
+}
+
+func (a transferNetAdapter) SendPlaceInQueueRequest(ctx context.Context, username, virtPath string) error {
+	nm := a.d.currentNet()
+	if nm == nil {
+		return slsk.ErrNotConnected
+	}
+	return nm.SendPeer(ctx, username, &slsk.PlaceInQueueRequest{FilePath: virtPath})
+}
+
+func (a transferNetAdapter) SendPlaceInQueueResponse(ctx context.Context, username, virtPath string, place uint32) error {
+	nm := a.d.currentNet()
+	if nm == nil {
+		return slsk.ErrNotConnected
+	}
+	return nm.SendPeer(ctx, username, &slsk.PlaceInQueueResponse{FilePath: virtPath, Place: place})
+}
+
+func (a transferNetAdapter) SendTransferRequest(ctx context.Context, username string, dir transfers.Direction, token uint32, virtPath string, size uint64) error {
+	nm := a.d.currentNet()
+	if nm == nil {
+		return slsk.ErrNotConnected
+	}
+	sdir := slsk.TransferDownload
+	if dir == transfers.DirUpload {
+		sdir = slsk.TransferUpload
+	}
+	return nm.SendPeer(ctx, username, &slsk.TransferRequest{
+		Direction: sdir,
+		Token:     token,
+		FilePath:  virtPath,
+		FileSize:  size,
+	})
+}
+
+func (a transferNetAdapter) SendTransferResponse(ctx context.Context, username string, token uint32, allowed bool, reason string) error {
+	nm := a.d.currentNet()
+	if nm == nil {
+		return slsk.ErrNotConnected
+	}
+	return nm.SendPeer(ctx, username, &slsk.TransferResponse{
+		Token:   token,
+		Allowed: allowed,
+		Reason:  reason,
+	})
+}
+
+func (a transferNetAdapter) SendUploadDenied(ctx context.Context, username, virtPath, reason string) error {
+	nm := a.d.currentNet()
+	if nm == nil {
+		return slsk.ErrNotConnected
+	}
+	return nm.SendPeer(ctx, username, &slsk.UploadDenied{FilePath: virtPath, Reason: reason})
+}
+
+func (a transferNetAdapter) SendUploadFailed(ctx context.Context, username, virtPath string) error {
+	nm := a.d.currentNet()
+	if nm == nil {
+		return slsk.ErrNotConnected
+	}
+	return nm.SendPeer(ctx, username, &slsk.UploadFailed{FilePath: virtPath})
+}
+
+func (a transferNetAdapter) SendUploadSpeed(ctx context.Context, speedBps uint32) error {
+	nm := a.d.currentNet()
+	if nm == nil {
+		return slsk.ErrNotConnected
+	}
+	return nm.SendServer(ctx, &slsk.SendUploadSpeed{Speed: speedBps})
+}
+
+func (a transferNetAdapter) DialFile(ctx context.Context, username string, token uint32) (net.Conn, error) {
+	nm := a.d.currentNet()
+	if nm == nil {
+		return nil, slsk.ErrNotConnected
+	}
+	return nm.DialFile(ctx, username, token)
+}
+
+// searchEventAdapter maps search.UpdatedEvent into events.SearchUpdatedPayload with session Query.
+type searchEventAdapter struct {
+	d *daemon
+}
+
+func (a searchEventAdapter) Publish(typ events.Type, payload any) {
+	if typ == events.TypeSearchUpdated {
+		if ev, ok := payload.(search.UpdatedEvent); ok {
+			var query string
+			if sess, found := a.d.searchMgr.Get(ev.SessionID); found {
+				query = sess.Summary().Query
+			}
+			a.d.broker.Publish(typ, events.SearchUpdatedPayload{
+				SearchID:  ev.SessionID,
+				Token:     ev.Token,
+				Query:     query,
+				HitCount:  ev.HitCount,
+				PeerCount: ev.PeerCount,
+				Revision:  ev.Revision,
+				Idle:      ev.Idle,
+			})
+			return
+		}
+	}
+	a.d.broker.Publish(typ, payload)
+}
+
+func transfersConfigFromApp(cfg config.Config) transfers.Config {
+	tc := transfers.DefaultConfig()
+	tc.DownloadDir = cfg.DownloadDir
+	tc.IncompleteDir = cfg.IncompleteDir
+	tc.UsernameSubfolders = cfg.UsernameSubfolders
+	tc.UploadSlots = max(cfg.UploadSlots, 1)
+	tc.QueueFileLimit = cfg.MaxUserQueueFiles
+	tc.QueueSizeLimitMB = cfg.MaxQueueSize
+	tc.PreferFriends = cfg.PreferBuddies
+	tc.FriendsNoLimits = cfg.BuddiesNoLimits
+	tc.DownloadLimitKBps = uint64(max(cfg.MaxDownloadSpeedKBps, 0))
+	tc.UploadLimitKBps = uint64(max(cfg.MaxUploadSpeedKBps, 0))
+	return tc
+}
+
+func shareRootsFromConfig(cfg config.Config) []shares.ShareRoot {
+	roots := make([]shares.ShareRoot, len(cfg.Shares))
+	for i, s := range cfg.Shares {
+		tier := shares.PermPublic
+		if s.BuddyOnly {
+			tier = shares.PermBuddy
+		}
+		roots[i] = shares.ShareRoot{
+			VirtualName:   s.VirtualName,
+			VirtualPrefix: s.VirtualPrefix(),
+			RealPath:      s.Path,
+			Tier:          tier,
+		}
+	}
+	return roots
+}

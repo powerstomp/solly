@@ -1,0 +1,364 @@
+package search_test
+
+import (
+	"bytes"
+	"compress/zlib"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/RoaringBitmap/roaring/v2"
+
+	"github.com/powerstomp/sovlseek/internal/events"
+	"github.com/powerstomp/sovlseek/internal/search"
+	"github.com/powerstomp/sovlseek/internal/shares"
+)
+
+func buildTestCatalog(entries []shares.FileEntry, buddyIDs []uint32) *shares.ShareCatalog {
+	cat := &shares.ShareCatalog{
+		Files:    entries,
+		Postings: make(map[string]*roaring.Bitmap),
+	}
+	for i, e := range entries {
+		id := uint32(i)
+		for _, tok := range shares.Tokenize(e.VirtPath) {
+			bm := cat.Postings[tok]
+			if bm == nil {
+				bm = roaring.New()
+				cat.Postings[tok] = bm
+			}
+			bm.Add(id)
+		}
+	}
+	for _, bm := range cat.Postings {
+		bm.RunOptimize()
+	}
+	if len(buddyIDs) > 0 {
+		cat.BuddyMask = roaring.New()
+		cat.BuddyMask.AddMany(buddyIDs)
+		cat.BuddyMask.RunOptimize()
+	}
+	return cat
+}
+
+func TestParseInboundQuery(t *testing.T) {
+	pq := search.ParseInboundQuery(`Miles Davis *lac -mp3 -demo+live don't`)
+	if !slices.Equal(pq.Included, []string{"davis", "don", "miles", "t"}) {
+		t.Fatalf("Included = %#v", pq.Included)
+	}
+	if !slices.Equal(pq.Partial, []string{"lac"}) {
+		t.Fatalf("Partial = %#v", pq.Partial)
+	}
+	if !slices.Equal(pq.Excluded, []string{"demo", "live", "mp3"}) {
+		t.Fatalf("Excluded = %#v", pq.Excluded)
+	}
+
+	// Only partial/excluded without included word -> Included empty.
+	pq2 := search.ParseInboundQuery(`*lac -mp3`)
+	if len(pq2.Included) != 0 {
+		t.Fatalf("expected empty Included for query without full word, got %#v", pq2.Included)
+	}
+}
+
+func TestEvaluateInboundRoaringAndBuddyMask(t *testing.T) {
+	entries := []shares.FileEntry{
+		{VirtPath: `Music\Linux\ubuntu-desktop.iso`, Size: 1000},
+		{VirtPath: `Music\Linux\debian-system.iso`, Size: 2000},
+		{VirtPath: `Music\Linux\arch-system.iso`, Size: 3000},
+		{VirtPath: `Music\BSD\freebsd.iso`, Size: 4000},
+		{VirtPath: `Music\Banned\linux distro.iso`, Size: 5000},
+		{VirtPath: `Buddy\Secret\arch-system.flac`, Size: 6000, SampleRate: 44100, BitDepth: 16, Flags: shares.FlagLossless},
+	}
+	cat := buildTestCatalog(entries, []uint32{5})
+
+	// Require at least one included word.
+	if res := search.EvaluateInbound(cat, "*stem -linux", search.EvalOptions{
+		Tier:       shares.PermPublic,
+		MaxResults: 100,
+	}); res.Total() != 0 {
+		t.Fatalf("expected 0 results when no complete included word, got %d", res.Total())
+	}
+
+	// MinSearchChars check.
+	if res := search.EvaluateInbound(cat, "ab", search.EvalOptions{
+		Tier:           shares.PermPublic,
+		MaxResults:     100,
+		MinSearchChars: 3,
+	}); res.Total() != 0 {
+		t.Fatalf("expected 0 results below MinSearchChars, got %d", res.Total())
+	}
+
+	// Banned peer gets nothing.
+	if res := search.EvaluateInbound(cat, "iso", search.EvalOptions{
+		Tier:       shares.PermBanned,
+		MaxResults: 100,
+	}); res.Total() != 0 {
+		t.Fatalf("expected 0 results for PermBanned, got %d", res.Total())
+	}
+
+	// Wildcard *stem + exclusion -debian + excluded phrase "linux distro".
+	res := search.EvaluateInbound(cat, "iso *stem -debian", search.EvalOptions{
+		Tier:            shares.PermPublic,
+		MaxResults:      100,
+		ExcludedPhrases: []string{"Linux Distro"},
+	})
+	if len(res.Public) != 1 || res.Public[0].VirtPath != `Music\Linux\arch-system.iso` || len(res.Private) != 0 {
+		t.Fatalf("unexpected wild+excl result: %+v", res)
+	}
+
+	// Public requester with RevealBuddyShares=false vs true vs PermBuddy.
+	resNoReveal := search.EvaluateInbound(cat, "arch", search.EvalOptions{
+		Tier:              shares.PermPublic,
+		RevealBuddyShares: false,
+		MaxResults:        100,
+	})
+	if len(resNoReveal.Public) != 1 || len(resNoReveal.Private) != 0 {
+		t.Fatalf("RevealBuddyShares=false unexpected: %+v", resNoReveal)
+	}
+
+	resReveal := search.EvaluateInbound(cat, "arch", search.EvalOptions{
+		Tier:              shares.PermPublic,
+		RevealBuddyShares: true,
+		MaxResults:        100,
+	})
+	if len(resReveal.Public) != 1 || len(resReveal.Private) != 1 || resReveal.Private[0].VirtPath != `Buddy\Secret\arch-system.flac` {
+		t.Fatalf("RevealBuddyShares=true unexpected: %+v", resReveal)
+	}
+
+	resBuddy := search.EvaluateInbound(cat, "arch", search.EvalOptions{
+		Tier:              shares.PermBuddy,
+		RevealBuddyShares: false,
+		MaxResults:        100,
+	})
+	if len(resBuddy.Public) != 2 || len(resBuddy.Private) != 0 {
+		t.Fatalf("PermBuddy unexpected: %+v", resBuddy)
+	}
+
+	// PackFileSearchResponse zlib round-trip check.
+	packed, err := search.PackFileSearchResponse("alice", 77, true, 512000, 2, resReveal)
+	if err != nil {
+		t.Fatalf("PackFileSearchResponse: %v", err)
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(packed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = zr.Close() }()
+	raw, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userLen := binary.LittleEndian.Uint32(raw[:4])
+	if string(raw[4:4+userLen]) != "alice" {
+		t.Fatalf("packed username = %q", string(raw[4:4+userLen]))
+	}
+}
+
+func TestEvaluateInboundMaxResultsCap(t *testing.T) {
+	entries := make([]shares.FileEntry, 250)
+	for i := range entries {
+		entries[i] = shares.FileEntry{
+			VirtPath: fmt.Sprintf(`Music\Album\track-%03d.flac`, i),
+			Size:     uint64(1000 + i),
+		}
+	}
+	cat := buildTestCatalog(entries, nil)
+
+	res := search.EvaluateInbound(cat, "flac", search.EvalOptions{
+		Tier:       shares.PermPublic,
+		MaxResults: 40,
+	})
+	if res.Total() != 40 {
+		t.Fatalf("Total = %d, want 40", res.Total())
+	}
+	// Verify results are sorted and deduplicated.
+	for i := 1; i < len(res.Public); i++ {
+		if res.Public[i-1].VirtPath >= res.Public[i].VirtPath {
+			t.Fatalf("results not strictly sorted/distinct at %d: %q >= %q", i, res.Public[i-1].VirtPath, res.Public[i].VirtPath)
+		}
+	}
+}
+
+func TestOutboundManagerTickerAndIdle(t *testing.T) {
+	broker := events.NewBroker()
+	ch, unsub := broker.Subscribe(16)
+	defer unsub()
+
+	mgr := search.NewManagerWithOptions(search.ManagerOptions{
+		Publisher:   broker,
+		TickPeriod:  30 * time.Millisecond,
+		IdleTimeout: 80 * time.Millisecond,
+	})
+
+	sess, err := mgr.StartSession("miles davis", search.ModeGlobal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go mgr.Run(ctx)
+
+	ok := mgr.AddResponse(sess.Token, search.PeerResponse{
+		Username:      "peer1",
+		Country:       "US",
+		UploadSpeed:   100000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Music\Miles\01.flac`, Size: 50000, SampleRate: 44100, BitDepth: 16},
+		},
+	})
+	if !ok {
+		t.Fatal("AddResponse returned false")
+	}
+
+	// Wait for dirty tick event.
+	select {
+	case ev := <-ch:
+		if ev.Type != events.TypeSearchUpdated {
+			t.Fatalf("event type = %q, want %q", ev.Type, events.TypeSearchUpdated)
+		}
+		payload, ok := ev.Payload.(search.UpdatedEvent)
+		if !ok || payload.SessionID != sess.ID || payload.HitCount != 1 || payload.Idle {
+			t.Fatalf("unexpected payload: %+v", ev.Payload)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for search.updated event")
+	}
+
+	// Wait for idle transition event.
+	select {
+	case ev := <-ch:
+		payload, ok := ev.Payload.(search.UpdatedEvent)
+		if !ok || !payload.Idle {
+			t.Fatalf("expected Idle=true event, got %+v", ev.Payload)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for idle search.updated event")
+	}
+
+	if !mgr.Remove(sess.ID) || mgr.Count() != 0 {
+		t.Fatalf("Remove failed, count=%d", mgr.Count())
+	}
+}
+
+func TestOutboundQueryFilterSortPaginateAndNoCap(t *testing.T) {
+	mgr := search.NewManager()
+	sess, err := mgr.StartSession("jazz", search.ModeGlobal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify no arbitrary hit cap: add 2500 hits.
+	files := make([]search.ResponseFile, 2500)
+	for i := range files {
+		files[i] = search.ResponseFile{
+			VirtPath: fmt.Sprintf(`Bulk\Album\track-%04d.mp3`, i),
+			Size:     uint64(1000 + i),
+			Bitrate:  192,
+			Duration: 180,
+		}
+	}
+	sess.AddResponse(search.PeerResponse{
+		Username:    "bulkpeer",
+		Country:     "DE",
+		UploadSpeed: 50000,
+		Files:       files,
+	})
+	if sess.HitCount() != 2500 {
+		t.Fatalf("HitCount = %d, want 2500 (no arbitrary cap)", sess.HitCount())
+	}
+
+	// Add specialized hits from multiple peers for sorting/filtering tests.
+	sess.AddResponse(search.PeerResponse{
+		Username:      "alice",
+		Country:       "US",
+		UploadSpeed:   900000,
+		QueueLen:      0,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Jazz\Miles\01 - So What.flac`, Size: 40_000_000, Duration: 562, SampleRate: 96000, BitDepth: 24},
+			{VirtPath: `Jazz\Miles\02 - Blue in Green (Live).mp3`, Size: 8_000_000, Duration: 327, Bitrate: 320, IsVBR: false, IsPrivate: true},
+		},
+	})
+	sess.AddResponse(search.PeerResponse{
+		Username:      "bob",
+		Country:       "GB",
+		UploadSpeed:   200000,
+		QueueLen:      5,
+		SlotAvailable: false,
+		Files: []search.ResponseFile{
+			{VirtPath: `Jazz\Coltrane\01 - Giant Steps.flac`, Size: 30_000_000, Duration: 283, SampleRate: 44100, BitDepth: 16},
+		},
+	})
+
+	// Filter: lossless, slot available, public only, exclude "live".
+	res := sess.QueryResults(search.QueryParams{
+		Include:      "jazz",
+		Exclude:      "live",
+		Exts:         []string{".FLAC"},
+		LosslessOnly: true,
+		SlotOnly:     true,
+		PublicOnly:   true,
+		MinBitDepth:  24,
+	})
+	if res.FilteredHits != 1 || res.Items[0].Username != "alice" || res.Items[0].Filename != "01 - So What.flac" {
+		t.Fatalf("filtered query unexpected: %+v", res)
+	}
+
+	// Sort by quality descending across non-bulk items.
+	resSorted := sess.QueryResults(search.QueryParams{
+		Include: "jazz",
+		Sort:    search.SortQuality,
+		Dir:     search.OrderDesc,
+		Offset:  1,
+		Limit:   1,
+	})
+	if resSorted.FilteredHits != 3 || len(resSorted.Items) != 1 || resSorted.Items[0].Username != "bob" {
+		t.Fatalf("sorted paginated query unexpected: %+v", resSorted)
+	}
+
+	// Out of range offset returns empty slice without panic.
+	emptyPage := sess.QueryResults(search.QueryParams{Offset: 99999, Limit: 10})
+	if len(emptyPage.Items) != 0 {
+		t.Fatalf("expected 0 items for high offset, got %d", len(emptyPage.Items))
+	}
+}
+
+func TestOutboundConcurrentAccess(t *testing.T) {
+	mgr := search.NewManager()
+	sess, err := mgr.StartSession("ambient", search.ModeGlobal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 50 {
+				mgr.AddResponse(sess.Token, search.PeerResponse{
+					Username:      fmt.Sprintf("user-%d", id),
+					UploadSpeed:   uint32(1000 * (i + 1)),
+					SlotAvailable: i%2 == 0,
+					Files: []search.ResponseFile{
+						{VirtPath: fmt.Sprintf(`Ambient\Track-%d-%d.flac`, id, i), Size: uint64(1000 + i), BitDepth: 16, SampleRate: 44100},
+					},
+				})
+				_ = sess.QueryResults(search.QueryParams{Sort: search.SortSpeed, Dir: search.OrderDesc, Limit: 10})
+				_ = mgr.Tick(time.Now().UTC())
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	if sess.HitCount() != 200 {
+		t.Fatalf("HitCount = %d, want 200", sess.HitCount())
+	}
+}
