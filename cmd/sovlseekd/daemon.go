@@ -535,9 +535,9 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 				return &slsk.SharedFileListResponse{}, nil
 			}
 			if tier == shares.PermBuddy {
-				return &slsk.SharedFileListResponse{RawZlib: cat.BrowseBuddy}, nil
+				return &slsk.SharedFileListResponse{RawZlib: cat.BrowseBuddy, RawFrame: cat.BrowseBuddyFrame}, nil
 			}
-			return &slsk.SharedFileListResponse{RawZlib: cat.BrowsePublic}, nil
+			return &slsk.SharedFileListResponse{RawZlib: cat.BrowsePublic, RawFrame: cat.BrowsePublicFrame}, nil
 		},
 
 		OnSharedFileListResponse: func(username string, msg *slsk.SharedFileListResponse) {

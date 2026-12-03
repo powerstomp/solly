@@ -126,6 +126,7 @@ type SharedFileListResponse struct {
 	Unknown        uint32
 	PrivateFolders []ShareFolder
 	RawZlib        []byte
+	RawFrame       []byte
 }
 
 func (m *SharedFileListResponse) Code() uint32 { return CodeSharedFileListResponse }

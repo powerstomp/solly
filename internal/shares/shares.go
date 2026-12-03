@@ -72,8 +72,10 @@ type ShareCatalog struct {
 	Postings     map[string]*roaring.Bitmap
 	BuddyMask    *roaring.Bitmap
 	Roots        []ShareRoot
-	BrowsePublic []byte
-	BrowseBuddy  []byte
+	BrowsePublic      []byte
+	BrowseBuddy       []byte
+	BrowsePublicFrame []byte
+	BrowseBuddyFrame  []byte
 
 	realPaths         []string
 	virtToID          map[string]uint32
@@ -100,13 +102,16 @@ func NewStore() *Store {
 
 func emptyCatalog() *ShareCatalog {
 	browse, _ := PackBrowseResponse(nil, nil)
+	frame := encodeBrowseFrame(browse)
 	return &ShareCatalog{
-		Postings:      make(map[string]*roaring.Bitmap),
-		virtToID:      make(map[string]uint32),
-		lowerVirtToID: make(map[string]uint32),
-		folders:       make(map[string]folderRecord),
-		BrowsePublic:  browse,
-		BrowseBuddy:   browse,
+		Postings:          make(map[string]*roaring.Bitmap),
+		virtToID:          make(map[string]uint32),
+		lowerVirtToID:     make(map[string]uint32),
+		folders:           make(map[string]folderRecord),
+		BrowsePublic:      browse,
+		BrowseBuddy:       browse,
+		BrowsePublicFrame: frame,
+		BrowseBuddyFrame:  frame,
 	}
 }
 

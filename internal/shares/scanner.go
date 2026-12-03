@@ -380,6 +380,7 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 		return nil, err
 	}
 	cat.BrowsePublic = browsePub
+	cat.BrowsePublicFrame = encodeBrowseFrame(browsePub)
 
 	allBuddyVisible := make([]FolderFiles, 0, len(publicFolders)+len(buddyFolders))
 	allBuddyVisible = append(allBuddyVisible, publicFolders...)
@@ -392,6 +393,7 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 		return nil, err
 	}
 	cat.BrowseBuddy = browseBud
+	cat.BrowseBuddyFrame = encodeBrowseFrame(browseBud)
 
 	if len(dirtyCache) > 0 && s.cache != nil {
 		if err := s.cache.PutMetadataBatch(ctx, dirtyCache); err != nil {
@@ -443,7 +445,8 @@ func orderRoots(roots []ShareRoot) []ShareRoot {
 	}
 	slices.SortFunc(pub, sortByPathLen)
 	slices.SortFunc(bud, sortByPathLen)
-	return append(pub, bud...)
+	// Scan buddy roots first so a buddy-only subfolder inside a public root stays private.
+	return append(bud, pub...)
 }
 
 func compileShareFilters(filters []string) (fileRe, folderRe *regexp.Regexp) {

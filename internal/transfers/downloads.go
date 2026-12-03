@@ -97,22 +97,18 @@ func (m *Manager) dispatchDownloadRequest(ctx context.Context, tr *Transfer) {
 		return
 	}
 	sender := m.deps.Sender
-	tr.State = StateRequesting
 	tr.Err = ""
 	tr.UpdatedAt = time.Now()
 	username := tr.Username
 	virtPath := tr.VirtPath
 	m.mu.Unlock()
 
-	m.persistState(ctx, tr)
-	m.emitState(tr)
-
 	if sender == nil {
 		return
 	}
 	if err := sender.SendQueueUpload(ctx, username, virtPath); err != nil {
 		m.mu.Lock()
-		if tr.State == StateRequesting {
+		if tr.State == StateQueued && tr.Token == 0 {
 			tr.State = StateErrored
 			tr.Err = err.Error()
 			tr.UpdatedAt = time.Now()
@@ -240,8 +236,7 @@ func (m *Manager) HandlePlaceInQueueResponse(ctx context.Context, username, virt
 		m.mu.Unlock()
 		return
 	}
-	if tr.State == StateQueued || tr.State == StateRequesting || tr.State == StateRemoteQueued {
-		tr.State = StateRemoteQueued
+	if tr.State == StateQueued {
 		tr.QueuePos = place
 		tr.UpdatedAt = time.Now()
 		m.mu.Unlock()
@@ -289,7 +284,7 @@ func (m *Manager) HandleTransferRequest(ctx context.Context, username, ip string
 	tr.Token = token
 	tr.QueuePos = 0
 	tr.Err = ""
-	tr.State = StateAwaitingFileConn
+	tr.State = StateQueued
 	tr.UpdatedAt = time.Now()
 	m.byToken[peerTokenKey{dir: DirDownload, username: username, token: token}] = tr
 
@@ -322,7 +317,7 @@ func (m *Manager) HandleUploadDenied(ctx context.Context, username, virtPath, re
 
 	m.cleanupTransferRuntimeLocked(tr)
 	if reason == ReasonTooManyFiles || reason == ReasonTooManyMegabytes || strings.HasPrefix(reason, "User limit of") {
-		tr.State = StateRemoteQueued
+		tr.State = StateQueued
 		tr.Err = reason
 	} else {
 		tr.State = StateErrored
@@ -382,7 +377,7 @@ func (m *Manager) HandleFileDownloadInit(ctx context.Context, username string, t
 		return context.Canceled
 	}
 	tr, ok := m.byToken[peerTokenKey{dir: DirDownload, username: username, token: token}]
-	if !ok || tr.activeConn != nil || tr.State != StateAwaitingFileConn {
+	if !ok || tr.activeConn != nil || tr.State != StateQueued || tr.Token != token {
 		m.mu.Unlock()
 		_ = conn.Close()
 		return ErrTransferNotFound
@@ -593,7 +588,7 @@ func (m *Manager) failDownloadStream(ctx context.Context, tr *Transfer, conn net
 
 func (m *Manager) handleAwaitingTimeout(tr *Transfer, token uint32) {
 	m.mu.Lock()
-	if tr.Token != token || tr.State != StateAwaitingFileConn {
+	if tr.Token != token || tr.State != StateQueued || tr.activeConn != nil {
 		m.mu.Unlock()
 		return
 	}

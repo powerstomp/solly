@@ -501,20 +501,27 @@ func (m *NetManager) dispatchEstablishedConn(
 }
 
 func (m *NetManager) registerPrimaryPeer(pc *peerConn) {
+	isPrimary := true
 	m.peerMu.Lock()
 	old := m.peers[pc.username]
-	m.peers[pc.username] = pc
-	m.peerMu.Unlock()
-
 	if old != nil && pc.username != m.cfg.Username {
-		old.close()
+		select {
+		case <-old.done:
+			m.peers[pc.username] = pc
+		default:
+			isPrimary = false
+			m.secondaryPeers[pc] = struct{}{}
+		}
+	} else {
+		m.peers[pc.username] = pc
 	}
+	m.peerMu.Unlock()
 
 	ctx := m.managerContext()
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	m.wg.Go(func() { m.runPeerLoops(ctx, pc, true) })
+	m.wg.Go(func() { m.runPeerLoops(ctx, pc, isPrimary) })
 }
 
 func (m *NetManager) runPeerLoops(ctx context.Context, pc *peerConn, isPrimary bool) {
@@ -713,7 +720,9 @@ func (m *NetManager) handlePeerPayload(ctx context.Context, pc *peerConn, code u
 		if m.handlers.OnSharedFileListRequest != nil {
 			resp, err := m.handlers.OnSharedFileListRequest(ctx, pc.username, pc.addr)
 			if err == nil && resp != nil {
-				if body, err := resp.Pack(); err == nil {
+				if resp.RawFrame != nil {
+					pc.enqueue(resp.RawFrame)
+				} else if body, err := resp.Pack(); err == nil {
 					pc.enqueue(EncodeUint32Frame(resp.Code(), body))
 				}
 			}

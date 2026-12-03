@@ -206,6 +206,11 @@ func TestValidate(t *testing.T) {
 			wantErr: "path must not be empty",
 		},
 		{
+			name:    "share empty virtual_name allowed",
+			mutate:  func(c *Config) { c.Shares[0].VirtualName = "  " },
+			wantErr: "",
+		},
+		{
 			name:    "share slash in virtual_name",
 			mutate:  func(c *Config) { c.Shares[0].VirtualName = "a/b" },
 			wantErr: "path separators",

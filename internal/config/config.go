@@ -378,7 +378,7 @@ func validateShares(shares []ShareDir) error {
 
 		vname := strings.TrimSpace(s.VirtualName)
 		if vname == "" {
-			return fmt.Errorf("shares[%d]: virtual_name must not be empty", i)
+			continue
 		}
 		if strings.ContainsAny(vname, `/\`) {
 			return fmt.Errorf("shares[%d]: virtual_name %q must not contain path separators", i, vname)

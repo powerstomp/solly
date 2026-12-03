@@ -298,6 +298,16 @@ func TestScannerCacheHitMissAndBrowseAndResolve(t *testing.T) {
 	if budPubCount != 5 || budPrivCount != 0 {
 		t.Fatalf("BrowseBuddy folders = (%d, %d), want (5, 0)", budPubCount, budPrivCount)
 	}
+	if len(cat1.BrowsePublicFrame) != 8+len(cat1.BrowsePublic) ||
+		binary.LittleEndian.Uint32(cat1.BrowsePublicFrame[4:8]) != 5 ||
+		!bytes.Equal(cat1.BrowsePublicFrame[8:], cat1.BrowsePublic) {
+		t.Fatal("BrowsePublicFrame header/payload mismatch")
+	}
+	if len(cat1.BrowseBuddyFrame) != 8+len(cat1.BrowseBuddy) ||
+		binary.LittleEndian.Uint32(cat1.BrowseBuddyFrame[4:8]) != 5 ||
+		!bytes.Equal(cat1.BrowseBuddyFrame[8:], cat1.BrowseBuddy) {
+		t.Fatal("BrowseBuddyFrame header/payload mismatch")
+	}
 
 	// Second scan with no changes: 0 parser calls, 0 new cache writes.
 	cache.puts = 0
@@ -365,6 +375,41 @@ func TestNonBulkCacheAndNoBuddyShares(t *testing.T) {
 	}
 	if parser.totalCalls() != 1 {
 		t.Fatalf("expected cache hit on second scan, total parser calls = %d", parser.totalCalls())
+	}
+}
+
+func TestNestedBuddyRootInsidePublicRoot(t *testing.T) {
+	tmp := t.TempDir()
+	pubDir := filepath.Join(tmp, "music")
+	privDir := filepath.Join(pubDir, "vip")
+	pubFile := filepath.Join(pubDir, "public.mp3")
+	privFile := filepath.Join(privDir, "secret.mp3")
+	writeTestFile(t, pubFile, make([]byte, 100))
+	writeTestFile(t, privFile, make([]byte, 200))
+
+	scanner := shares.NewScanner(nil, nil)
+	cat, err := scanner.Scan(context.Background(), shares.ScanOptions{
+		Roots: []shares.ShareRoot{
+			{VirtualName: "Music", RealPath: pubDir, Tier: shares.PermPublic},
+			{VirtualName: "VIP", RealPath: privDir, Tier: shares.PermBuddy},
+		},
+		Filters: []string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, ok := cat.ResolveUpload(`Music\public.mp3`, shares.PermPublic); !ok {
+		t.Fatal("expected public file under Music root")
+	}
+	if _, _, ok := cat.ResolveUpload(`Music\vip\secret.mp3`, shares.PermPublic); ok {
+		t.Fatal("buddy subfolder leaked under public Music root")
+	}
+	if _, _, ok := cat.ResolveUpload(`VIP\secret.mp3`, shares.PermPublic); ok {
+		t.Fatal("public user resolved buddy-only VIP file")
+	}
+	if rp, _, ok := cat.ResolveUpload(`VIP\secret.mp3`, shares.PermBuddy); !ok || rp != privFile {
+		t.Fatalf("buddy failed to resolve VIP file: ok=%v rp=%q", ok, rp)
 	}
 }
 

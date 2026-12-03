@@ -233,8 +233,8 @@ func TestDownloadLifecycleAndResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnqueueDownload failed: %v", err)
 	}
-	if snap.State != StateRequesting {
-		t.Fatalf("expected StateRequesting, got %s", snap.StateName)
+	if snap.State != StateQueued {
+		t.Fatalf("expected StateQueued, got %s", snap.StateName)
 	}
 	// Path traversal in virtPath must be stripped to safe basename.
 	if filepath.Base(snap.LocalPath) != "track01.flac" || filepath.Dir(snap.LocalPath) != dlDir {
@@ -243,8 +243,8 @@ func TestDownloadLifecycleAndResume(t *testing.T) {
 
 	mgr.HandlePlaceInQueueResponse(ctx, "alice", virtPath, 4)
 	got, _ := mgr.Get(snap.ID)
-	if got.State != StateRemoteQueued || got.QueuePos != 4 {
-		t.Fatalf("expected StateRemoteQueued pos=4, got %s pos=%d", got.StateName, got.QueuePos)
+	if got.State != StateQueued || got.QueuePos != 4 {
+		t.Fatalf("expected StateQueued pos=4, got %s pos=%d", got.StateName, got.QueuePos)
 	}
 
 	// Pre-populate incomplete file with first 512 bytes to test resume offset.
@@ -325,8 +325,8 @@ func TestDownloadDeniedAndPauseResume(t *testing.T) {
 
 	mgr.HandleUploadDenied(ctx, "bob", `music\song.mp3`, ReasonTooManyFiles)
 	got, _ := mgr.Get(snap.ID)
-	if got.State != StateRemoteQueued {
-		t.Fatalf("expected StateRemoteQueued on Too many files, got %s", got.StateName)
+	if got.State != StateQueued || got.Err != ReasonTooManyFiles {
+		t.Fatalf("expected StateQueued with reason on Too many files, got %s (%s)", got.StateName, got.Err)
 	}
 
 	if err := mgr.PauseDownload(ctx, snap.ID); err != nil {
@@ -341,8 +341,8 @@ func TestDownloadDeniedAndPauseResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ = mgr.Get(snap.ID)
-	if got.State != StateRequesting {
-		t.Fatalf("expected StateRequesting after resume, got %s", got.StateName)
+	if got.State != StateQueued {
+		t.Fatalf("expected StateQueued after resume, got %s", got.StateName)
 	}
 
 	mgr.HandleUploadDenied(ctx, "bob", `music\song.mp3`, ReasonBanned)

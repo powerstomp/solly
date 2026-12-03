@@ -195,7 +195,7 @@ func (m *Manager) dequeueUploadLocked(tr *Transfer) {
 func (m *Manager) HandlePlaceInQueueRequest(ctx context.Context, username, virtPath string) {
 	m.mu.Lock()
 	tr, ok := m.byKey[Key{Dir: DirUpload, Username: username, VirtPath: virtPath}]
-	if !ok || tr.State != StateQueued {
+	if !ok || tr.State != StateQueued || tr.Token != 0 {
 		m.mu.Unlock()
 		return
 	}
@@ -369,7 +369,7 @@ func (m *Manager) scheduleUploads(ctx context.Context) {
 		cand.Token = token
 		cand.QueuePos = 0
 		cand.Err = ""
-		cand.State = StateAwaitingFileConn
+		cand.State = StateQueued
 		cand.UpdatedAt = time.Now()
 		m.byToken[peerTokenKey{dir: DirUpload, username: username, token: token}] = cand
 		if m.uploadActive[username] == nil {
@@ -391,7 +391,7 @@ func (m *Manager) scheduleUploads(ctx context.Context) {
 		if sender != nil {
 			if err := sender.SendTransferRequest(ctx, username, DirUpload, token, virtPath, actualSize); err != nil {
 				m.mu.Lock()
-				if cand.Token == token && cand.State == StateAwaitingFileConn {
+				if cand.Token == token && cand.State == StateQueued && cand.activeConn == nil {
 					m.cleanupTransferRuntimeLocked(cand)
 					cand.State = StateErrored
 					cand.Err = err.Error()
@@ -429,7 +429,7 @@ func (m *Manager) failQueuedUpload(ctx context.Context, tr *Transfer, reason str
 func (m *Manager) HandleTransferResponse(ctx context.Context, username string, token uint32, allowed bool, reason string) {
 	m.mu.Lock()
 	tr, ok := m.byToken[peerTokenKey{dir: DirUpload, username: username, token: token}]
-	if !ok || tr.State != StateAwaitingFileConn || tr.activeConn != nil {
+	if !ok || tr.State != StateQueued || tr.Token != token || tr.activeConn != nil {
 		m.mu.Unlock()
 		return
 	}
@@ -770,7 +770,7 @@ func (m *Manager) BanUser(ctx context.Context, username string) {
 
 	for _, tr := range affected {
 		m.mu.Lock()
-		wasQueued := tr.State == StateQueued
+		wasQueued := tr.State == StateQueued && tr.Token == 0
 		m.dequeueUploadLocked(tr)
 		m.cleanupTransferRuntimeLocked(tr)
 		tr.State = StateErrored
@@ -798,7 +798,7 @@ func (m *Manager) HandleUserStatus(ctx context.Context, username string, online 
 			if tr.Username != username {
 				continue
 			}
-			if tr.State == StateQueued || tr.State == StateRequesting || tr.State == StateRemoteQueued || tr.State == StateAwaitingFileConn {
+			if tr.State == StateQueued {
 				toPause = append(toPause, tr)
 			}
 		}

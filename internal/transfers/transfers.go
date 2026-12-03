@@ -63,9 +63,6 @@ type State uint8
 
 const (
 	StateQueued State = iota
-	StateRequesting
-	StateRemoteQueued
-	StateAwaitingFileConn
 	StateTransferring
 	StatePaused
 	StateCompleted
@@ -77,12 +74,6 @@ func (s State) String() string {
 	switch s {
 	case StateQueued:
 		return "queued"
-	case StateRequesting:
-		return "requesting"
-	case StateRemoteQueued:
-		return "remote_queued"
-	case StateAwaitingFileConn:
-		return "awaiting_file_conn"
 	case StateTransferring:
 		return "transferring"
 	case StatePaused:
@@ -414,7 +405,7 @@ func (m *Manager) SetOnline(ctx context.Context, online bool) {
 	if !online {
 		var toPause []*Transfer
 		for _, t := range m.byID {
-			if t.State == StateQueued || t.State == StateRequesting || t.State == StateRemoteQueued || t.State == StateAwaitingFileConn || t.State == StateTransferring {
+			if t.State == StateQueued || t.State == StateTransferring {
 				toPause = append(toPause, t)
 			}
 		}
@@ -515,8 +506,7 @@ func (m *Manager) Restore(ctx context.Context) error {
 		}
 		state := rec.State
 		// Active network states cannot survive a process restart; restore as queued (downloads) or paused (uploads).
-		switch state {
-		case StateRequesting, StateRemoteQueued, StateAwaitingFileConn, StateTransferring:
+		if state == StateTransferring {
 			if rec.Dir == DirDownload {
 				state = StateQueued
 			} else {
@@ -680,7 +670,7 @@ func (m *Manager) checkpointAll(ctx context.Context) error {
 	m.mu.RLock()
 	records := make([]PersistenceRecord, 0)
 	for _, tr := range m.byID {
-		if tr.State == StateTransferring || tr.State == StateRequesting || tr.State == StateRemoteQueued || tr.State == StateAwaitingFileConn {
+		if tr.State == StateTransferring || tr.State == StateQueued {
 			records = append(records, PersistenceRecord{
 				ID:        tr.ID,
 				Dir:       tr.Dir,

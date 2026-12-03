@@ -74,13 +74,13 @@ func registerSystemRoutes(api huma.API, deps Dependencies) {
 			var activeDL, activeUL int
 			var dlBps, ulBps uint64
 			for _, d := range dls {
-				if d.StateName == "transferring" || d.StateName == "awaiting_file_conn" || d.StateName == "requesting" || d.StateName == "queued" || d.StateName == "remote_queued" {
+				if d.StateName == "transferring" || d.StateName == "queued" {
 					activeDL++
 				}
 				dlBps += d.SpeedBps
 			}
 			for _, u := range uls {
-				if u.StateName == "transferring" || u.StateName == "awaiting_file_conn" || u.StateName == "queued" {
+				if u.StateName == "transferring" || u.StateName == "queued" {
 					activeUL++
 				}
 				ulBps += u.SpeedBps

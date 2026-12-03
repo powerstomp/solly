@@ -10,7 +10,7 @@ import (
 )
 
 type listTransfersInput struct {
-	State string `query:"state" enum:",queued,requesting,remote_queued,awaiting_file_conn,transferring,paused,completed,errored"`
+	State string `query:"state" enum:",queued,transferring,paused,completed,errored"`
 }
 
 type listTransfersOutput struct {
@@ -626,12 +626,6 @@ func parseTransferStates(names []string) ([]transfers.State, error) {
 		switch name {
 		case "queued":
 			out = append(out, transfers.StateQueued)
-		case "requesting":
-			out = append(out, transfers.StateRequesting)
-		case "remote_queued":
-			out = append(out, transfers.StateRemoteQueued)
-		case "awaiting_file_conn":
-			out = append(out, transfers.StateAwaitingFileConn)
 		case "transferring":
 			out = append(out, transfers.StateTransferring)
 		case "paused":

@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"compress/zlib"
 	"encoding/binary"
-	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -32,50 +31,52 @@ func ParseInboundQuery(query string) ParsedQuery {
 		return ParsedQuery{}
 	}
 
-	excludedSet := make(map[string]struct{})
-	partialSet := make(map[string]struct{})
-
-	if strings.ContainsAny(lower, "-*") {
-		for word := range strings.FieldsSeq(lower) {
-			if word == "" {
-				continue
-			}
-			switch word[0] {
-			case '-':
-				for _, tok := range shares.Tokenize(word) {
-					excludedSet[tok] = struct{}{}
-				}
-			case '*':
-				for _, tok := range shares.Tokenize(word) {
-					partialSet[tok] = struct{}{}
-				}
-			}
-		}
+	if !strings.ContainsAny(lower, "-*") {
+		included := dedupSortedTokens(shares.Tokenize(lower))
+		return ParsedQuery{Included: included}
 	}
 
-	includedSet := make(map[string]struct{})
-	for _, tok := range shares.Tokenize(lower) {
-		if _, isExcl := excludedSet[tok]; isExcl {
+	var excluded, partial []string
+	for word := range strings.FieldsSeq(lower) {
+		if word == "" {
 			continue
 		}
-		if _, isPart := partialSet[tok]; isPart {
-			continue
+		switch word[0] {
+		case '-':
+			excluded = append(excluded, shares.Tokenize(word)...)
+		case '*':
+			partial = append(partial, shares.Tokenize(word)...)
 		}
-		includedSet[tok] = struct{}{}
 	}
+	excluded = dedupSortedTokens(excluded)
+	partial = dedupSortedTokens(partial)
 
-	included := slices.Collect(maps.Keys(includedSet))
-	partial := slices.Collect(maps.Keys(partialSet))
-	excluded := slices.Collect(maps.Keys(excludedSet))
-	slices.Sort(included)
-	slices.Sort(partial)
-	slices.Sort(excluded)
+	tokens := shares.Tokenize(lower)
+	included := tokens[:0]
+	for _, tok := range tokens {
+		if slices.Contains(excluded, tok) || slices.Contains(partial, tok) {
+			continue
+		}
+		included = append(included, tok)
+	}
+	included = dedupSortedTokens(included)
 
 	return ParsedQuery{
 		Included: included,
 		Partial:  partial,
 		Excluded: excluded,
 	}
+}
+
+func dedupSortedTokens(tokens []string) []string {
+	if len(tokens) == 0 {
+		return nil
+	}
+	if len(tokens) > 1 {
+		slices.Sort(tokens)
+		tokens = slices.Compact(tokens)
+	}
+	return tokens
 }
 
 // EvalOptions configures inbound search evaluation against a ShareCatalog.

@@ -166,7 +166,7 @@ func (s configService) Update(ctx context.Context, req api.ConfigUpdateRequest) 
 
 	s.d.transferMgr.UpdateConfig(transfersConfigFromApp(next))
 
-	if !slices.Equal(prev.Shares, next.Shares) || prev.RevealBuddyShares != next.RevealBuddyShares {
+	if !slices.Equal(prev.Shares, next.Shares) || !slices.Equal(prev.ShareFilters, next.ShareFilters) || prev.RevealBuddyShares != next.RevealBuddyShares {
 		s.d.bgWG.Go(func() {
 			_ = s.d.rescanShares(context.Background(), false)
 		})

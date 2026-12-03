@@ -120,3 +120,12 @@ func PackBrowseResponse(publicFolders, privateFolders []FolderFiles) ([]byte, er
 	}
 	return buf.Bytes(), nil
 }
+
+func encodeBrowseFrame(zlibBody []byte) []byte {
+	const codeSharedFileListResponse uint32 = 5
+	out := make([]byte, 8+len(zlibBody))
+	binary.LittleEndian.PutUint32(out[0:4], uint32(4+len(zlibBody)))
+	binary.LittleEndian.PutUint32(out[4:8], codeSharedFileListResponse)
+	copy(out[8:], zlibBody)
+	return out
+}
