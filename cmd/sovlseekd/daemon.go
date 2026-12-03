@@ -87,6 +87,10 @@ type daemon struct {
 
 	shuttingDown  atomic.Bool
 	searchReplyCh chan searchReplyTask
+	wishlistMu    sync.Mutex
+	wishlistCancel context.CancelFunc
+	wishlistLastID string
+	bgCtx         context.Context
 	bgCancel      context.CancelFunc
 	bgWG          sync.WaitGroup
 }
@@ -170,6 +174,9 @@ func newDaemon(ctx context.Context, logger *slog.Logger, cfgPath string, cfg con
 
 func (d *daemon) Start(ctx context.Context, noConnect, noScan bool) {
 	bgCtx, cancel := context.WithCancel(context.Background())
+	d.wishlistMu.Lock()
+	d.bgCtx = bgCtx
+	d.wishlistMu.Unlock()
 	d.bgCancel = cancel
 
 	d.transferMgr.Start(bgCtx)
@@ -203,6 +210,7 @@ func (d *daemon) Shutdown(ctx context.Context) error {
 	d.shuttingDown.Store(true)
 
 	// 2. Cancel background tickers/scans and flush active transfer checkpoints.
+	d.setWishlistInterval(0)
 	if d.bgCancel != nil {
 		d.bgCancel()
 	}
@@ -341,8 +349,108 @@ func (d *daemon) disconnectNet() error {
 	if nm == nil {
 		return nil
 	}
+	d.setWishlistInterval(0)
 	d.transferMgr.SetOnline(context.Background(), false)
 	return nm.Close()
+}
+
+func (d *daemon) setWishlistInterval(interval time.Duration) {
+	d.wishlistMu.Lock()
+	if d.wishlistCancel != nil {
+		d.wishlistCancel()
+		d.wishlistCancel = nil
+	}
+	if interval <= 0 || d.shuttingDown.Load() {
+		d.wishlistMu.Unlock()
+		return
+	}
+	parent := d.bgCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	loopCtx, cancel := context.WithCancel(parent)
+	d.wishlistCancel = cancel
+	d.wishlistMu.Unlock()
+
+	d.bgWG.Go(func() {
+		d.runWishlistLoop(loopCtx, interval)
+	})
+}
+
+func (d *daemon) runWishlistLoop(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.runNextWishlistSearch(ctx)
+		}
+	}
+}
+
+func (d *daemon) runNextWishlistSearch(ctx context.Context) {
+	if d.shuttingDown.Load() {
+		return
+	}
+	nm := d.currentNet()
+	if nm == nil || nm.State() != slsk.StateOnline {
+		return
+	}
+
+	entries, err := d.db.ListWishlists(ctx)
+	if err != nil || len(entries) == 0 {
+		return
+	}
+
+	d.wishlistMu.Lock()
+	entry, ok := pickNextAutoWishlist(entries, d.wishlistLastID)
+	if ok {
+		d.wishlistLastID = entry.ID
+	}
+	d.wishlistMu.Unlock()
+	if !ok {
+		return
+	}
+
+	sess, prevToken, err := d.searchMgr.EnsureWishlistSession("wishlist-"+entry.ID, entry.Query)
+	if err != nil {
+		return
+	}
+	if prevToken != 0 {
+		nm.UnregisterSearchToken(prevToken)
+	}
+	if err := nm.SendServer(ctx, &slsk.WishlistSearch{
+		Token:      sess.Token,
+		SearchTerm: sess.Query,
+	}); err != nil && ctx.Err() == nil {
+		d.log.Warn("send wishlist search", "id", entry.ID, "err", err)
+	}
+}
+
+func pickNextAutoWishlist(entries []store.WishlistEntry, lastID string) (store.WishlistEntry, bool) {
+	n := len(entries)
+	if n == 0 {
+		return store.WishlistEntry{}, false
+	}
+	start := 0
+	if lastID != "" {
+		for i, e := range entries {
+			if e.ID == lastID {
+				start = (i + 1) % n
+				break
+			}
+		}
+	}
+	for i := range n {
+		cand := entries[(start+i)%n]
+		if cand.AutoSearch && strings.TrimSpace(cand.Query) != "" {
+			return cand, true
+		}
+	}
+	return store.WishlistEntry{}, false
 }
 
 func (d *daemon) rescanShares(ctx context.Context, force bool) error {
@@ -408,6 +516,9 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 			d.netMu.Unlock()
 
 			cfg := d.snapshotConfig()
+			if state != slsk.StateOnline {
+				d.setWishlistInterval(0)
+			}
 			d.transferMgr.SetOnline(context.Background(), state == slsk.StateOnline)
 
 			var lp uint16
@@ -590,6 +701,10 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 			d.excludedMu.Lock()
 			d.excludedPhrases = slices.Clone(phrases)
 			d.excludedMu.Unlock()
+		},
+
+		OnWishlistInterval: func(seconds uint32) {
+			d.setWishlistInterval(time.Duration(seconds) * time.Second)
 		},
 
 		OnQueueUpload: func(username string, addr netip.AddrPort, msg *slsk.QueueUpload) {

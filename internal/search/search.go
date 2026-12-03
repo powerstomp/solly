@@ -312,6 +312,18 @@ func (m *Manager) Count() int {
 	return len(m.byID)
 }
 
+func (m *Manager) allocTokenLocked() uint32 {
+	for {
+		token := m.nextToken.Add(1)
+		if token == 0 {
+			continue
+		}
+		if _, exists := m.byToken[token]; !exists {
+			return token
+		}
+	}
+}
+
 // StartSession allocates a new search session with a unique ID and token.
 func (m *Manager) StartSession(query string, mode Mode) (*Session, error) {
 	trimmed := strings.TrimSpace(query)
@@ -322,16 +334,7 @@ func (m *Manager) StartSession(query string, mode Mode) (*Session, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	var token uint32
-	for {
-		token = m.nextToken.Add(1)
-		if token == 0 {
-			continue
-		}
-		if _, exists := m.byToken[token]; !exists {
-			break
-		}
-	}
+	token := m.allocTokenLocked()
 
 	var id string
 	for {
@@ -354,6 +357,44 @@ func (m *Manager) StartSession(query string, mode Mode) (*Session, error) {
 	m.byID[id] = sess
 	m.byToken[token] = sess
 	return sess, nil
+}
+
+// EnsureWishlistSession returns an existing wishlist session matching id and query,
+// or creates a new ModeWishlist session (replacing any stale session with a different query).
+// When an old session is replaced, prevToken is its former Soulseek search token.
+func (m *Manager) EnsureWishlistSession(id, query string) (sess *Session, prevToken uint32, err error) {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return nil, 0, ErrEmptyQuery
+	}
+	if id == "" {
+		return nil, 0, errors.New("session id is required")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if existing, ok := m.byID[id]; ok {
+		if existing.Query == trimmed && existing.Mode == ModeWishlist {
+			return existing, 0, nil
+		}
+		prevToken = existing.Token
+		delete(m.byID, id)
+		delete(m.byToken, existing.Token)
+	}
+
+	token := m.allocTokenLocked()
+	sess = &Session{
+		ID:         id,
+		Token:      token,
+		Query:      trimmed,
+		Mode:       ModeWishlist,
+		CreatedAt:  time.Now().UTC(),
+		PeerByUser: make(map[string]uint32),
+	}
+	m.byID[id] = sess
+	m.byToken[token] = sess
+	return sess, prevToken, nil
 }
 
 // RegisterSession adds an externally constructed session (such as a restored wishlist) to the manager.

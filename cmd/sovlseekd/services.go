@@ -417,6 +417,13 @@ func (s searchService) UpsertWishlist(ctx context.Context, req api.CreateWishlis
 	if err := s.d.db.UpsertWishlist(ctx, entry); err != nil {
 		return api.WishlistDTO{}, err
 	}
+	sessID := "wishlist-" + entry.ID
+	if sess, ok := s.d.searchMgr.Get(sessID); ok && (!entry.AutoSearch || sess.Query != entry.Query) {
+		if nm := s.d.currentNet(); nm != nil {
+			nm.UnregisterSearchToken(sess.Token)
+		}
+		s.d.searchMgr.Remove(sessID)
+	}
 	dto := api.WishlistDTO{
 		ID:         entry.ID,
 		Query:      entry.Query,
@@ -433,7 +440,17 @@ func (s searchService) DeleteWishlist(ctx context.Context, id string) error {
 	if errors.Is(err, store.ErrNotFound) {
 		return api.ErrNotFound
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	sessID := "wishlist-" + id
+	if sess, ok := s.d.searchMgr.Get(sessID); ok {
+		if nm := s.d.currentNet(); nm != nil {
+			nm.UnregisterSearchToken(sess.Token)
+		}
+		s.d.searchMgr.Remove(sessID)
+	}
+	return nil
 }
 
 func (s searchService) ListHistory(ctx context.Context, limit int) ([]api.SearchHistoryDTO, error) {

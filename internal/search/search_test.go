@@ -362,3 +362,30 @@ func TestOutboundConcurrentAccess(t *testing.T) {
 		t.Fatalf("HitCount = %d, want 200", sess.HitCount())
 	}
 }
+
+func TestEnsureWishlistSession(t *testing.T) {
+	mgr := search.NewManager()
+
+	s1, prev, err := mgr.EnsureWishlistSession("wishlist-w1", "autechre amber")
+	if err != nil || prev != 0 {
+		t.Fatalf("first EnsureWishlistSession failed: prev=%d err=%v", prev, err)
+	}
+	if s1.Mode != search.ModeWishlist || s1.Query != "autechre amber" {
+		t.Fatalf("unexpected session: %+v", s1)
+	}
+
+	// Same query reuses session and token.
+	s2, prev, err := mgr.EnsureWishlistSession("wishlist-w1", "  autechre amber ")
+	if err != nil || prev != 0 || s2 != s1 || s2.Token != s1.Token {
+		t.Fatalf("expected session reuse, got s2=%p prev=%d err=%v", s2, prev, err)
+	}
+
+	// Changed query replaces session and returns previous token.
+	s3, prev, err := mgr.EnsureWishlistSession("wishlist-w1", "autechre tri repetae")
+	if err != nil || prev != s1.Token || s3 == s1 || s3.Token == s1.Token {
+		t.Fatalf("expected replaced session: s3=%p prev=%d oldTok=%d err=%v", s3, prev, s1.Token, err)
+	}
+	if _, ok := mgr.GetByToken(s1.Token); ok {
+		t.Fatal("expected old wishlist token to be unregistered")
+	}
+}
