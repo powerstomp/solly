@@ -26,6 +26,26 @@ import (
 	"github.com/powerstomp/sovlseek/internal/transfers"
 )
 
+const (
+	searchReplyWorkers   = 8
+	searchReplyQueueSize = 512
+	searchReplyTimeout   = 10 * time.Second
+)
+
+type searchReplyTask struct {
+	nm       *slsk.NetManager
+	username string
+	resp     *slsk.FileSearchResponse
+}
+
+type searchEvalConfig struct {
+	enabled           bool
+	revealBuddyShares bool
+	maxResults        int
+	minSearchChars    int
+	username          string
+}
+
 type daemon struct {
 	log     *slog.Logger
 	cfgPath string
@@ -65,9 +85,10 @@ type daemon struct {
 	userInfoWaiters map[string][]chan *slsk.UserInfoResponse
 	browseWaiters   map[string][]chan *browse.Tree
 
-	shuttingDown atomic.Bool
-	bgCancel     context.CancelFunc
-	bgWG         sync.WaitGroup
+	shuttingDown  atomic.Bool
+	searchReplyCh chan searchReplyTask
+	bgCancel      context.CancelFunc
+	bgWG          sync.WaitGroup
 }
 
 func newDaemon(ctx context.Context, logger *slog.Logger, cfgPath string, cfg config.Config) (*daemon, error) {
@@ -120,6 +141,7 @@ func newDaemon(ctx context.Context, logger *slog.Logger, cfgPath string, cfg con
 		userInfo:        make(map[string]*slsk.UserInfoResponse),
 		userInfoWaiters: make(map[string][]chan *slsk.UserInfoResponse),
 		browseWaiters:   make(map[string][]chan *browse.Tree),
+		searchReplyCh:   make(chan searchReplyTask, searchReplyQueueSize),
 	}
 	d.searchMgr = search.NewManagerWithOptions(search.ManagerOptions{
 		Publisher: searchEventAdapter{d: d},
@@ -154,6 +176,11 @@ func (d *daemon) Start(ctx context.Context, noConnect, noScan bool) {
 	d.bgWG.Go(func() {
 		d.searchMgr.Run(bgCtx)
 	})
+	for range searchReplyWorkers {
+		d.bgWG.Go(func() {
+			d.runSearchReplyWorker(bgCtx)
+		})
+	}
 
 	cfg := d.snapshotConfig()
 	if !noScan && cfg.RescanOnStartup && len(cfg.Shares) > 0 {
@@ -230,6 +257,34 @@ func (d *daemon) snapshotConfig() config.Config {
 	d.cfgMu.RLock()
 	defer d.cfgMu.RUnlock()
 	return d.cfg.Clone()
+}
+
+func (d *daemon) readSearchEvalConfig() searchEvalConfig {
+	d.cfgMu.RLock()
+	defer d.cfgMu.RUnlock()
+	return searchEvalConfig{
+		enabled:           d.cfg.SearchEnabled,
+		revealBuddyShares: d.cfg.RevealBuddyShares,
+		maxResults:        d.cfg.MaxSearchResults,
+		minSearchChars:    d.cfg.MinSearchChars,
+		username:          d.cfg.Username,
+	}
+}
+
+func (d *daemon) runSearchReplyWorker(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case task := <-d.searchReplyCh:
+			if d.shuttingDown.Load() || task.nm == nil {
+				continue
+			}
+			sendCtx, cancel := context.WithTimeout(ctx, searchReplyTimeout)
+			_ = task.nm.SendPeer(sendCtx, task.username, task.resp)
+			cancel()
+		}
+	}
 }
 
 func (d *daemon) currentNet() *slsk.NetManager {
@@ -397,12 +452,12 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 			}
 		},
 
-		OnFileSearchRequest: func(ctx context.Context, _ slsk.MessageType, username string, token uint32, query string) {
+		OnFileSearchRequest: func(_ context.Context, _ slsk.MessageType, username string, token uint32, query string) {
 			if d.shuttingDown.Load() {
 				return
 			}
-			cfg := d.snapshotConfig()
-			if !cfg.SearchEnabled {
+			cfg := d.readSearchEvalConfig()
+			if !cfg.enabled {
 				return
 			}
 			tier := d.policy.TierFor(username)
@@ -420,9 +475,9 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 
 			res := search.EvaluateInbound(cat, query, search.EvalOptions{
 				Tier:              tier,
-				RevealBuddyShares: cfg.RevealBuddyShares,
-				MaxResults:        cfg.MaxSearchResults,
-				MinSearchChars:    cfg.MinSearchChars,
+				RevealBuddyShares: cfg.revealBuddyShares,
+				MaxResults:        cfg.maxResults,
+				MinSearchChars:    cfg.minSearchChars,
 				ExcludedPhrases:   excluded,
 			})
 			if res.Total() == 0 {
@@ -435,7 +490,7 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 			}
 			_, queued, slotAvail := d.transferMgr.UploadQueueStats()
 			resp := &slsk.FileSearchResponse{
-				SearchUsername:   cfg.Username,
+				SearchUsername:   cfg.username,
 				Token:            token,
 				PublicFiles:      entriesToSharedFiles(res.Public),
 				SlotAvailable:    slotAvail,
@@ -443,7 +498,11 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 				NumQueuedUploads: queued,
 				PrivateFiles:     entriesToSharedFiles(res.Private),
 			}
-			_ = nm.SendPeer(ctx, username, resp)
+			select {
+			case d.searchReplyCh <- searchReplyTask{nm: nm, username: username, resp: resp}:
+			default:
+				// Drop outbound search reply if worker queue is saturated.
+			}
 		},
 
 		OnFileSearchResponse: func(username string, msg *slsk.FileSearchResponse) {

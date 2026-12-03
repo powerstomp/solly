@@ -227,7 +227,7 @@ func (m *NetManager) runDistribLoops(ctx context.Context, dc *distribConn) {
 		if msg == nil {
 			continue
 		}
-		if !m.handleDistribMessage(ctx, dc, msg) {
+		if !m.handleDistribMessage(ctx, dc, msg, payload) {
 			dc.close()
 			writeWG.Wait()
 			return
@@ -235,13 +235,13 @@ func (m *NetManager) runDistribLoops(ctx context.Context, dc *distribConn) {
 	}
 }
 
-func (m *NetManager) handleDistribMessage(ctx context.Context, dc *distribConn, msg DistribMessage) bool {
+func (m *NetManager) handleDistribMessage(ctx context.Context, dc *distribConn, msg DistribMessage, rawPayload []byte) bool {
 	switch v := msg.(type) {
 	case *DistribSearch:
 		if v.Identifier != DistribSearchIdentifier {
 			return true
 		}
-		return m.processDistribSearch(ctx, dc, v)
+		return m.processDistribSearch(ctx, dc, v, rawPayload)
 
 	case *DistribEmbeddedMessage:
 		if v.EmbeddedCode != CodeDistribSearch {
@@ -255,7 +255,7 @@ func (m *NetManager) handleDistribMessage(ctx context.Context, dc *distribConn, 
 		if !ok || ds.Identifier != DistribSearchIdentifier {
 			return true
 		}
-		return m.processDistribSearch(ctx, dc, ds)
+		return m.processDistribSearch(ctx, dc, ds, v.DistribPayload)
 
 	case *DistribBranchLevel:
 		if v.Level < 0 {
@@ -331,7 +331,7 @@ func (m *NetManager) handleDistribMessage(ctx context.Context, dc *distribConn, 
 	return true
 }
 
-func (m *NetManager) processDistribSearch(ctx context.Context, dc *distribConn, ds *DistribSearch) bool {
+func (m *NetManager) processDistribSearch(ctx context.Context, dc *distribConn, ds *DistribSearch, rawSearchPayload []byte) bool {
 	m.adoptParentIfReady(dc)
 
 	m.distribMu.Lock()
@@ -346,10 +346,11 @@ func (m *NetManager) processDistribSearch(ctx context.Context, dc *distribConn, 
 		return false
 	}
 
-	raw, _ := ds.Pack()
-	frame := EncodeUint8Frame(CodeDistribSearch, raw)
-	for _, ch := range children {
-		ch.enqueue(frame)
+	if len(children) > 0 {
+		frame := EncodeUint8Frame(CodeDistribSearch, rawSearchPayload)
+		for _, ch := range children {
+			ch.enqueue(frame)
+		}
 	}
 	if m.handlers.OnFileSearchRequest != nil {
 		m.handlers.OnFileSearchRequest(ctx, MsgTypeDistributed, ds.SearchUsername, ds.Token, ds.SearchTerm)

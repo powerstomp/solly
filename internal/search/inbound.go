@@ -2,6 +2,7 @@ package search
 
 import (
 	"bytes"
+	"cmp"
 	"compress/zlib"
 	"encoding/binary"
 	"maps"
@@ -112,35 +113,35 @@ func EvaluateInbound(cat *shares.ShareCatalog, query string, opts EvalOptions) E
 		return EvalResult{}
 	}
 
-	// Look up all included bitmaps and pick the smallest one first.
+	// Look up all included bitmaps, sort smallest-first, and intersect via FastAnd.
 	incBitmaps := make([]*roaring.Bitmap, 0, len(pq.Included))
-	minIdx := 0
-	var minCard uint64
-	for i, tok := range pq.Included {
+	for _, tok := range pq.Included {
 		bm := cat.Postings[tok]
 		if bm == nil || bm.IsEmpty() {
 			return EvalResult{}
 		}
-		card := bm.GetCardinality()
-		if i == 0 || card < minCard {
-			minIdx = i
-			minCard = card
-		}
 		incBitmaps = append(incBitmaps, bm)
 	}
+	slices.SortFunc(incBitmaps, func(a, b *roaring.Bitmap) int {
+		return cmp.Compare(a.GetCardinality(), b.GetCardinality())
+	})
 
-	res := incBitmaps[minIdx].Clone()
-	for i, bm := range incBitmaps {
-		if i == minIdx {
-			continue
-		}
-		res.And(bm)
-		if res.IsEmpty() {
-			return EvalResult{}
+	res := roaring.FastAnd(incBitmaps...)
+	if res.IsEmpty() {
+		return EvalResult{}
+	}
+
+	// Subtract -excluded terms via AndNot before scanning wildcards.
+	for _, excl := range pq.Excluded {
+		if bm := cat.Postings[excl]; bm != nil {
+			res.AndNot(bm)
+			if res.IsEmpty() {
+				return EvalResult{}
+			}
 		}
 	}
 
-	// Apply *suffix partial terms via FastOr + And.
+	// Apply *suffix partial terms via AndAny without allocating a full union bitmap.
 	for _, suffix := range pq.Partial {
 		var matches []*roaring.Bitmap
 		for key, bm := range cat.Postings {
@@ -151,20 +152,9 @@ func EvaluateInbound(cat *shares.ShareCatalog, query string, opts EvalOptions) E
 		if len(matches) == 0 {
 			return EvalResult{}
 		}
-		combined := roaring.FastOr(matches...)
-		res.And(combined)
+		res.AndAny(matches...)
 		if res.IsEmpty() {
 			return EvalResult{}
-		}
-	}
-
-	// Subtract -excluded terms via AndNot.
-	for _, excl := range pq.Excluded {
-		if bm := cat.Postings[excl]; bm != nil {
-			res.AndNot(bm)
-			if res.IsEmpty() {
-				return EvalResult{}
-			}
 		}
 	}
 
@@ -175,8 +165,7 @@ func EvaluateInbound(cat *shares.ShareCatalog, query string, opts EvalOptions) E
 	} else {
 		if cat.BuddyMask != nil {
 			if opts.RevealBuddyShares {
-				privBM = res.Clone()
-				privBM.And(cat.BuddyMask)
+				privBM = roaring.And(res, cat.BuddyMask)
 			}
 			res.AndNot(cat.BuddyMask)
 		}
