@@ -233,34 +233,36 @@ type TransferStore interface {
 
 // Config configures the Transfer Manager.
 type Config struct {
-	DownloadDir        string
-	IncompleteDir      string
-	UsernameSubfolders bool
-	UploadSlots        int
-	QueueFileLimit     int
-	QueueSizeLimitMB   int
-	FIFOQueue          bool
-	FriendsNoLimits    bool
-	PreferFriends      bool
-	DownloadLimitKBps  uint64
-	UploadLimitKBps    uint64
-	AwaitingTimeout    time.Duration
-	TickInterval       time.Duration
-	CheckpointInterval time.Duration
+	DownloadDir         string
+	IncompleteDir       string
+	UsernameSubfolders  bool
+	UploadSlots         int
+	QueueFileLimit      int
+	QueueSizeLimitMB    int
+	FIFOQueue           bool
+	FriendsNoLimits     bool
+	PreferFriends       bool
+	DownloadLimitKBps   uint64
+	UploadLimitKBps     uint64
+	AwaitingTimeout     time.Duration
+	TransferIdleTimeout time.Duration
+	TickInterval        time.Duration
+	CheckpointInterval  time.Duration
 }
 
 // DefaultConfig returns sensible defaults for Config.
 func DefaultConfig() Config {
 	return Config{
-		DownloadDir:        "./downloads",
-		IncompleteDir:      "./downloads/incomplete",
-		UploadSlots:        2,
-		QueueFileLimit:     50,
-		QueueSizeLimitMB:   1024,
-		PreferFriends:      true,
-		AwaitingTimeout:    45 * time.Second,
-		TickInterval:       time.Second,
-		CheckpointInterval: 10 * time.Second,
+		DownloadDir:         "./downloads",
+		IncompleteDir:       "./downloads/incomplete",
+		UploadSlots:         2,
+		QueueFileLimit:      50,
+		QueueSizeLimitMB:    1024,
+		PreferFriends:       true,
+		AwaitingTimeout:     45 * time.Second,
+		TransferIdleTimeout: 60 * time.Second,
+		TickInterval:        time.Second,
+		CheckpointInterval:  10 * time.Second,
 	}
 }
 
@@ -298,6 +300,9 @@ type Manager struct {
 	online        bool
 	dlLimiter     *RateLimiter
 	ulLimiter     *RateLimiter
+	baseCtx       context.Context
+	baseCancel    context.CancelFunc
+	runCtx        context.Context
 	runCancel     context.CancelFunc
 	runWG         sync.WaitGroup
 	privilegedSet map[string]struct{}
@@ -306,6 +311,7 @@ type Manager struct {
 // NewManager creates a transfer manager with default config and optional dependencies.
 func NewManager(opts ...Option) *Manager {
 	cfg := DefaultConfig()
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	m := &Manager{
 		cfg:           cfg,
 		byID:          make(map[string]*Transfer),
@@ -316,6 +322,8 @@ func NewManager(opts ...Option) *Manager {
 		online:        true,
 		dlLimiter:     NewRateLimiter(cfg.DownloadLimitKBps * 1024),
 		ulLimiter:     NewRateLimiter(cfg.UploadLimitKBps * 1024),
+		baseCtx:       baseCtx,
+		baseCancel:    baseCancel,
 		privilegedSet: make(map[string]struct{}),
 	}
 	for _, opt := range opts {
@@ -326,6 +334,9 @@ func NewManager(opts ...Option) *Manager {
 	}
 	if m.cfg.AwaitingTimeout <= 0 {
 		m.cfg.AwaitingTimeout = 45 * time.Second
+	}
+	if m.cfg.TransferIdleTimeout <= 0 {
+		m.cfg.TransferIdleTimeout = 60 * time.Second
 	}
 	if m.cfg.TickInterval <= 0 {
 		m.cfg.TickInterval = time.Second
@@ -366,6 +377,9 @@ func (m *Manager) UpdateConfig(cfg Config) {
 	}
 	if cfg.AwaitingTimeout <= 0 {
 		cfg.AwaitingTimeout = m.cfg.AwaitingTimeout
+	}
+	if cfg.TransferIdleTimeout <= 0 {
+		cfg.TransferIdleTimeout = m.cfg.TransferIdleTimeout
 	}
 	if cfg.TickInterval <= 0 {
 		cfg.TickInterval = m.cfg.TickInterval
@@ -414,19 +428,63 @@ func (m *Manager) SetOnline(ctx context.Context, online bool) {
 		}
 		return
 	}
-	var toResume []*Transfer
+	type dlResumeItem struct {
+		tr           *Transfer
+		dispatchOnly bool
+	}
+	var toResumeDL []dlResumeItem
+	var toResumeUL []string
 	if !prev && online {
 		for _, t := range m.byID {
-			if t.Dir == DirDownload && t.State == StatePaused && t.Err == "offline" {
-				toResume = append(toResume, t)
+			switch {
+			case t.Dir == DirDownload && t.State == StatePaused && t.Err == "offline":
+				toResumeDL = append(toResumeDL, dlResumeItem{tr: t, dispatchOnly: false})
+			case t.Dir == DirDownload && t.State == StateQueued && t.Token == 0:
+				toResumeDL = append(toResumeDL, dlResumeItem{tr: t, dispatchOnly: true})
+			case t.Dir == DirUpload && t.State == StatePaused && t.Err == "offline":
+				toResumeUL = append(toResumeUL, t.ID)
 			}
 		}
 	}
 	m.mu.Unlock()
 
-	for _, t := range toResume {
-		_ = m.ResumeDownload(ctx, t.ID)
+	if len(toResumeDL) == 0 && len(toResumeUL) == 0 {
+		return
 	}
+	m.spawnAsync(func(bgCtx context.Context) {
+		for _, item := range toResumeDL {
+			if bgCtx.Err() != nil {
+				return
+			}
+			if item.dispatchOnly {
+				m.dispatchDownloadRequest(bgCtx, item.tr)
+			} else {
+				_ = m.ResumeDownload(bgCtx, item.tr.ID)
+			}
+		}
+		for _, id := range toResumeUL {
+			if bgCtx.Err() != nil {
+				return
+			}
+			_ = m.RetryUpload(bgCtx, id)
+		}
+	})
+}
+
+func (m *Manager) spawnAsync(fn func(ctx context.Context)) {
+	m.mu.RLock()
+	if m.shuttingDown {
+		m.mu.RUnlock()
+		return
+	}
+	bgCtx := m.runCtx
+	if bgCtx == nil {
+		bgCtx = m.baseCtx
+	}
+	m.runWG.Go(func() {
+		fn(bgCtx)
+	})
+	m.mu.RUnlock()
 }
 
 // Start launches background 1Hz tick emission and periodic SQLite checkpointing.
@@ -437,6 +495,7 @@ func (m *Manager) Start(ctx context.Context) {
 		return
 	}
 	runCtx, cancel := context.WithCancel(ctx)
+	m.runCtx = runCtx
 	m.runCancel = cancel
 	tickInterval := m.cfg.TickInterval
 	cpInterval := m.cfg.CheckpointInterval
@@ -453,6 +512,8 @@ func (m *Manager) Close(ctx context.Context) error {
 	m.shuttingDown = true
 	cancel := m.runCancel
 	m.runCancel = nil
+	m.runCtx = nil
+	baseCancel := m.baseCancel
 	var activeCancels []context.CancelFunc
 	var activeConns []net.Conn
 	for _, t := range m.byID {
@@ -473,6 +534,9 @@ func (m *Manager) Close(ctx context.Context) error {
 
 	if cancel != nil {
 		cancel()
+	}
+	if baseCancel != nil {
+		baseCancel()
 	}
 	for _, fn := range activeCancels {
 		fn()
@@ -513,18 +577,23 @@ func (m *Manager) Restore(ctx context.Context) error {
 			}
 		}
 		m.nextSeq++
+		var incPath string
+		if rec.Dir == DirDownload {
+			incPath = m.buildIncompletePath(rec.Username, rec.VirtPath)
+		}
 		tr := &Transfer{
-			ID:        rec.ID,
-			Dir:       rec.Dir,
-			State:     state,
-			Username:  rec.Username,
-			VirtPath:  rec.VirtPath,
-			LocalPath: rec.LocalPath,
-			Size:      rec.Size,
-			Err:       rec.Err,
-			CreatedAt: rec.CreatedAt,
-			UpdatedAt: rec.UpdatedAt,
-			seq:       m.nextSeq,
+			ID:             rec.ID,
+			Dir:            rec.Dir,
+			State:          state,
+			Username:       rec.Username,
+			VirtPath:       rec.VirtPath,
+			LocalPath:      rec.LocalPath,
+			Size:           rec.Size,
+			Err:            rec.Err,
+			CreatedAt:      rec.CreatedAt,
+			UpdatedAt:      rec.UpdatedAt,
+			seq:            m.nextSeq,
+			incompletePath: incPath,
 		}
 		tr.BytesDone.Store(rec.BytesDone)
 		m.byID[tr.ID] = tr

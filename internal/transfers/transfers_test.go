@@ -460,15 +460,24 @@ func TestUploadQueueBuddyPrioritySlotLimitsAndStreaming(t *testing.T) {
 		t.Fatalf("expected buddyPos=1 user2Pos=2, got %d and %d", buddyPos, user2Pos)
 	}
 
-	// Find TransferRequest sent to user1 and stream fileA with resume offset 256.
+	// Wait for TransferRequest sent to user1 and stream fileA with resume offset 256.
 	var token1 uint32
-	for _, m := range sender.all() {
-		if m.kind == "transfer_req" && m.username == "user1" {
-			token1 = m.token
+	dl1 := time.After(2 * time.Second)
+	for token1 == 0 {
+		for _, m := range sender.all() {
+			if m.kind == "transfer_req" && m.username == "user1" {
+				token1 = m.token
+				break
+			}
 		}
-	}
-	if token1 == 0 {
-		t.Fatal("expected TransferRequest sent to user1")
+		if token1 != 0 {
+			break
+		}
+		select {
+		case <-sender.notify:
+		case <-dl1:
+			t.Fatal("expected TransferRequest sent to user1")
+		}
 	}
 
 	peerSide1, ourSide1 := net.Pipe()
@@ -687,4 +696,266 @@ func TestCheckpointBatchingTickTrimAndOnDemandUploadQueuePos(t *testing.T) {
 	if snap1.QueuePos != 1 || snap2.QueuePos != 2 {
 		t.Fatalf("expected upload QueuePos (1, 2), got (%d, %d)", snap1.QueuePos, snap2.QueuePos)
 	}
+}
+
+func TestRestoreIncompleteCleanupStallAndTruncatedUpload(t *testing.T) {
+	tmp := t.TempDir()
+	dlDir := filepath.Join(tmp, "dl")
+	incDir := filepath.Join(tmp, "inc")
+	st := newMemStore()
+	ctx := context.Background()
+
+	now := time.Now()
+	_ = st.UpsertTransfer(ctx, PersistenceRecord{
+		ID:        "dl-restored",
+		Dir:       DirDownload,
+		State:     StateQueued,
+		Username:  "alice",
+		VirtPath:  `music\song.flac`,
+		LocalPath: filepath.Join(dlDir, "song.flac"),
+		Size:      1000,
+		BytesDone: 100,
+		CreatedAt: now,
+		UpdatedAt: now,
+	})
+
+	cfg := DefaultConfig()
+	cfg.DownloadDir = dlDir
+	cfg.IncompleteDir = incDir
+	cfg.TransferIdleTimeout = 50 * time.Millisecond
+
+	mgr := NewManager(WithConfig(cfg), WithDependencies(Dependencies{Store: st}))
+	if err := mgr.Restore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Close(ctx) }()
+
+	// Restored transfer must know its incompletePath for size-mismatch wipe and RemoveDownload cleanup.
+	incPath := mgr.buildIncompletePath("alice", `music\song.flac`)
+	if err := os.MkdirAll(filepath.Dir(incPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(incPath, bytes.Repeat([]byte("x"), 100), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	allowed, _ := mgr.HandleTransferRequest(ctx, "alice", "1.2.3.4", DirUpload, 11, `music\song.flac`, 2000)
+	if !allowed {
+		t.Fatal("expected HandleTransferRequest allowed")
+	}
+	if _, err := os.Stat(incPath); !os.IsNotExist(err) {
+		t.Fatalf("expected stale incomplete file wiped on size mismatch after Restore, err=%v", err)
+	}
+
+	// Re-create partial file and verify RemoveDownload(..., true) removes it after Restore.
+	if err := os.WriteFile(incPath, []byte("partial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.RemoveDownload(ctx, "dl-restored", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(incPath); !os.IsNotExist(err) {
+		t.Fatalf("expected RemoveDownload(deleteIncomplete=true) to remove %s", incPath)
+	}
+
+	// Stalled download socket must time out via TransferIdleTimeout instead of hanging.
+	snap, err := mgr.EnqueueDownload(ctx, DownloadRequest{Username: "alice", VirtPath: `music\stall.flac`, Size: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := mgr.HandleTransferRequest(ctx, "alice", "1.2.3.4", DirUpload, 12, `music\stall.flac`, 100); !ok {
+		t.Fatal("expected HandleTransferRequest allowed for stall test")
+	}
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	peerConn, err := (&net.Dialer{}).DialContext(ctx, "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = peerConn.Close() }()
+	srvConn, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Peer sends FileTransferInit then stalls without sending file bytes.
+	var initBuf [4]byte
+	binary.LittleEndian.PutUint32(initBuf[:], 12)
+	_, _ = peerConn.Write(initBuf[:])
+	if err := mgr.HandleIncomingFileConn(ctx, "alice", srvConn); err == nil {
+		t.Fatal("expected stalled download to fail on TransferIdleTimeout")
+	}
+	gotStall, _ := mgr.Get(snap.ID)
+	if gotStall.State != StateErrored {
+		t.Fatalf("expected StateErrored on stall, got %s", gotStall.StateName)
+	}
+
+	// Truncated upload file must error rather than mark StateCompleted.
+	truncPath := filepath.Join(tmp, "trunc.flac")
+	if err := os.WriteFile(truncPath, make([]byte, 512), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sender := newFakeSender()
+	dialer := &fakeDialer{conns: make(map[string]net.Conn)}
+	sh := &fakeShares{files: map[string]string{`music\trunc.flac`: truncPath}}
+	mgr2 := NewManager(WithConfig(cfg), WithDependencies(Dependencies{
+		Sender: sender,
+		Dialer: dialer,
+		Shares: sh,
+	}))
+	mgr2.Start(ctx)
+	defer func() { _ = mgr2.Close(ctx) }()
+
+	mgr2.HandleQueueUpload(ctx, "bob", "1.2.3.4", `music\trunc.flac`)
+	var tok uint32
+	dl2 := time.After(2 * time.Second)
+	for tok == 0 {
+		for _, m := range sender.all() {
+			if m.kind == "transfer_req" && m.username == "bob" {
+				tok = m.token
+				break
+			}
+		}
+		if tok != 0 {
+			break
+		}
+		select {
+		case <-sender.notify:
+		case <-dl2:
+			t.Fatal("timed out waiting for TransferRequest to bob")
+		}
+	}
+	// Shrink file on disk before upload streams.
+	if err := os.Truncate(truncPath, 64); err != nil {
+		t.Fatal(err)
+	}
+	cPeer, cOur := net.Pipe()
+	dialer.mu.Lock()
+	dialer.conns["bob"] = cOur
+	dialer.mu.Unlock()
+	mgr2.HandleTransferResponse(ctx, "bob", tok, true, "")
+
+	var ib [4]byte
+	if _, err := io.ReadFull(cPeer, ib[:]); err != nil {
+		t.Fatal(err)
+	}
+	var ob [8]byte
+	if _, err := cPeer.Write(ob[:]); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(cPeer)
+	_ = cPeer.Close()
+
+	// Wait for upload to settle as StateErrored.
+	waitErr := time.After(2 * time.Second)
+	for {
+		uls := mgr2.ListUploads()
+		if len(uls) == 1 && uls[0].State == StateErrored {
+			break
+		}
+		if len(uls) == 1 && uls[0].State == StateCompleted {
+			t.Fatal("truncated upload falsely marked StateCompleted")
+		}
+		select {
+		case <-sender.notify:
+		case <-waitErr:
+			t.Fatalf("timed out waiting for truncated upload error, uploads=%+v", mgr2.ListUploads())
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
+func TestSetOnlineNonBlockingAndResumesUploads(t *testing.T) {
+	tmp := t.TempDir()
+	fPath := filepath.Join(tmp, "u.flac")
+	if err := os.WriteFile(fPath, make([]byte, 128), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sender blocks inside SendQueueUpload until gate is released, proving SetOnline(true) does not block.
+	gate := make(chan struct{})
+	sentCh := make(chan sentMessage, 4)
+	blockSender := &blockingFakeSender{gate: gate, sentCh: sentCh}
+
+	cfg := DefaultConfig()
+	cfg.DownloadDir = filepath.Join(tmp, "dl")
+	cfg.IncompleteDir = filepath.Join(tmp, "inc")
+	mgr := NewManager(WithConfig(cfg), WithDependencies(Dependencies{
+		Sender: blockSender,
+		Shares: &fakeShares{files: map[string]string{`music\u.flac`: fPath}},
+	}))
+	ctx := context.Background()
+	mgr.Start(ctx)
+	defer func() {
+		close(gate)
+		_ = mgr.Close(ctx)
+	}()
+
+	mgr.SetOnline(ctx, false)
+	if _, err := mgr.EnqueueDownload(ctx, DownloadRequest{Username: "alice", VirtPath: `music\d.flac`, Size: 100}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.HandleQueueUpload(ctx, "bob", "1.2.3.4", `music\u.flac`)
+	mgr.SetOnline(ctx, false) // pauses queued upload with "offline"
+
+	done := make(chan struct{})
+	go func() {
+		mgr.SetOnline(ctx, true)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("SetOnline(true) blocked on peer dispatch")
+	}
+
+	// Releasing gate lets async download + upload dispatches complete.
+	gate <- struct{}{}
+	gate <- struct{}{}
+	var gotDL, gotUL bool
+	deadline := time.After(2 * time.Second)
+	for !gotDL || !gotUL {
+		select {
+		case m := <-sentCh:
+			if m.kind == "queue_upload" && m.username == "alice" {
+				gotDL = true
+			}
+			if m.kind == "transfer_req" && m.username == "bob" {
+				gotUL = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for resumed dispatches: dl=%v ul=%v", gotDL, gotUL)
+		}
+	}
+}
+
+type blockingFakeSender struct {
+	fakeSender
+	gate   chan struct{}
+	sentCh chan sentMessage
+}
+
+func (b *blockingFakeSender) SendQueueUpload(ctx context.Context, username, virtPath string) error {
+	select {
+	case <-b.gate:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	m := sentMessage{kind: "queue_upload", username: username, virtPath: virtPath}
+	b.sentCh <- m
+	return nil
+}
+
+func (b *blockingFakeSender) SendTransferRequest(ctx context.Context, username string, dir Direction, token uint32, virtPath string, size uint64) error {
+	select {
+	case <-b.gate:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	m := sentMessage{kind: "transfer_req", username: username, dir: dir, token: token, virtPath: virtPath, size: size}
+	b.sentCh <- m
+	return nil
 }

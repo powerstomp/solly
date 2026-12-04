@@ -2,8 +2,12 @@ package slsk
 
 import (
 	"bytes"
+	"compress/zlib"
+	"errors"
+	"io"
 	"net/netip"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -357,6 +361,12 @@ func TestPeerAndFileMessageRoundTrips(t *testing.T) {
 		t.Fatalf("unexpected mp3 attrs: %+v", mp3Attrs)
 	}
 
+	// SharedFileListResponse with pre-packed RawZlib returns the buffer verbatim.
+	rawSFL := &SharedFileListResponse{RawZlib: packedSFL}
+	if got, err := rawSFL.Pack(); err != nil || !bytes.Equal(got, packedSFL) {
+		t.Fatalf("RawZlib Pack mismatch: err=%v len=%d/%d", err, len(got), len(packedSFL))
+	}
+
 	// FileSearchResponse + token filter optimization.
 	fsr := &FileSearchResponse{
 		SearchUsername:   "peer1",
@@ -381,14 +391,16 @@ func TestPeerAndFileMessageRoundTrips(t *testing.T) {
 		t.Fatalf("unexpected accepted FileSearchResponse: %+v %v", accepted, err)
 	}
 
-	// FolderContentsResponse with RawFolderStream.
-	sw := NewWriter(64)
-	sw.WriteUint32(1)
-	PackFileInfo(sw, SharedFile{Code: 1, Path: "a.mp3", Size: 500})
+	// FolderContentsResponse round-trip.
 	fcr := &FolderContentsResponse{
-		Token:           7,
-		FolderPath:      `music\Album`,
-		RawFolderStream: sw.Bytes(),
+		Token:      7,
+		FolderPath: `music\Album`,
+		Folders: []ShareFolder{
+			{
+				Path:  `music\Album`,
+				Files: []SharedFile{{Code: 1, Path: "a.mp3", Size: 500}},
+			},
+		},
 	}
 	packedFCR, err := fcr.Pack()
 	if err != nil {
@@ -494,4 +506,88 @@ func TestDistribMessageRoundTrips(t *testing.T) {
 	if em.EmbeddedCode != CodeDistribSearch || !bytes.Equal(em.DistribPayload, raw) {
 		t.Fatalf("unexpected DistribEmbeddedMessage: %+v", em)
 	}
+}
+
+func TestUnpackSharedFileListResponseReader(t *testing.T) {
+	in := &SharedFileListResponse{
+		PublicFolders: []ShareFolder{
+			{
+				Path: `@@music\Jazz`,
+				Files: []SharedFile{
+					{
+						Code: 1,
+						Path: "01 - Blue in Green.flac",
+						Size: 28_500_000,
+						Attrs: FileAttributes{
+							Bitrate: 920,
+							Length:  327,
+							Present: AttrPresentBitrate | AttrPresentLength,
+						},
+					},
+				},
+			},
+		},
+		Unknown: 0,
+		PrivateFolders: []ShareFolder{
+			{
+				Path: `@@private\Unreleased`,
+				Files: []SharedFile{
+					{Code: 1, Path: "demo.mp3", Size: 4_000_000},
+				},
+			},
+		},
+	}
+
+	raw, err := in.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stream via small read chunks to exercise chunked reader paths.
+	got, err := UnpackSharedFileListResponseReader(&oneByteReader{r: bytes.NewReader(raw)}, 1<<20)
+	if err != nil {
+		t.Fatalf("UnpackSharedFileListResponseReader failed: %v", err)
+	}
+	if !reflect.DeepEqual(got, in) {
+		t.Fatalf("stream roundtrip mismatch:\ngot:  %#v\nwant: %#v", got, in)
+	}
+
+	// Bomb guard: enforce custom maxDecompressed limit.
+	var hugeBuf bytes.Buffer
+	zw := zlib.NewWriter(&hugeBuf)
+	w := NewWriter(4096)
+	w.WriteUint32(1)
+	w.WriteString(strings.Repeat("a", 2048))
+	w.WriteUint32(0) // files
+	w.WriteUint32(0) // unknown
+	w.WriteUint32(0) // private
+	_, _ = zw.Write(w.Bytes())
+	_ = zw.Close()
+
+	_, err = UnpackSharedFileListResponseReader(&hugeBuf, 1024)
+	if !errors.Is(err, ErrDecompressedTooLarge) {
+		t.Fatalf("expected ErrDecompressedTooLarge, got %v", err)
+	}
+
+	// Corrupt huge string length inside valid zlib frame fails cleanly with EOF without large alloc.
+	var corruptBuf bytes.Buffer
+	zw2 := zlib.NewWriter(&corruptBuf)
+	cw := NewWriter(16)
+	cw.WriteUint32(1)          // 1 folder
+	cw.WriteUint32(1_000_0000) // 10MB string length, payload ends right after
+	_, _ = zw2.Write(cw.Bytes())
+	_ = zw2.Close()
+
+	if _, err := UnpackSharedFileListResponseReader(&corruptBuf, 1<<20); err == nil {
+		t.Fatal("expected error for truncated corrupt folder path")
+	}
+}
+
+type oneByteReader struct{ r io.Reader }
+
+func (o *oneByteReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	return o.r.Read(p[:1])
 }

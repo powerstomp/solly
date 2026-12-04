@@ -1,12 +1,8 @@
 package shares_test
 
 import (
-	"bytes"
-	"compress/zlib"
 	"context"
-	"encoding/binary"
 	"errors"
-	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -209,7 +205,6 @@ func TestScannerCacheHitMissAndBrowseAndResolve(t *testing.T) {
 			{VirtualName: "Missing", RealPath: filepath.Join(tmp, "does-not-exist"), Tier: shares.PermPublic},
 			{VirtualName: "FileNotDir", RealPath: txtPath, Tier: shares.PermPublic},
 		},
-		RevealBuddyShares: true,
 	}
 
 	ctx := context.Background()
@@ -269,7 +264,7 @@ func TestScannerCacheHitMissAndBrowseAndResolve(t *testing.T) {
 		t.Fatalf("PermBuddy failed to resolve buddy file via lowercase fallback: ok=%v rp=%q", ok, rp)
 	}
 
-	// Verify FolderContents and PackFolderContentsResponse.
+	// Verify FolderContents and BrowseFolders across tiers and revealBuddy.
 	if files, ok := cat1.FolderContents(`Music\EmptyFolder`, shares.PermPublic, false); !ok || len(files) != 0 {
 		t.Fatalf("FolderContents empty folder = (%d, %v), want (0, true)", len(files), ok)
 	}
@@ -283,30 +278,27 @@ func TestScannerCacheHitMissAndBrowseAndResolve(t *testing.T) {
 		t.Fatal("FolderContents exposed folder to banned user")
 	}
 
-	packedFC, err := cat1.PackFolderContentsResponse(42, `Music\Miles Davis`, shares.PermPublic, false)
-	if err != nil {
-		t.Fatalf("PackFolderContentsResponse failed: %v", err)
+	if !cat1.HasBuddyShares() {
+		t.Fatal("expected HasBuddyShares=true")
 	}
-	verifyFolderContentsBlob(t, packedFC, 42, `Music\Miles Davis`, 2)
-
-	// Verify BrowsePublic and BrowseBuddy zlib payloads.
-	pubBody := cat1.BrowsePublicZlib()
-	pubCount, privCount := verifyBrowseBlob(t, pubBody)
-	if pubCount != 3 || privCount != 2 {
-		t.Fatalf("BrowsePublic folders = (%d, %d), want (3, 2)", pubCount, privCount)
+	pubOnly, privHidden := cat1.BrowseFolders(shares.PermPublic, false)
+	if len(pubOnly) != 3 || len(privHidden) != 0 {
+		t.Fatalf("BrowseFolders(Public, false) = (%d, %d), want (3, 0)", len(pubOnly), len(privHidden))
 	}
-	budBody := cat1.BrowseBuddyZlib()
-	budPubCount, budPrivCount := verifyBrowseBlob(t, budBody)
-	if budPubCount != 5 || budPrivCount != 0 {
-		t.Fatalf("BrowseBuddy folders = (%d, %d), want (5, 0)", budPubCount, budPrivCount)
+	pubReveal, privReveal := cat1.BrowseFolders(shares.PermPublic, true)
+	if len(pubReveal) != 3 || len(privReveal) != 2 {
+		t.Fatalf("BrowseFolders(Public, true) = (%d, %d), want (3, 2)", len(pubReveal), len(privReveal))
 	}
-	if len(cat1.BrowsePublicFrame) != 8+len(pubBody) ||
-		binary.LittleEndian.Uint32(cat1.BrowsePublicFrame[4:8]) != 5 {
-		t.Fatal("BrowsePublicFrame header/payload mismatch")
+	budAll, budPriv := cat1.BrowseFolders(shares.PermBuddy, false)
+	if len(budAll) != 5 || len(budPriv) != 0 {
+		t.Fatalf("BrowseFolders(Buddy, false) = (%d, %d), want (5, 0)", len(budAll), len(budPriv))
 	}
-	if len(cat1.BrowseBuddyFrame) != 8+len(budBody) ||
-		binary.LittleEndian.Uint32(cat1.BrowseBuddyFrame[4:8]) != 5 {
-		t.Fatal("BrowseBuddyFrame header/payload mismatch")
+	banPub, banPriv := cat1.BrowseFolders(shares.PermBanned, true)
+	if len(banPub) != 0 || len(banPriv) != 0 {
+		t.Fatalf("BrowseFolders(Banned, true) = (%d, %d), want (0, 0)", len(banPub), len(banPriv))
+	}
+	if got := shares.VirtBase(`Music\Miles Davis\01 - So What.flac`); got != "01 - So What.flac" {
+		t.Fatalf("VirtBase = %q", got)
 	}
 
 	// Second scan with no changes: 0 parser calls, 0 new cache writes.
@@ -365,6 +357,9 @@ func TestNonBulkCacheAndNoBuddyShares(t *testing.T) {
 	if cat.BuddyMask != nil {
 		t.Fatal("expected nil BuddyMask when no buddy shares exist")
 	}
+	if cat.HasBuddyShares() {
+		t.Fatal("expected HasBuddyShares=false when no buddy shares exist")
+	}
 	if len(cat.Files) != 1 || cat.Files[0].Bitrate != 192 {
 		t.Fatalf("unexpected Files: %+v", cat.Files)
 	}
@@ -413,97 +408,32 @@ func TestNestedBuddyRootInsidePublicRoot(t *testing.T) {
 	}
 }
 
-func verifyBrowseBlob(t *testing.T, compressed []byte) (pubFolders, privFolders int) {
-	t.Helper()
-	zr, err := zlib.NewReader(bytes.NewReader(compressed))
+func TestResolveUploadCaseCollisionAndBackslash(t *testing.T) {
+	tmp := t.TempDir()
+	pubDir := filepath.Join(tmp, "music")
+	fUpper := filepath.Join(pubDir, "Track.flac")
+	fLower := filepath.Join(pubDir, "track.flac")
+	fBack := filepath.Join(pubDir, `a\b.mp3`)
+	writeTestFile(t, fUpper, make([]byte, 100))
+	writeTestFile(t, fLower, make([]byte, 200))
+	writeTestFile(t, fBack, make([]byte, 300))
+
+	scanner := shares.NewScanner(nil, nil)
+	cat, err := scanner.Scan(context.Background(), shares.ScanOptions{
+		Roots:   []shares.ShareRoot{{VirtualName: "Music", RealPath: pubDir, Tier: shares.PermPublic}},
+		Filters: []string{},
+	})
 	if err != nil {
-		t.Fatalf("zlib reader: %v", err)
-	}
-	defer func() { _ = zr.Close() }()
-	raw, err := io.ReadAll(zr)
-	if err != nil {
-		t.Fatalf("zlib read: %v", err)
-	}
-	off := 0
-	readU32 := func() uint32 {
-		v := binary.LittleEndian.Uint32(raw[off : off+4])
-		off += 4
-		return v
-	}
-	skipStr := func() {
-		n := int(readU32())
-		off += n
-	}
-	skipFolder := func() {
-		skipStr()
-		nf := int(readU32())
-		for range nf {
-			off++ // code
-			skipStr()
-			off += 8 // size
-			skipStr()
-			na := int(readU32())
-			off += na * 8
-		}
+		t.Fatal(err)
 	}
 
-	pub := int(readU32())
-	for range pub {
-		skipFolder()
+	if rp, e, ok := cat.ResolveUpload(`Music\Track.flac`, shares.PermPublic); !ok || rp != fUpper || e.Size != 100 {
+		t.Fatalf("exact upper failed: ok=%v rp=%q size=%d", ok, rp, e.Size)
 	}
-	_ = readU32() // unknown
-	priv := int(readU32())
-	for range priv {
-		skipFolder()
+	if rp, e, ok := cat.ResolveUpload(`Music\track.flac`, shares.PermPublic); !ok || rp != fLower || e.Size != 200 {
+		t.Fatalf("exact lower failed: ok=%v rp=%q size=%d", ok, rp, e.Size)
 	}
-	if off != len(raw) {
-		t.Fatalf("unconsumed bytes in browse blob: off=%d len=%d", off, len(raw))
-	}
-	return pub, priv
-}
-
-func verifyFolderContentsBlob(t *testing.T, compressed []byte, wantToken uint32, wantFolder string, wantFiles int) {
-	t.Helper()
-	zr, err := zlib.NewReader(bytes.NewReader(compressed))
-	if err != nil {
-		t.Fatalf("zlib reader: %v", err)
-	}
-	defer func() { _ = zr.Close() }()
-	raw, err := io.ReadAll(zr)
-	if err != nil {
-		t.Fatalf("zlib read: %v", err)
-	}
-	off := 0
-	readU32 := func() uint32 {
-		v := binary.LittleEndian.Uint32(raw[off : off+4])
-		off += 4
-		return v
-	}
-	readStr := func() string {
-		n := int(readU32())
-		s := string(raw[off : off+n])
-		off += n
-		return s
-	}
-
-	tok := readU32()
-	if tok != wantToken {
-		t.Fatalf("token = %d, want %d", tok, wantToken)
-	}
-	fp := readStr()
-	if fp != wantFolder {
-		t.Fatalf("folderPath = %q, want %q", fp, wantFolder)
-	}
-	numFolders := readU32()
-	if numFolders != 1 {
-		t.Fatalf("numFolders = %d, want 1", numFolders)
-	}
-	fp2 := readStr()
-	if fp2 != wantFolder {
-		t.Fatalf("inner folderPath = %q, want %q", fp2, wantFolder)
-	}
-	nf := int(readU32())
-	if nf != wantFiles {
-		t.Fatalf("numFiles = %d, want %d", nf, wantFiles)
+	if rp, e, ok := cat.ResolveUpload(`Music\a`+shares.BackslashSentinel+`b.mp3`, shares.PermPublic); !ok || rp != fBack || e.Size != 300 {
+		t.Fatalf("backslash roundtrip failed: ok=%v rp=%q size=%d", ok, rp, e.Size)
 	}
 }

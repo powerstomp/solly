@@ -1,36 +1,32 @@
 package browse_test
 
 import (
-	"bytes"
-	"compress/zlib"
-	"encoding/binary"
-	"errors"
 	"sync"
 	"testing"
 
 	"github.com/powerstomp/sovlseek/internal/browse"
-	"github.com/powerstomp/sovlseek/internal/shares"
 )
 
-func TestParseSharedFileListAndTreeOps(t *testing.T) {
-	pub := []shares.FolderFiles{
+func TestBrowseTreeOpsAndSearch(t *testing.T) {
+	tree := browse.NewTree("milesfan", []browse.Folder{
 		{
 			Path: `Music\Miles Davis`,
-			Files: []shares.FileEntry{
+			Files: []browse.RemoteFile{
 				{
-					VirtPath: `Music\Miles Davis\02 - Freddie.mp3`,
+					Name:     "02 - Freddie.mp3",
+					Ext:      "mp3",
 					Size:     8_000_000,
 					Duration: 300,
 					Bitrate:  320,
-					Flags:    shares.FlagVBR,
+					IsVBR:    true,
 				},
 				{
-					VirtPath:   `Music\Miles Davis\01 - So What.flac`,
+					Name:       "01 - So What.flac",
+					Ext:        "flac",
 					Size:       45_000_000,
 					Duration:   562,
 					SampleRate: 96000,
 					BitDepth:   24,
-					Flags:      shares.FlagLossless,
 				},
 			},
 		},
@@ -38,30 +34,21 @@ func TestParseSharedFileListAndTreeOps(t *testing.T) {
 			Path:  `Music`,
 			Files: nil,
 		},
-	}
-	priv := []shares.FolderFiles{
 		{
-			Path: `Secrets\Live`,
-			Files: []shares.FileEntry{
+			Path:      `Secrets\Live`,
+			IsPrivate: true,
+			Files: []browse.RemoteFile{
 				{
-					VirtPath: `Secrets\Live\bootleg.ogg`,
+					Name:     "bootleg.ogg",
+					Ext:      "ogg",
 					Size:     12_000_000,
 					Duration: 420,
 					Bitrate:  192,
 				},
 			},
 		},
-	}
+	})
 
-	blob, err := shares.PackBrowseResponse(pub, priv)
-	if err != nil {
-		t.Fatalf("PackBrowseResponse: %v", err)
-	}
-
-	tree, err := browse.ParseSharedFileList("milesfan", blob)
-	if err != nil {
-		t.Fatalf("ParseSharedFileList: %v", err)
-	}
 	if tree.Username != "milesfan" {
 		t.Fatalf("Username = %q", tree.Username)
 	}
@@ -113,67 +100,6 @@ func TestParseSharedFileListAndTreeOps(t *testing.T) {
 	privMatches := tree.Search("bootleg", 10)
 	if len(privMatches) != 1 || !privMatches[0].IsPrivate {
 		t.Fatalf("private Search unexpected: %+v", privMatches)
-	}
-}
-
-func TestParseSharedFileListMalformedAndBombGuard(t *testing.T) {
-	// Invalid zlib.
-	if _, err := browse.ParseSharedFileList("u", []byte("not-zlib")); err == nil {
-		t.Fatal("expected error for invalid zlib")
-	}
-
-	// Huge folder count claiming more bytes than present -> ErrMalformed.
-	var bad [8]byte
-	binary.LittleEndian.PutUint32(bad[0:4], 1_000_000)
-	binary.LittleEndian.PutUint32(bad[4:8], 0)
-	if _, err := browse.ParseSharedFileListUncompressed("u", bad[:]); !errors.Is(err, browse.ErrMalformed) {
-		t.Fatalf("expected ErrMalformed, got %v", err)
-	}
-
-	// 128 MiB decompression bomb guard: stream 129 MiB of zeros compressed with zlib.
-	var compressed bytes.Buffer
-	zw, err := zlib.NewWriterLevel(&compressed, zlib.BestSpeed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	chunk := make([]byte, 1<<20) // 1 MiB zeros
-	for range 129 {
-		if _, err := zw.Write(chunk); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := browse.ParseSharedFileList("attacker", compressed.Bytes()); !errors.Is(err, browse.ErrTooLarge) {
-		t.Fatalf("expected ErrTooLarge, got %v", err)
-	}
-}
-
-func TestParseSharedFileListNSLargeSizeQuirk(t *testing.T) {
-	// Soulseek NS encodes >2 GiB (<= 4 GiB) files with 0xFFFFFFFF in the high 4 bytes.
-	const wantSize uint32 = 3_000_000_000 // ~2.79 GiB
-	var raw []byte
-	raw = binary.LittleEndian.AppendUint32(raw, 1) // 1 public folder
-	raw = shares.AppendPackedString(raw, `Movies`)
-	raw = binary.LittleEndian.AppendUint32(raw, 1) // 1 file
-	raw = append(raw, 1)                           // code
-	raw = shares.AppendPackedString(raw, `movie.mkv`)
-	raw = binary.LittleEndian.AppendUint32(raw, wantSize)
-	raw = binary.LittleEndian.AppendUint32(raw, 0xffffffff)
-	raw = binary.LittleEndian.AppendUint32(raw, 0) // obsolete ext
-	raw = binary.LittleEndian.AppendUint32(raw, 0) // num attrs
-
-	tree, err := browse.ParseSharedFileListUncompressed("nspeer", raw)
-	if err != nil {
-		t.Fatalf("ParseSharedFileListUncompressed: %v", err)
-	}
-	if len(tree.Folders) != 1 || len(tree.Folders[0].Files) != 1 {
-		t.Fatalf("unexpected tree: %+v", tree)
-	}
-	if got := tree.Folders[0].Files[0].Size; got != uint64(wantSize) {
-		t.Fatalf("Size = %d, want %d", got, wantSize)
 	}
 }
 

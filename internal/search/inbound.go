@@ -1,10 +1,7 @@
 package search
 
 import (
-	"bytes"
 	"cmp"
-	"compress/zlib"
-	"encoding/binary"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -13,6 +10,15 @@ import (
 	"github.com/RoaringBitmap/roaring/v2"
 
 	"github.com/powerstomp/sovlseek/internal/shares"
+)
+
+// Inbound search effort bounds and wildcard evaluation thresholds.
+const (
+	MaxInboundQueryBytes = 256
+	MaxInboundTokens     = 16
+	MaxPartialTokens     = 3
+	MinPartialRunes      = 2
+	DirectFilterCardMax  = 2048
 )
 
 // ParsedQuery holds the included, partial (*suffix), and excluded (-word) tokens
@@ -45,7 +51,11 @@ func ParseInboundQuery(query string) ParsedQuery {
 		case '-':
 			excluded = append(excluded, shares.Tokenize(word)...)
 		case '*':
-			partial = append(partial, shares.Tokenize(word)...)
+			for _, tok := range shares.Tokenize(word) {
+				if utf8.RuneCountInString(tok) >= MinPartialRunes {
+					partial = append(partial, tok)
+				}
+			}
 		}
 	}
 	excluded = dedupSortedTokens(excluded)
@@ -86,6 +96,52 @@ type EvalOptions struct {
 	MaxResults        int
 	MinSearchChars    int
 	ExcludedPhrases   []string
+	ExcludedIndex     *ExcludedIndex
+}
+
+// ExcludedIndex caches a precomputed Roaring mask of excluded files bound to a ShareCatalog.
+type ExcludedIndex struct {
+	cat     *shares.ShareCatalog
+	phrases []string
+	mask    *roaring.Bitmap
+}
+
+// NewExcludedIndex precomputes a Roaring bitmap of all FileIDs in cat whose VirtPath
+// contains any phrase in phrases (case-insensitive).
+func NewExcludedIndex(cat *shares.ShareCatalog, phrases []string) *ExcludedIndex {
+	excludedLower := normalizeExcludedPhrases(phrases)
+	if len(excludedLower) == 0 {
+		return nil
+	}
+	var bm *roaring.Bitmap
+	if cat != nil && len(cat.Files) > 0 {
+		for i := range cat.Files {
+			if containsExcludedPhrase(cat.Files[i].VirtPath, excludedLower) {
+				if bm == nil {
+					bm = roaring.New()
+				}
+				bm.Add(uint32(i))
+			}
+		}
+		if bm != nil {
+			bm.RunOptimize()
+		}
+	}
+	return &ExcludedIndex{
+		cat:     cat,
+		phrases: excludedLower,
+		mask:    bm,
+	}
+}
+
+func normalizeExcludedPhrases(phrases []string) []string {
+	var out []string
+	for _, p := range phrases {
+		if lp := strings.ToLower(strings.TrimSpace(p)); lp != "" {
+			out = append(out, lp)
+		}
+	}
+	return out
 }
 
 // EvalResult holds matched public and private (locked buddy) entries for a query.
@@ -105,12 +161,18 @@ func EvaluateInbound(cat *shares.ShareCatalog, query string, opts EvalOptions) E
 		return EvalResult{}
 	}
 	trimmed := strings.TrimSpace(query)
+	if len(trimmed) > MaxInboundQueryBytes {
+		return EvalResult{}
+	}
 	if opts.MinSearchChars > 0 && utf8.RuneCountInString(trimmed) < opts.MinSearchChars {
 		return EvalResult{}
 	}
 
 	pq := ParseInboundQuery(trimmed)
-	if len(pq.Included) == 0 {
+	if len(pq.Included) == 0 ||
+		len(pq.Included) > MaxInboundTokens ||
+		len(pq.Excluded) > MaxInboundTokens ||
+		len(pq.Partial) > MaxPartialTokens {
 		return EvalResult{}
 	}
 
@@ -142,8 +204,26 @@ func EvaluateInbound(cat *shares.ShareCatalog, query string, opts EvalOptions) E
 		}
 	}
 
-	// Apply *suffix partial terms via AndAny without allocating a full union bitmap.
+	// Subtract precomputed server excluded phrases when bound to this catalog.
+	if opts.ExcludedIndex != nil && opts.ExcludedIndex.cat == cat && opts.ExcludedIndex.mask != nil {
+		res.AndNot(opts.ExcludedIndex.mask)
+		if res.IsEmpty() {
+			return EvalResult{}
+		}
+	}
+
+	// Apply *suffix partial terms. Filter res directly when candidate count is small to avoid
+	// scanning all Postings keys.
 	for _, suffix := range pq.Partial {
+		card := res.GetCardinality()
+		if card <= DirectFilterCardMax || card < uint64(len(cat.Postings))/16 {
+			res = filterBitmapBySuffix(cat, res, suffix)
+			if res.IsEmpty() {
+				return EvalResult{}
+			}
+			continue
+		}
+
 		var matches []*roaring.Bitmap
 		for key, bm := range cat.Postings {
 			if len(key) >= len(suffix) && strings.HasSuffix(key, suffix) {
@@ -173,11 +253,14 @@ func EvaluateInbound(cat *shares.ShareCatalog, query string, opts EvalOptions) E
 		pubBM = res
 	}
 
-	excludedLower := make([]string, 0, len(opts.ExcludedPhrases))
-	for _, p := range opts.ExcludedPhrases {
-		if lp := strings.ToLower(strings.TrimSpace(p)); lp != "" {
-			excludedLower = append(excludedLower, lp)
+	var excludedLower []string
+	switch {
+	case opts.ExcludedIndex != nil:
+		if opts.ExcludedIndex.cat != cat {
+			excludedLower = opts.ExcludedIndex.phrases
 		}
+	case len(opts.ExcludedPhrases) > 0:
+		excludedLower = normalizeExcludedPhrases(opts.ExcludedPhrases)
 	}
 
 	pub := collectBitmapEntries(cat, pubBM, opts.MaxResults, excludedLower)
@@ -191,6 +274,30 @@ func EvaluateInbound(cat *shares.ShareCatalog, query string, opts EvalOptions) E
 		Public:  pub,
 		Private: priv,
 	}
+}
+
+func filterBitmapBySuffix(cat *shares.ShareCatalog, bm *roaring.Bitmap, suffix string) *roaring.Bitmap {
+	keep := roaring.New()
+	buf := make([]uint32, 256)
+	it := bm.ManyIterator()
+	for {
+		n := it.NextMany(buf)
+		if n == 0 {
+			break
+		}
+		for _, id := range buf[:n] {
+			if int(id) >= len(cat.Files) {
+				continue
+			}
+			for _, tok := range shares.Tokenize(cat.Files[id].VirtPath) {
+				if len(tok) >= len(suffix) && strings.HasSuffix(tok, suffix) {
+					keep.Add(id)
+					break
+				}
+			}
+		}
+	}
+	return keep
 }
 
 func collectBitmapEntries(cat *shares.ShareCatalog, bm *roaring.Bitmap, limit int, excludedLower []string) []shares.FileEntry {
@@ -250,39 +357,4 @@ func containsExcludedPhrase(virtPath string, excludedLower []string) bool {
 		}
 	}
 	return false
-}
-
-// PackFileSearchResponse encodes and zlib-compresses a FileSearchResponse (peer code 9) body.
-func PackFileSearchResponse(username string, token uint32, slotAvailable bool, uploadSpeed, queueLen uint32, res EvalResult) ([]byte, error) {
-	var raw []byte
-	raw = shares.AppendPackedString(raw, username)
-	raw = binary.LittleEndian.AppendUint32(raw, token)
-	raw = binary.LittleEndian.AppendUint32(raw, uint32(len(res.Public)))
-	for _, e := range res.Public {
-		raw = shares.AppendPackedFileInfo(raw, e.VirtPath, e)
-	}
-
-	if slotAvailable {
-		raw = append(raw, 1)
-	} else {
-		raw = append(raw, 0)
-	}
-	raw = binary.LittleEndian.AppendUint32(raw, uploadSpeed)
-	raw = binary.LittleEndian.AppendUint32(raw, queueLen)
-	raw = binary.LittleEndian.AppendUint32(raw, 0) // unknown
-	raw = binary.LittleEndian.AppendUint32(raw, uint32(len(res.Private)))
-	for _, e := range res.Private {
-		raw = shares.AppendPackedFileInfo(raw, e.VirtPath, e)
-	}
-
-	var buf bytes.Buffer
-	zw := zlib.NewWriter(&buf)
-	if _, err := zw.Write(raw); err != nil {
-		_ = zw.Close()
-		return nil, err
-	}
-	if err := zw.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
 }

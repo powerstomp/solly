@@ -24,6 +24,28 @@ import (
 )
 
 func entriesToSharedFiles(entries []shares.FileEntry) []slsk.SharedFile {
+	return entriesToSharedFilesWithPath(entries, false)
+}
+
+func entriesToBaseSharedFiles(entries []shares.FileEntry) []slsk.SharedFile {
+	return entriesToSharedFilesWithPath(entries, true)
+}
+
+func folderFilesToShareFolders(folders []shares.FolderFiles) []slsk.ShareFolder {
+	if len(folders) == 0 {
+		return nil
+	}
+	out := make([]slsk.ShareFolder, len(folders))
+	for i, f := range folders {
+		out[i] = slsk.ShareFolder{
+			Path:  f.Path,
+			Files: entriesToBaseSharedFiles(f.Files),
+		}
+	}
+	return out
+}
+
+func entriesToSharedFilesWithPath(entries []shares.FileEntry, baseOnly bool) []slsk.SharedFile {
 	out := make([]slsk.SharedFile, len(entries))
 	for i, e := range entries {
 		var attrs slsk.FileAttributes
@@ -53,9 +75,13 @@ func entriesToSharedFiles(entries []shares.FileEntry) []slsk.SharedFile {
 				attrs.Present |= slsk.AttrPresentLength
 			}
 		}
+		wirePath := e.VirtPath
+		if baseOnly {
+			wirePath = shares.VirtBase(e.VirtPath)
+		}
 		out[i] = slsk.SharedFile{
 			Code:  1,
-			Path:  e.VirtPath,
+			Path:  wirePath,
 			Size:  e.Size,
 			Attrs: attrs,
 		}
@@ -180,16 +206,29 @@ func (s configService) apply(ctx context.Context, prev, next config.Config) (con
 
 	s.d.transferMgr.UpdateConfig(transfersConfigFromApp(next))
 
-	if !slices.Equal(prev.Shares, next.Shares) || !slices.Equal(prev.ShareFilters, next.ShareFilters) || prev.RevealBuddyShares != next.RevealBuddyShares {
+	if !slices.Equal(prev.Shares, next.Shares) || !slices.Equal(prev.ShareFilters, next.ShareFilters) {
 		s.d.bgWG.Go(func() {
 			_ = s.d.rescanShares(context.Background(), false)
 		})
+	} else if prev.RevealBuddyShares != next.RevealBuddyShares {
+		cat := s.d.sharesStore.Current()
+		s.d.rebuildBrowseCache(cat, next.RevealBuddyShares)
+		if nm := s.d.currentNet(); nm != nil && nm.State() == slsk.StateOnline && cat != nil {
+			numFolders, numFiles := cat.Stats(next.RevealBuddyShares)
+			_ = nm.SendServer(ctx, &slsk.SharedFoldersFiles{
+				NumFolders: numFolders,
+				NumFiles:   numFiles,
+			})
+		}
 	}
 
 	netChanged := prev.Username != next.Username ||
 		prev.Password != next.Password ||
 		prev.ServerAddr != next.ServerAddr ||
-		prev.ListenPort != next.ListenPort
+		prev.ListenPort != next.ListenPort ||
+		prev.MaxPeers != next.MaxPeers ||
+		prev.MaxBrowseFrameMB != next.MaxBrowseFrameMB ||
+		prev.MaxBrowseDecompressedMB != next.MaxBrowseDecompressedMB
 	if netChanged && s.d.currentNet() != nil {
 		_ = s.d.disconnectNet()
 		if !next.NeedSetup() {

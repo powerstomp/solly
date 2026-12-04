@@ -16,3 +16,11 @@ func isHiddenEntry(info fs.FileInfo) bool {
 	}
 	return false
 }
+
+func isHiddenDirEntry(de fs.DirEntry) bool {
+	info, err := de.Info()
+	if err != nil {
+		return false
+	}
+	return isHiddenEntry(info)
+}

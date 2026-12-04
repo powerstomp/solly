@@ -77,7 +77,9 @@ func (m *Manager) EnqueueDownload(ctx context.Context, req DownloadRequest) (Sna
 	m.publishState(ev)
 
 	if shouldDispatch {
-		m.dispatchDownloadRequest(ctx, tr)
+		m.spawnAsync(func(bgCtx context.Context) {
+			m.dispatchDownloadRequest(bgCtx, tr)
+		})
 	}
 
 	m.mu.RLock()
@@ -183,7 +185,9 @@ func (m *Manager) ResumeDownload(ctx context.Context, id string) error {
 
 	m.persistStateRecord(ctx, rec)
 	m.publishState(ev)
-	m.dispatchDownloadRequest(ctx, tr)
+	m.spawnAsync(func(bgCtx context.Context) {
+		m.dispatchDownloadRequest(bgCtx, tr)
+	})
 	return nil
 }
 
@@ -523,10 +527,15 @@ func (m *Manager) streamDownload(ctx context.Context, tr *Transfer, conn net.Con
 	buf := make([]byte, 32*1024)
 	written := offset
 
+	m.mu.RLock()
+	idleTimeout := m.cfg.TransferIdleTimeout
+	m.mu.RUnlock()
+
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
 	})
 	defer stopCancel()
+	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
 
 	for targetSize == 0 || written < targetSize {
 		toRead := len(buf)
@@ -542,6 +551,9 @@ func (m *Manager) streamDownload(ctx context.Context, tr *Transfer, conn net.Con
 			return err
 		}
 
+		if idleTimeout > 0 {
+			_ = conn.SetReadDeadline(time.Now().Add(idleTimeout))
+		}
 		n, readErr := conn.Read(buf[:allowed])
 		if n > 0 {
 			wn, writeErr := f.Write(buf[:n])

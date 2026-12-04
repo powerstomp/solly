@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -766,5 +768,101 @@ func TestNetManagerStrictResponseFilter(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout waiting for allowed SharedFileListResponse")
+	}
+}
+
+func TestNetManagerBrowseFrameLimitAndStreaming(t *testing.T) {
+	ms := startMockServer(t, func(c net.Conn, code uint32, _ []byte) {
+		if code == CodeLogin {
+			sendServerFrame(c, CodeLogin, packLoginSuccess("ok", netip.MustParseAddr("127.0.0.1")))
+		}
+	})
+
+	onlineCh := make(chan struct{}, 1)
+	gotBrowse := make(chan *SharedFileListResponse, 2)
+
+	nm := NewNetManager(Config{
+		ServerAddr:           ms.addr(),
+		Username:             "alice",
+		Password:             "pw",
+		ListenAddr:           "127.0.0.1:0",
+		DialTimeout:          time.Second,
+		MaxBrowseFrameBytes:  256,
+		MaxDecompressedBytes: 4096,
+	}, Handlers{
+		OnStateChange: func(state ConnState, _ error) {
+			if state == StateOnline {
+				select {
+				case onlineCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+		OnSharedFileListResponse: func(_ string, msg *SharedFileListResponse) {
+			gotBrowse <- msg
+		},
+	})
+	if err := nm.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nm.Close() }()
+	<-onlineCh
+
+	var d net.Dialer
+	addr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), nm.ListenPort()).String()
+
+	// Oversized browse frame (> MaxBrowseFrameBytes) should be rejected cleanly without panicking.
+	bigFiles := make([]SharedFile, 64)
+	for i := range bigFiles {
+		bigFiles[i] = SharedFile{Code: 1, Path: fmt.Sprintf("track_%04x_%08x.flac", i, uint32(i)*2654435761), Size: uint64(i + 1)}
+	}
+	bigMsg := &SharedFileListResponse{
+		PublicFolders: []ShareFolder{{
+			Path:  strings.Repeat("a", 500),
+			Files: bigFiles,
+		}},
+	}
+	bigPayload, err := bigMsg.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bigPayload) <= 256 {
+		t.Fatalf("expected compressed bigPayload > 256 bytes, got %d", len(bigPayload))
+	}
+	c1, err := d.DialContext(t.Context(), "tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pi, _ := (&PeerInit{InitUsername: "bob", ConnType: ConnPeer}).Pack()
+	_ = WriteUint8Frame(c1, CodePeerInit, pi)
+	_ = WriteUint32Frame(c1, CodeSharedFileListResponse, bigPayload)
+	_ = c1.Close()
+
+	// Valid small browse within MaxBrowseFrameBytes should stream through.
+	smallMsg := &SharedFileListResponse{
+		PublicFolders: []ShareFolder{{
+			Path:  `@@music\ok`,
+			Files: []SharedFile{{Code: 1, Path: "ok.flac", Size: 1234}},
+		}},
+	}
+	smallPayload, err := smallMsg.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := d.DialContext(t.Context(), "tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = WriteUint8Frame(c2, CodePeerInit, pi)
+	_ = WriteUint32Frame(c2, CodeSharedFileListResponse, smallPayload)
+	_ = c2.Close()
+
+	select {
+	case msg := <-gotBrowse:
+		if len(msg.PublicFolders) != 1 || msg.PublicFolders[0].Path != `@@music\ok` {
+			t.Fatalf("unexpected browse response: %+v", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for small streamed SharedFileListResponse")
 	}
 }

@@ -3,6 +3,7 @@ package slsk
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -609,8 +610,39 @@ func (m *NetManager) runPeerLoops(ctx context.Context, pc *peerConn, isPrimary b
 		switch code {
 		case CodeFileSearchResponse, CodeFolderContentsResponse:
 			maxSize = MaxMsgSize16M
-		case CodeSharedFileListResponse, CodeUserInfoResponse:
-			maxSize = MaxMsgSize448M
+		case CodeSharedFileListResponse:
+			if !m.isPeerResponseAllowed(code, pc.username) || msgLen > m.cfg.MaxBrowseFrameBytes {
+				pc.close()
+				writeWG.Wait()
+				return
+			}
+			payloadLen := msgLen - 4
+			if payloadLen == 0 {
+				pc.close()
+				writeWG.Wait()
+				return
+			}
+			_ = pc.conn.SetReadDeadline(time.Now().Add(m.cfg.LargeMsgReadTimeout))
+			lr := io.LimitReader(pc.conn.Reader(), int64(payloadLen))
+			msg, err := UnpackSharedFileListResponseReader(lr, m.cfg.MaxDecompressedBytes)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, lr)
+			}
+			_ = pc.conn.SetReadDeadline(time.Time{})
+			if err != nil {
+				pc.close()
+				writeWG.Wait()
+				return
+			}
+			pc.postInit.Store(true)
+			pc.searchReceived.Store(false)
+			pc.touch()
+			if m.handlers.OnSharedFileListResponse != nil {
+				m.handlers.OnSharedFileListResponse(pc.username, msg)
+			}
+			continue
+		case CodeUserInfoResponse:
+			maxSize = m.cfg.MaxUserInfoFrameBytes
 			if !m.isPeerResponseAllowed(code, pc.username) {
 				pc.close()
 				writeWG.Wait()
@@ -722,7 +754,7 @@ func (m *NetManager) handlePeerPayload(ctx context.Context, pc *peerConn, code u
 		if m.cfg.StrictResponseFilter {
 			filter = m.isSearchTokenAllowed
 		}
-		msg, err := UnpackFileSearchResponseWithFilter(payload, filter)
+		msg, err := UnpackFileSearchResponseWithLimit(payload, m.cfg.MaxDecompressedBytes, filter)
 		if err != nil || msg == nil || msg.Rejected {
 			return
 		}
@@ -739,7 +771,7 @@ func (m *NetManager) handlePeerPayload(ctx context.Context, pc *peerConn, code u
 				return m.isFolderAllowed(pc.username, fp)
 			}
 		}
-		msg, err := UnpackFolderContentsResponseWithFilter(payload, filter)
+		msg, err := UnpackFolderContentsResponseWithLimit(payload, m.cfg.MaxDecompressedBytes, filter)
 		if err != nil || msg == nil || msg.Rejected {
 			return
 		}
@@ -760,9 +792,7 @@ func (m *NetManager) handlePeerPayload(ctx context.Context, pc *peerConn, code u
 		if m.handlers.OnSharedFileListRequest != nil {
 			resp, err := m.handlers.OnSharedFileListRequest(ctx, pc.username, pc.addr)
 			if err == nil && resp != nil {
-				if resp.RawFrame != nil {
-					pc.enqueue(resp.RawFrame)
-				} else if body, err := resp.Pack(); err == nil {
+				if body, err := resp.Pack(); err == nil {
 					pc.enqueue(EncodeUint32Frame(resp.Code(), body))
 				}
 			}

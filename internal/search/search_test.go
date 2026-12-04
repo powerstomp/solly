@@ -1,13 +1,10 @@
 package search_test
 
 import (
-	"bytes"
-	"compress/zlib"
 	"context"
-	"encoding/binary"
 	"fmt"
-	"io"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -139,23 +136,49 @@ func TestEvaluateInboundRoaringAndBuddyMask(t *testing.T) {
 		t.Fatalf("PermBuddy unexpected: %+v", resBuddy)
 	}
 
-	// PackFileSearchResponse zlib round-trip check.
-	packed, err := search.PackFileSearchResponse("alice", 77, true, 512000, 2, resReveal)
-	if err != nil {
-		t.Fatalf("PackFileSearchResponse: %v", err)
+	// Precomputed ExcludedIndex matches identical behavior when bound to cat or falling back across swaps.
+	exIdx := search.NewExcludedIndex(cat, []string{"Linux Distro"})
+	resEx := search.EvaluateInbound(cat, "iso *stem -debian", search.EvalOptions{
+		Tier:          shares.PermPublic,
+		MaxResults:    100,
+		ExcludedIndex: exIdx,
+	})
+	if len(resEx.Public) != 1 || resEx.Public[0].VirtPath != `Music\Linux\arch-system.iso` {
+		t.Fatalf("ExcludedIndex mismatch: %+v", resEx)
 	}
-	zr, err := zlib.NewReader(bytes.NewReader(packed))
-	if err != nil {
-		t.Fatal(err)
+	otherCat := buildTestCatalog(entries, []uint32{5})
+	resFallback := search.EvaluateInbound(otherCat, "iso *stem -debian", search.EvalOptions{
+		Tier:          shares.PermPublic,
+		MaxResults:    100,
+		ExcludedIndex: exIdx,
+	})
+	if len(resFallback.Public) != 1 || resFallback.Public[0].VirtPath != `Music\Linux\arch-system.iso` {
+		t.Fatalf("ExcludedIndex stale-catalog fallback mismatch: %+v", resFallback)
 	}
-	defer func() { _ = zr.Close() }()
-	raw, err := io.ReadAll(zr)
-	if err != nil {
-		t.Fatal(err)
+}
+
+func TestEvaluateInboundBounds(t *testing.T) {
+	entries := []shares.FileEntry{
+		{VirtPath: `Music\Alpha\beta-gamma-delta.flac`, Size: 1000},
 	}
-	userLen := binary.LittleEndian.Uint32(raw[:4])
-	if string(raw[4:4+userLen]) != "alice" {
-		t.Fatalf("packed username = %q", string(raw[4:4+userLen]))
+	cat := buildTestCatalog(entries, nil)
+	opts := search.EvalOptions{Tier: shares.PermPublic, MaxResults: 100, MinSearchChars: 3}
+
+	// Oversized query rejected.
+	longQ := "alpha " + strings.Repeat("a", search.MaxInboundQueryBytes)
+	if res := search.EvaluateInbound(cat, longQ, opts); res.Total() != 0 {
+		t.Fatalf("expected 0 hits for oversized query, got %d", res.Total())
+	}
+
+	// Too many partial wildcards rejected.
+	if res := search.EvaluateInbound(cat, "alpha *ta *ma *ta2 *ta3", opts); res.Total() != 0 {
+		t.Fatalf("expected 0 hits for >MaxPartialTokens, got %d", res.Total())
+	}
+
+	// Single-char partial suffix is ignored during parsing (matches nicotine-plus len>1).
+	pq := search.ParseInboundQuery("alpha *a *ta")
+	if !slices.Equal(pq.Partial, []string{"ta"}) {
+		t.Fatalf("Partial = %#v, want [ta]", pq.Partial)
 	}
 }
 

@@ -27,54 +27,62 @@ func (s ShareDir) VirtualPrefix() string {
 
 // Config holds the daemon runtime configuration.
 type Config struct {
-	ServerAddr           string     `json:"server_addr"`
-	Username             string     `json:"username"`
-	Password             string     `json:"password"`
-	ListenPort           uint16     `json:"listen_port"`
-	HTTPListenAddr       string     `json:"http_listen_addr"`
-	HTTPAuthToken        string     `json:"http_auth_token,omitempty"`
-	AllowedOrigins       []string   `json:"allowed_origins,omitempty"`
-	DataDir              string     `json:"data_dir"`
-	DownloadDir          string     `json:"download_dir"`
-	IncompleteDir        string     `json:"incomplete_dir"`
-	MaxSearchResults     int        `json:"max_search_results"`
-	MinSearchChars       int        `json:"min_search_chars"`
-	SearchEnabled        bool       `json:"search_enabled"`
-	RevealBuddyShares    bool       `json:"reveal_buddy_shares"`
-	UploadSlots          int        `json:"upload_slots"`
-	MaxDownloadSpeedKBps int        `json:"max_download_speed_kbps"`
-	MaxUploadSpeedKBps   int        `json:"max_upload_speed_kbps"`
-	MaxQueueSize         int        `json:"max_queue_size"`
-	MaxUserQueueFiles    int        `json:"max_user_queue_files"`
-	PreferBuddies        bool       `json:"prefer_buddies"`
-	BuddiesNoLimits      bool       `json:"buddies_no_limits"`
-	UsernameSubfolders   bool       `json:"username_subfolders"`
-	RescanOnStartup      bool       `json:"rescan_on_startup"`
-	AutoConnect          bool       `json:"auto_connect"`
-	AutoJoinRooms        []string   `json:"auto_join_rooms,omitempty"`
-	UserInfoDescription  string     `json:"user_info_description,omitempty"`
-	UserInfoPicture      string     `json:"user_info_picture,omitempty"`
-	ShareFilters         []string   `json:"share_filters"`
-	Shares               []ShareDir `json:"shares"`
+	ServerAddr              string     `json:"server_addr"`
+	Username                string     `json:"username"`
+	Password                string     `json:"password"`
+	ListenPort              uint16     `json:"listen_port"`
+	HTTPListenAddr          string     `json:"http_listen_addr"`
+	HTTPAuthToken           string     `json:"http_auth_token,omitempty"`
+	AllowedOrigins          []string   `json:"allowed_origins,omitempty"`
+	DataDir                 string     `json:"data_dir"`
+	DownloadDir             string     `json:"download_dir"`
+	IncompleteDir           string     `json:"incomplete_dir"`
+	MaxSearchResults        int        `json:"max_search_results"`
+	MinSearchChars          int        `json:"min_search_chars"`
+	SearchEnabled           bool       `json:"search_enabled"`
+	RevealBuddyShares       bool       `json:"reveal_buddy_shares"`
+	UploadSlots             int        `json:"upload_slots"`
+	MaxDownloadSpeedKBps    int        `json:"max_download_speed_kbps"`
+	MaxUploadSpeedKBps      int        `json:"max_upload_speed_kbps"`
+	MaxQueueSize            int        `json:"max_queue_size"`
+	MaxUserQueueFiles       int        `json:"max_user_queue_files"`
+	MaxPeers                int        `json:"max_peers"`
+	MaxBrowseFrameMB        int        `json:"max_browse_frame_mb"`
+	MaxBrowseDecompressedMB int        `json:"max_browse_decompressed_mb"`
+	TransferIdleTimeoutSec  int        `json:"transfer_idle_timeout_sec"`
+	PreferBuddies           bool       `json:"prefer_buddies"`
+	BuddiesNoLimits         bool       `json:"buddies_no_limits"`
+	UsernameSubfolders      bool       `json:"username_subfolders"`
+	RescanOnStartup         bool       `json:"rescan_on_startup"`
+	AutoConnect             bool       `json:"auto_connect"`
+	AutoJoinRooms           []string   `json:"auto_join_rooms,omitempty"`
+	UserInfoDescription     string     `json:"user_info_description,omitempty"`
+	UserInfoPicture         string     `json:"user_info_picture,omitempty"`
+	ShareFilters            []string   `json:"share_filters"`
+	Shares                  []ShareDir `json:"shares"`
 }
 
 // Default returns baseline daemon configuration.
 func Default() Config {
 	return Config{
-		ServerAddr:        "server.slsknet.org:2242",
-		ListenPort:        2234,
-		HTTPListenAddr:    "127.0.0.1:8080",
-		DataDir:           "./data",
-		DownloadDir:       "./downloads",
-		IncompleteDir:     "./data/incomplete",
-		MaxSearchResults:  100,
-		MinSearchChars:    3,
-		SearchEnabled:     true,
-		UploadSlots:       3,
-		MaxQueueSize:      10000,
-		MaxUserQueueFiles: 100,
-		RescanOnStartup:   true,
-		AutoConnect:       true,
+		ServerAddr:              "server.slsknet.org:2242",
+		ListenPort:              2234,
+		HTTPListenAddr:          "127.0.0.1:8080",
+		DataDir:                 "./data",
+		DownloadDir:             "./downloads",
+		IncompleteDir:           "./data/incomplete",
+		MaxSearchResults:        100,
+		MinSearchChars:          3,
+		SearchEnabled:           true,
+		UploadSlots:             3,
+		MaxQueueSize:            10000,
+		MaxUserQueueFiles:       100,
+		MaxPeers:                512,
+		MaxBrowseFrameMB:        64,
+		MaxBrowseDecompressedMB: 128,
+		TransferIdleTimeoutSec:  60,
+		RescanOnStartup:         true,
+		AutoConnect:             true,
 		ShareFilters: []string{
 			".*",
 			`.*\`,
@@ -218,6 +226,18 @@ func (c Config) Validate() error {
 	}
 	if c.MaxUserQueueFiles < 0 {
 		return fmt.Errorf("max_user_queue_files must be >= 0, got %d", c.MaxUserQueueFiles)
+	}
+	if c.MaxPeers < 0 {
+		return fmt.Errorf("max_peers must be >= 0, got %d", c.MaxPeers)
+	}
+	if c.MaxBrowseFrameMB < 0 {
+		return fmt.Errorf("max_browse_frame_mb must be >= 0, got %d", c.MaxBrowseFrameMB)
+	}
+	if c.MaxBrowseDecompressedMB < 0 {
+		return fmt.Errorf("max_browse_decompressed_mb must be >= 0, got %d", c.MaxBrowseDecompressedMB)
+	}
+	if c.TransferIdleTimeoutSec < 0 {
+		return fmt.Errorf("transfer_idle_timeout_sec must be >= 0, got %d", c.TransferIdleTimeoutSec)
 	}
 	return validateShares(c.Shares)
 }

@@ -47,8 +47,7 @@ type MetadataParser interface {
 
 // ScanOptions configures a share scan.
 type ScanOptions struct {
-	Roots             []ShareRoot
-	RevealBuddyShares bool
+	Roots []ShareRoot
 	// Filters uses nicotine-plus share_filters syntax (e.g. ".*", ".*\\", "Thumbs.db").
 	// If nil, DefaultShareFilters() is used; pass an empty non-nil slice to disable filtering.
 	Filters       []string
@@ -107,7 +106,7 @@ func (s *Scanner) RescanAndSwap(ctx context.Context, store *Store, opts ScanOpti
 }
 
 // Scan walks opts.Roots, checks metadata cache hits, parses misses, builds Roaring postings
-// and pre-packed zlib browse blobs, and returns the immutable ShareCatalog.
+// and folder indexes, and returns the immutable ShareCatalog.
 func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -129,16 +128,13 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 	}
 
 	cat := &ShareCatalog{
-		Postings:          make(map[string]*roaring.Bitmap),
-		virtToID:          make(map[string]uint32),
-		lowerVirtToID:     make(map[string]uint32),
-		folders:           make(map[string]folderRecord),
-		revealBuddyShares: opts.RevealBuddyShares,
+		Postings:    make(map[string]*roaring.Bitmap),
+		byLowerVirt: make(map[string]uint32),
+		folders:     make(map[string]folderRecord),
 	}
 
-	var publicFolders []FolderFiles
-	var buddyFolders []FolderFiles
 	var dirtyCache []CachedMetadata
+	tokBuf := make([]string, 0, 32)
 
 	seenNames := make(map[string]struct{})
 	visitedDirs := make(map[string]struct{})
@@ -217,10 +213,33 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 				if name == "" {
 					continue
 				}
-				fullPath := filepath.Join(cur.realPath, name)
+				typ := de.Type()
 
 				// Skip symlinks to match filepath.WalkDir safety and prevent cycles.
-				if de.Type()&fs.ModeSymlink != 0 {
+				if typ&fs.ModeSymlink != 0 {
+					continue
+				}
+
+				escapedName := name
+				if strings.IndexByte(name, '\\') >= 0 {
+					escapedName = strings.ReplaceAll(name, `\`, BackslashSentinel)
+				}
+				virtChild := cur.virtPath + `\` + escapedName
+
+				if typ.IsDir() {
+					if folderRe != nil && folderRe.MatchString(`\`+virtChild+`\`) {
+						continue
+					}
+					if !opts.IncludeHidden && isHiddenDirEntry(de) {
+						continue
+					}
+					subdirs = append(subdirs, dirWork{realPath: filepath.Join(cur.realPath, name), virtPath: virtChild})
+					continue
+				}
+				if typ != 0 && !typ.IsRegular() {
+					continue
+				}
+				if typ.IsRegular() && fileRe != nil && fileRe.MatchString(`\`+virtChild) {
 					continue
 				}
 
@@ -231,23 +250,21 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 				if !opts.IncludeHidden && isHiddenEntry(entryInfo) {
 					continue
 				}
-
-				escapedName := strings.ReplaceAll(name, `\`, BackslashSentinel)
-				virtChild := cur.virtPath + `\` + escapedName
-
-				if de.IsDir() {
+				if typ == 0 && entryInfo.IsDir() {
 					if folderRe != nil && folderRe.MatchString(`\`+virtChild+`\`) {
 						continue
 					}
-					subdirs = append(subdirs, dirWork{realPath: fullPath, virtPath: virtChild})
+					subdirs = append(subdirs, dirWork{realPath: filepath.Join(cur.realPath, name), virtPath: virtChild})
 					continue
 				}
 				if !entryInfo.Mode().IsRegular() {
 					continue
 				}
-				if fileRe != nil && fileRe.MatchString(`\`+virtChild) {
+				if typ == 0 && fileRe != nil && fileRe.MatchString(`\`+virtChild) {
 					continue
 				}
+
+				fullPath := filepath.Join(cur.realPath, name)
 				if _, dup := seenFiles[fullPath]; dup {
 					continue
 				}
@@ -269,8 +286,7 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 				return strings.Compare(a.virtPath, b.virtPath)
 			})
 
-			folderEntries := make([]FileEntry, 0, len(files))
-			folderIDs := make([]uint32, 0, len(files))
+			startID := uint32(len(cat.Files))
 
 			for _, pf := range files {
 				if err := ctx.Err(); err != nil {
@@ -312,12 +328,16 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 					Flags:      meta.Flags,
 				}
 				cat.Files = append(cat.Files, entry)
-				cat.realPaths = append(cat.realPaths, pf.realPath)
-				cat.virtToID[pf.virtPath] = fileID
 
 				lowerVirt := strings.ToLower(pf.virtPath)
-				if _, exists := cat.lowerVirtToID[lowerVirt]; !exists {
-					cat.lowerVirtToID[lowerVirt] = fileID
+				if existingID, exists := cat.byLowerVirt[lowerVirt]; !exists {
+					cat.byLowerVirt[lowerVirt] = fileID
+				} else {
+					if cat.caseCollisions == nil {
+						cat.caseCollisions = make(map[string]uint32)
+						cat.caseCollisions[cat.Files[existingID].VirtPath] = existingID
+					}
+					cat.caseCollisions[pf.virtPath] = fileID
 				}
 
 				if normalizedRoot.Tier == PermBuddy {
@@ -327,32 +347,29 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 					cat.BuddyMask.Add(fileID)
 				}
 
-				for _, tok := range Tokenize(pf.virtPath) {
+				tokBuf = AppendTokens(tokBuf[:0], lowerVirt)
+				for _, tok := range tokBuf {
 					bm := cat.Postings[tok]
 					if bm == nil {
 						bm = roaring.New()
-						cat.Postings[tok] = bm
+						cat.Postings[strings.Clone(tok)] = bm
 					}
 					bm.Add(fileID)
 				}
-
-				folderEntries = append(folderEntries, entry)
-				folderIDs = append(folderIDs, fileID)
 			}
 
+			count := uint32(len(cat.Files)) - startID
 			cat.folders[cur.virtPath] = folderRecord{
-				tier:    normalizedRoot.Tier,
-				fileIDs: folderIDs,
+				tier:  normalizedRoot.Tier,
+				start: startID,
+				count: count,
 			}
-			ff := FolderFiles{Path: cur.virtPath, Files: folderEntries}
 			if normalizedRoot.Tier == PermBuddy {
 				cat.numBuddyFolders++
-				cat.numBuddyFiles += uint32(len(folderEntries))
-				buddyFolders = append(buddyFolders, ff)
+				cat.numBuddyFiles += count
 			} else {
 				cat.numPublicFolders++
-				cat.numPublicFiles += uint32(len(folderEntries))
-				publicFolders = append(publicFolders, ff)
+				cat.numPublicFiles += count
 			}
 		}
 	}
@@ -363,35 +380,6 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 	if cat.BuddyMask != nil {
 		cat.BuddyMask.RunOptimize()
 	}
-
-	slices.SortFunc(publicFolders, func(a, b FolderFiles) int {
-		return strings.Compare(a.Path, b.Path)
-	})
-	slices.SortFunc(buddyFolders, func(a, b FolderFiles) int {
-		return strings.Compare(a.Path, b.Path)
-	})
-
-	var privateForPublic []FolderFiles
-	if opts.RevealBuddyShares {
-		privateForPublic = buddyFolders
-	}
-	browsePub, err := PackBrowseResponse(publicFolders, privateForPublic)
-	if err != nil {
-		return nil, err
-	}
-	cat.BrowsePublicFrame = encodeBrowseFrame(browsePub)
-
-	allBuddyVisible := make([]FolderFiles, 0, len(publicFolders)+len(buddyFolders))
-	allBuddyVisible = append(allBuddyVisible, publicFolders...)
-	allBuddyVisible = append(allBuddyVisible, buddyFolders...)
-	slices.SortFunc(allBuddyVisible, func(a, b FolderFiles) int {
-		return strings.Compare(a.Path, b.Path)
-	})
-	browseBud, err := PackBrowseResponse(allBuddyVisible, nil)
-	if err != nil {
-		return nil, err
-	}
-	cat.BrowseBuddyFrame = encodeBrowseFrame(browseBud)
 
 	if len(dirtyCache) > 0 && s.cache != nil {
 		if err := s.cache.PutMetadataBatch(ctx, dirtyCache); err != nil {

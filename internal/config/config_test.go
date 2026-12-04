@@ -24,6 +24,10 @@ func TestDefault(t *testing.T) {
 	if !cfg.SearchEnabled || cfg.UploadSlots != 3 {
 		t.Fatalf("unexpected transfer/search defaults: search=%v slots=%d", cfg.SearchEnabled, cfg.UploadSlots)
 	}
+	if cfg.MaxPeers != 512 || cfg.MaxBrowseFrameMB != 64 || cfg.MaxBrowseDecompressedMB != 128 || cfg.TransferIdleTimeoutSec != 60 {
+		t.Fatalf("unexpected cap/timeout defaults: maxPeers=%d browseFrameMB=%d browseDecompMB=%d idleSec=%d",
+			cfg.MaxPeers, cfg.MaxBrowseFrameMB, cfg.MaxBrowseDecompressedMB, cfg.TransferIdleTimeoutSec)
+	}
 	if len(cfg.ShareFilters) == 0 {
 		t.Fatal("expected non-empty default ShareFilters")
 	}
@@ -199,6 +203,26 @@ func TestValidate(t *testing.T) {
 			name:    "negative upload_slots",
 			mutate:  func(c *Config) { c.UploadSlots = -1 },
 			wantErr: "upload_slots",
+		},
+		{
+			name:    "negative max_peers",
+			mutate:  func(c *Config) { c.MaxPeers = -1 },
+			wantErr: "max_peers",
+		},
+		{
+			name:    "negative max_browse_frame_mb",
+			mutate:  func(c *Config) { c.MaxBrowseFrameMB = -1 },
+			wantErr: "max_browse_frame_mb",
+		},
+		{
+			name:    "negative max_browse_decompressed_mb",
+			mutate:  func(c *Config) { c.MaxBrowseDecompressedMB = -1 },
+			wantErr: "max_browse_decompressed_mb",
+		},
+		{
+			name:    "negative transfer_idle_timeout_sec",
+			mutate:  func(c *Config) { c.TransferIdleTimeoutSec = -1 },
+			wantErr: "transfer_idle_timeout_sec",
 		},
 		{
 			name:    "share empty path",

@@ -767,8 +767,8 @@ func TestPatchConfigAndBrowseChildren(t *testing.T) {
 	srv, _, _ := newTestServer(t, SecurityConfig{ListenAddr: "127.0.0.1:8080"})
 	defer srv.Close()
 
-	// PATCH only username & password without clobbering other fields.
-	patchReq, err := http.NewRequestWithContext(context.Background(), http.MethodPatch, srv.URL+"/api/v1/config", bytes.NewReader([]byte(`{"username":"patched_user","password":"secret"}`)))
+	// PATCH only username, password & cap overrides without clobbering other fields.
+	patchReq, err := http.NewRequestWithContext(context.Background(), http.MethodPatch, srv.URL+"/api/v1/config", bytes.NewReader([]byte(`{"username":"patched_user","password":"secret","max_peers":256,"max_browse_frame_mb":32,"max_browse_decompressed_mb":96,"transfer_idle_timeout_sec":45}`)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -785,6 +785,9 @@ func TestPatchConfigAndBrowseChildren(t *testing.T) {
 	}
 	if view.Username != "patched_user" || !view.PasswordSet || view.Password != "" || view.ServerAddr == "" {
 		t.Fatalf("unexpected patched config view: %+v", view)
+	}
+	if view.MaxPeers != 256 || view.MaxBrowseFrameMB != 32 || view.MaxBrowseDecompressedMB != 96 || view.TransferIdleTimeoutSec != 45 {
+		t.Fatalf("unexpected patched cap fields: %+v", view)
 	}
 
 	// GET /api/v1/browse/{username}/children

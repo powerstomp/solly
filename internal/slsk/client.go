@@ -93,23 +93,27 @@ type PeerConn struct {
 
 // Config configures NetManager networking, timeouts, and credentials.
 type Config struct {
-	ServerAddr           string
-	Username             string
-	Password             string
-	ListenAddr           string // e.g. ":2234" or "127.0.0.1:0"
-	MajorVersion         uint32
-	MinorVersion         uint32
-	DialTimeout          time.Duration
-	IndirectTimeout      time.Duration
-	PeerIdleTimeout      time.Duration
-	PeerGhostTimeout     time.Duration
-	UserAddrTTL          time.Duration
-	ReconnectMinBackoff  time.Duration
-	ReconnectJitter      time.Duration
-	ReconnectMaxBackoff  time.Duration
-	MaxPeers             int
-	StrictResponseFilter bool
-	Logger               *slog.Logger
+	ServerAddr            string
+	Username              string
+	Password              string
+	ListenAddr            string // e.g. ":2234" or "127.0.0.1:0"
+	MajorVersion          uint32
+	MinorVersion          uint32
+	DialTimeout           time.Duration
+	IndirectTimeout       time.Duration
+	PeerIdleTimeout       time.Duration
+	PeerGhostTimeout      time.Duration
+	UserAddrTTL           time.Duration
+	ReconnectMinBackoff   time.Duration
+	ReconnectJitter       time.Duration
+	ReconnectMaxBackoff   time.Duration
+	MaxPeers              int
+	MaxBrowseFrameBytes   uint32
+	MaxUserInfoFrameBytes uint32
+	MaxDecompressedBytes  int64
+	LargeMsgReadTimeout   time.Duration
+	StrictResponseFilter  bool
+	Logger                *slog.Logger
 }
 
 func (c *Config) setDefaults() {
@@ -153,6 +157,18 @@ func (c *Config) setDefaults() {
 	}
 	if c.MaxPeers <= 0 {
 		c.MaxPeers = 512
+	}
+	if c.MaxBrowseFrameBytes == 0 {
+		c.MaxBrowseFrameBytes = 64 << 20
+	}
+	if c.MaxUserInfoFrameBytes == 0 {
+		c.MaxUserInfoFrameBytes = 16 << 20
+	}
+	if c.MaxDecompressedBytes <= 0 {
+		c.MaxDecompressedBytes = MaxDecompressedSize
+	}
+	if c.LargeMsgReadTimeout <= 0 {
+		c.LargeMsgReadTimeout = 60 * time.Second
 	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()

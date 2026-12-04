@@ -38,139 +38,155 @@ type StatusSnapshot struct {
 
 // ConfigView exposes configuration with password redacted.
 type ConfigView struct {
-	ServerAddr           string            `json:"server_addr"`
-	Username             string            `json:"username"`
-	Password             string            `json:"password"`
-	PasswordSet          bool              `json:"password_set"`
-	ListenPort           uint16            `json:"listen_port"`
-	HTTPListenAddr       string            `json:"http_listen_addr"`
-	HTTPAuthToken        string            `json:"http_auth_token,omitempty"`
-	AllowedOrigins       []string          `json:"allowed_origins,omitempty"`
-	DataDir              string            `json:"data_dir"`
-	DownloadDir          string            `json:"download_dir"`
-	IncompleteDir        string            `json:"incomplete_dir"`
-	MaxSearchResults     int               `json:"max_search_results"`
-	MinSearchChars       int               `json:"min_search_chars"`
-	SearchEnabled        bool              `json:"search_enabled"`
-	RevealBuddyShares    bool              `json:"reveal_buddy_shares"`
-	UploadSlots          int               `json:"upload_slots"`
-	MaxDownloadSpeedKBps int               `json:"max_download_speed_kbps"`
-	MaxUploadSpeedKBps   int               `json:"max_upload_speed_kbps"`
-	MaxQueueSize         int               `json:"max_queue_size"`
-	MaxUserQueueFiles    int               `json:"max_user_queue_files"`
-	PreferBuddies        bool              `json:"prefer_buddies"`
-	BuddiesNoLimits      bool              `json:"buddies_no_limits"`
-	UsernameSubfolders   bool              `json:"username_subfolders"`
-	RescanOnStartup      bool              `json:"rescan_on_startup"`
-	AutoConnect          bool              `json:"auto_connect"`
-	AutoJoinRooms        []string          `json:"auto_join_rooms,omitempty"`
-	UserInfoDescription  string            `json:"user_info_description,omitempty"`
-	UserInfoPicture      string            `json:"user_info_picture,omitempty"`
-	ShareFilters         []string          `json:"share_filters"`
-	Shares               []config.ShareDir `json:"shares"`
+	ServerAddr              string            `json:"server_addr"`
+	Username                string            `json:"username"`
+	Password                string            `json:"password"`
+	PasswordSet             bool              `json:"password_set"`
+	ListenPort              uint16            `json:"listen_port"`
+	HTTPListenAddr          string            `json:"http_listen_addr"`
+	HTTPAuthToken           string            `json:"http_auth_token,omitempty"`
+	AllowedOrigins          []string          `json:"allowed_origins,omitempty"`
+	DataDir                 string            `json:"data_dir"`
+	DownloadDir             string            `json:"download_dir"`
+	IncompleteDir           string            `json:"incomplete_dir"`
+	MaxSearchResults        int               `json:"max_search_results"`
+	MinSearchChars          int               `json:"min_search_chars"`
+	SearchEnabled           bool              `json:"search_enabled"`
+	RevealBuddyShares       bool              `json:"reveal_buddy_shares"`
+	UploadSlots             int               `json:"upload_slots"`
+	MaxDownloadSpeedKBps    int               `json:"max_download_speed_kbps"`
+	MaxUploadSpeedKBps      int               `json:"max_upload_speed_kbps"`
+	MaxQueueSize            int               `json:"max_queue_size"`
+	MaxUserQueueFiles       int               `json:"max_user_queue_files"`
+	MaxPeers                int               `json:"max_peers"`
+	MaxBrowseFrameMB        int               `json:"max_browse_frame_mb"`
+	MaxBrowseDecompressedMB int               `json:"max_browse_decompressed_mb"`
+	TransferIdleTimeoutSec  int               `json:"transfer_idle_timeout_sec"`
+	PreferBuddies           bool              `json:"prefer_buddies"`
+	BuddiesNoLimits         bool              `json:"buddies_no_limits"`
+	UsernameSubfolders      bool              `json:"username_subfolders"`
+	RescanOnStartup         bool              `json:"rescan_on_startup"`
+	AutoConnect             bool              `json:"auto_connect"`
+	AutoJoinRooms           []string          `json:"auto_join_rooms,omitempty"`
+	UserInfoDescription     string            `json:"user_info_description,omitempty"`
+	UserInfoPicture         string            `json:"user_info_picture,omitempty"`
+	ShareFilters            []string          `json:"share_filters"`
+	Shares                  []config.ShareDir `json:"shares"`
 }
 
 // ConfigUpdateRequest updates daemon configuration fields.
 type ConfigUpdateRequest struct {
-	ServerAddr           string            `json:"server_addr"`
-	Username             string            `json:"username"`
-	Password             string            `json:"password,omitempty"`
-	ClearPassword        bool              `json:"clear_password,omitempty"`
-	ListenPort           uint16            `json:"listen_port"`
-	HTTPListenAddr       string            `json:"http_listen_addr"`
-	HTTPAuthToken        string            `json:"http_auth_token,omitempty"`
-	AllowedOrigins       []string          `json:"allowed_origins,omitempty"`
-	DataDir              string            `json:"data_dir"`
-	DownloadDir          string            `json:"download_dir"`
-	IncompleteDir        string            `json:"incomplete_dir"`
-	MaxSearchResults     int               `json:"max_search_results"`
-	MinSearchChars       int               `json:"min_search_chars"`
-	SearchEnabled        bool              `json:"search_enabled"`
-	RevealBuddyShares    bool              `json:"reveal_buddy_shares"`
-	UploadSlots          int               `json:"upload_slots"`
-	MaxDownloadSpeedKBps int               `json:"max_download_speed_kbps"`
-	MaxUploadSpeedKBps   int               `json:"max_upload_speed_kbps"`
-	MaxQueueSize         int               `json:"max_queue_size"`
-	MaxUserQueueFiles    int               `json:"max_user_queue_files"`
-	PreferBuddies        bool              `json:"prefer_buddies"`
-	BuddiesNoLimits      bool              `json:"buddies_no_limits"`
-	UsernameSubfolders   bool              `json:"username_subfolders"`
-	RescanOnStartup      bool              `json:"rescan_on_startup"`
-	AutoConnect          bool              `json:"auto_connect"`
-	AutoJoinRooms        []string          `json:"auto_join_rooms,omitempty"`
-	UserInfoDescription  string            `json:"user_info_description,omitempty"`
-	UserInfoPicture      string            `json:"user_info_picture,omitempty"`
-	ShareFilters         []string          `json:"share_filters"`
-	Shares               []config.ShareDir `json:"shares"`
+	ServerAddr              string            `json:"server_addr"`
+	Username                string            `json:"username"`
+	Password                string            `json:"password,omitempty"`
+	ClearPassword           bool              `json:"clear_password,omitempty"`
+	ListenPort              uint16            `json:"listen_port"`
+	HTTPListenAddr          string            `json:"http_listen_addr"`
+	HTTPAuthToken           string            `json:"http_auth_token,omitempty"`
+	AllowedOrigins          []string          `json:"allowed_origins,omitempty"`
+	DataDir                 string            `json:"data_dir"`
+	DownloadDir             string            `json:"download_dir"`
+	IncompleteDir           string            `json:"incomplete_dir"`
+	MaxSearchResults        int               `json:"max_search_results"`
+	MinSearchChars          int               `json:"min_search_chars"`
+	SearchEnabled           bool              `json:"search_enabled"`
+	RevealBuddyShares       bool              `json:"reveal_buddy_shares"`
+	UploadSlots             int               `json:"upload_slots"`
+	MaxDownloadSpeedKBps    int               `json:"max_download_speed_kbps"`
+	MaxUploadSpeedKBps      int               `json:"max_upload_speed_kbps"`
+	MaxQueueSize            int               `json:"max_queue_size"`
+	MaxUserQueueFiles       int               `json:"max_user_queue_files"`
+	MaxPeers                int               `json:"max_peers"`
+	MaxBrowseFrameMB        int               `json:"max_browse_frame_mb"`
+	MaxBrowseDecompressedMB int               `json:"max_browse_decompressed_mb"`
+	TransferIdleTimeoutSec  int               `json:"transfer_idle_timeout_sec"`
+	PreferBuddies           bool              `json:"prefer_buddies"`
+	BuddiesNoLimits         bool              `json:"buddies_no_limits"`
+	UsernameSubfolders      bool              `json:"username_subfolders"`
+	RescanOnStartup         bool              `json:"rescan_on_startup"`
+	AutoConnect             bool              `json:"auto_connect"`
+	AutoJoinRooms           []string          `json:"auto_join_rooms,omitempty"`
+	UserInfoDescription     string            `json:"user_info_description,omitempty"`
+	UserInfoPicture         string            `json:"user_info_picture,omitempty"`
+	ShareFilters            []string          `json:"share_filters"`
+	Shares                  []config.ShareDir `json:"shares"`
 }
 
 // ToConfig converts a ConfigUpdateRequest into a config.Config value.
 func (r ConfigUpdateRequest) ToConfig() config.Config {
 	return config.Config{
-		ServerAddr:           r.ServerAddr,
-		Username:             r.Username,
-		Password:             r.Password,
-		ListenPort:           r.ListenPort,
-		HTTPListenAddr:       r.HTTPListenAddr,
-		HTTPAuthToken:        r.HTTPAuthToken,
-		AllowedOrigins:       r.AllowedOrigins,
-		DataDir:              r.DataDir,
-		DownloadDir:          r.DownloadDir,
-		IncompleteDir:        r.IncompleteDir,
-		MaxSearchResults:     r.MaxSearchResults,
-		MinSearchChars:       r.MinSearchChars,
-		SearchEnabled:        r.SearchEnabled,
-		RevealBuddyShares:    r.RevealBuddyShares,
-		UploadSlots:          r.UploadSlots,
-		MaxDownloadSpeedKBps: r.MaxDownloadSpeedKBps,
-		MaxUploadSpeedKBps:   r.MaxUploadSpeedKBps,
-		MaxQueueSize:         r.MaxQueueSize,
-		MaxUserQueueFiles:    r.MaxUserQueueFiles,
-		PreferBuddies:        r.PreferBuddies,
-		BuddiesNoLimits:      r.BuddiesNoLimits,
-		UsernameSubfolders:   r.UsernameSubfolders,
-		RescanOnStartup:      r.RescanOnStartup,
-		AutoConnect:          r.AutoConnect,
-		AutoJoinRooms:        r.AutoJoinRooms,
-		UserInfoDescription:  r.UserInfoDescription,
-		UserInfoPicture:      r.UserInfoPicture,
-		ShareFilters:         r.ShareFilters,
-		Shares:               r.Shares,
+		ServerAddr:              r.ServerAddr,
+		Username:                r.Username,
+		Password:                r.Password,
+		ListenPort:              r.ListenPort,
+		HTTPListenAddr:          r.HTTPListenAddr,
+		HTTPAuthToken:           r.HTTPAuthToken,
+		AllowedOrigins:          r.AllowedOrigins,
+		DataDir:                 r.DataDir,
+		DownloadDir:             r.DownloadDir,
+		IncompleteDir:           r.IncompleteDir,
+		MaxSearchResults:        r.MaxSearchResults,
+		MinSearchChars:          r.MinSearchChars,
+		SearchEnabled:           r.SearchEnabled,
+		RevealBuddyShares:       r.RevealBuddyShares,
+		UploadSlots:             r.UploadSlots,
+		MaxDownloadSpeedKBps:    r.MaxDownloadSpeedKBps,
+		MaxUploadSpeedKBps:      r.MaxUploadSpeedKBps,
+		MaxQueueSize:            r.MaxQueueSize,
+		MaxUserQueueFiles:       r.MaxUserQueueFiles,
+		MaxPeers:                r.MaxPeers,
+		MaxBrowseFrameMB:        r.MaxBrowseFrameMB,
+		MaxBrowseDecompressedMB: r.MaxBrowseDecompressedMB,
+		TransferIdleTimeoutSec:  r.TransferIdleTimeoutSec,
+		PreferBuddies:           r.PreferBuddies,
+		BuddiesNoLimits:         r.BuddiesNoLimits,
+		UsernameSubfolders:      r.UsernameSubfolders,
+		RescanOnStartup:         r.RescanOnStartup,
+		AutoConnect:             r.AutoConnect,
+		AutoJoinRooms:           r.AutoJoinRooms,
+		UserInfoDescription:     r.UserInfoDescription,
+		UserInfoPicture:         r.UserInfoPicture,
+		ShareFilters:            r.ShareFilters,
+		Shares:                  r.Shares,
 	}
 }
 
 // ConfigPatchRequest partially updates daemon configuration fields (nil fields are preserved).
 type ConfigPatchRequest struct {
-	ServerAddr           *string            `json:"server_addr,omitempty"`
-	Username             *string            `json:"username,omitempty"`
-	Password             *string            `json:"password,omitempty"`
-	ClearPassword        bool               `json:"clear_password,omitempty"`
-	ListenPort           *uint16            `json:"listen_port,omitempty"`
-	HTTPListenAddr       *string            `json:"http_listen_addr,omitempty"`
-	HTTPAuthToken        *string            `json:"http_auth_token,omitempty"`
-	AllowedOrigins       *[]string          `json:"allowed_origins,omitempty"`
-	DataDir              *string            `json:"data_dir,omitempty"`
-	DownloadDir          *string            `json:"download_dir,omitempty"`
-	IncompleteDir        *string            `json:"incomplete_dir,omitempty"`
-	MaxSearchResults     *int               `json:"max_search_results,omitempty"`
-	MinSearchChars       *int               `json:"min_search_chars,omitempty"`
-	SearchEnabled        *bool              `json:"search_enabled,omitempty"`
-	RevealBuddyShares    *bool              `json:"reveal_buddy_shares,omitempty"`
-	UploadSlots          *int               `json:"upload_slots,omitempty"`
-	MaxDownloadSpeedKBps *int               `json:"max_download_speed_kbps,omitempty"`
-	MaxUploadSpeedKBps   *int               `json:"max_upload_speed_kbps,omitempty"`
-	MaxQueueSize         *int               `json:"max_queue_size,omitempty"`
-	MaxUserQueueFiles    *int               `json:"max_user_queue_files,omitempty"`
-	PreferBuddies        *bool              `json:"prefer_buddies,omitempty"`
-	BuddiesNoLimits      *bool              `json:"buddies_no_limits,omitempty"`
-	UsernameSubfolders   *bool              `json:"username_subfolders,omitempty"`
-	RescanOnStartup      *bool              `json:"rescan_on_startup,omitempty"`
-	AutoConnect          *bool              `json:"auto_connect,omitempty"`
-	AutoJoinRooms        *[]string          `json:"auto_join_rooms,omitempty"`
-	UserInfoDescription  *string            `json:"user_info_description,omitempty"`
-	UserInfoPicture      *string            `json:"user_info_picture,omitempty"`
-	ShareFilters         *[]string          `json:"share_filters,omitempty"`
-	Shares               *[]config.ShareDir `json:"shares,omitempty"`
+	ServerAddr              *string            `json:"server_addr,omitempty"`
+	Username                *string            `json:"username,omitempty"`
+	Password                *string            `json:"password,omitempty"`
+	ClearPassword           bool               `json:"clear_password,omitempty"`
+	ListenPort              *uint16            `json:"listen_port,omitempty"`
+	HTTPListenAddr          *string            `json:"http_listen_addr,omitempty"`
+	HTTPAuthToken           *string            `json:"http_auth_token,omitempty"`
+	AllowedOrigins          *[]string          `json:"allowed_origins,omitempty"`
+	DataDir                 *string            `json:"data_dir,omitempty"`
+	DownloadDir             *string            `json:"download_dir,omitempty"`
+	IncompleteDir           *string            `json:"incomplete_dir,omitempty"`
+	MaxSearchResults        *int               `json:"max_search_results,omitempty"`
+	MinSearchChars          *int               `json:"min_search_chars,omitempty"`
+	SearchEnabled           *bool              `json:"search_enabled,omitempty"`
+	RevealBuddyShares       *bool              `json:"reveal_buddy_shares,omitempty"`
+	UploadSlots             *int               `json:"upload_slots,omitempty"`
+	MaxDownloadSpeedKBps    *int               `json:"max_download_speed_kbps,omitempty"`
+	MaxUploadSpeedKBps      *int               `json:"max_upload_speed_kbps,omitempty"`
+	MaxQueueSize            *int               `json:"max_queue_size,omitempty"`
+	MaxUserQueueFiles       *int               `json:"max_user_queue_files,omitempty"`
+	MaxPeers                *int               `json:"max_peers,omitempty"`
+	MaxBrowseFrameMB        *int               `json:"max_browse_frame_mb,omitempty"`
+	MaxBrowseDecompressedMB *int               `json:"max_browse_decompressed_mb,omitempty"`
+	TransferIdleTimeoutSec  *int               `json:"transfer_idle_timeout_sec,omitempty"`
+	PreferBuddies           *bool              `json:"prefer_buddies,omitempty"`
+	BuddiesNoLimits         *bool              `json:"buddies_no_limits,omitempty"`
+	UsernameSubfolders      *bool              `json:"username_subfolders,omitempty"`
+	RescanOnStartup         *bool              `json:"rescan_on_startup,omitempty"`
+	AutoConnect             *bool              `json:"auto_connect,omitempty"`
+	AutoJoinRooms           *[]string          `json:"auto_join_rooms,omitempty"`
+	UserInfoDescription     *string            `json:"user_info_description,omitempty"`
+	UserInfoPicture         *string            `json:"user_info_picture,omitempty"`
+	ShareFilters            *[]string          `json:"share_filters,omitempty"`
+	Shares                  *[]config.ShareDir `json:"shares,omitempty"`
 }
 
 // ApplyTo merges non-nil fields from p onto a copy of cfg.
@@ -234,6 +250,18 @@ func (p ConfigPatchRequest) ApplyTo(cfg config.Config) config.Config {
 	}
 	if p.MaxUserQueueFiles != nil {
 		next.MaxUserQueueFiles = *p.MaxUserQueueFiles
+	}
+	if p.MaxPeers != nil {
+		next.MaxPeers = *p.MaxPeers
+	}
+	if p.MaxBrowseFrameMB != nil {
+		next.MaxBrowseFrameMB = *p.MaxBrowseFrameMB
+	}
+	if p.MaxBrowseDecompressedMB != nil {
+		next.MaxBrowseDecompressedMB = *p.MaxBrowseDecompressedMB
+	}
+	if p.TransferIdleTimeoutSec != nil {
+		next.TransferIdleTimeoutSec = *p.TransferIdleTimeoutSec
 	}
 	if p.PreferBuddies != nil {
 		next.PreferBuddies = *p.PreferBuddies

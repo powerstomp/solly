@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -438,20 +439,31 @@ func (r *Reader) ReadFileSize() (uint64, error) {
 	return r.ReadUint64()
 }
 
+var zlibWriterPool = sync.Pool{
+	New: func() any {
+		zw, _ := zlib.NewWriterLevel(io.Discard, ZlibCompressionLevel)
+		return zw
+	},
+}
+
 // CompressZlib compresses data at ZlibCompressionLevel (4).
 func CompressZlib(data []byte) ([]byte, error) {
 	var buf bytes.Buffer
-	zw, err := zlib.NewWriterLevel(&buf, ZlibCompressionLevel)
-	if err != nil {
-		return nil, err
-	}
+	zw := zlibWriterPool.Get().(*zlib.Writer)
+	zw.Reset(&buf)
 	if _, err := zw.Write(data); err != nil {
 		_ = zw.Close()
+		zw.Reset(io.Discard)
+		zlibWriterPool.Put(zw)
 		return nil, err
 	}
 	if err := zw.Close(); err != nil {
+		zw.Reset(io.Discard)
+		zlibWriterPool.Put(zw)
 		return nil, err
 	}
+	zw.Reset(io.Discard)
+	zlibWriterPool.Put(zw)
 	return buf.Bytes(), nil
 }
 

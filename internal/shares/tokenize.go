@@ -16,6 +16,27 @@ func Tokenize(s string) []string {
 	if s == "" {
 		return nil
 	}
-	lower := strings.ToLower(s)
-	return strings.FieldsFunc(lower, IsSeparator)
+	return AppendTokens(nil, strings.ToLower(s))
+}
+
+// AppendTokens splits an already-lowercased string on separator runes and appends
+// non-empty token substrings to dst without allocating intermediate slices.
+func AppendTokens(dst []string, lower string) []string {
+	start := -1
+	for i, r := range lower {
+		if IsSeparator(r) {
+			if start >= 0 {
+				dst = append(dst, lower[start:i])
+				start = -1
+			}
+			continue
+		}
+		if start < 0 {
+			start = i
+		}
+	}
+	if start >= 0 {
+		dst = append(dst, lower[start:])
+	}
+	return dst
 }

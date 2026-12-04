@@ -37,6 +37,39 @@ type Tree struct {
 	Folders   []Folder  `json:"folders"`
 }
 
+// NewTree constructs a sorted Tree from folders.
+func NewTree(username string, folders []Folder) *Tree {
+	copied := make([]Folder, len(folders))
+	for i, f := range folders {
+		files := slices.Clone(f.Files)
+		slices.SortFunc(files, func(a, b RemoteFile) int {
+			return strings.Compare(a.Name, b.Name)
+		})
+		copied[i] = Folder{
+			Path:      f.Path,
+			IsPrivate: f.IsPrivate,
+			Files:     files,
+		}
+	}
+	slices.SortFunc(copied, func(a, b Folder) int {
+		if c := strings.Compare(a.Path, b.Path); c != 0 {
+			return c
+		}
+		if a.IsPrivate == b.IsPrivate {
+			return 0
+		}
+		if a.IsPrivate {
+			return 1
+		}
+		return -1
+	})
+	return &Tree{
+		Username:  username,
+		FetchedAt: time.Now().UTC(),
+		Folders:   copied,
+	}
+}
+
 // TreeStats summarizes folder, file, and byte totals in a Browse Tree.
 type TreeStats struct {
 	NumFolders        int    `json:"num_folders"`

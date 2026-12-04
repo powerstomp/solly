@@ -440,6 +440,9 @@ func transfersConfigFromApp(cfg config.Config) transfers.Config {
 	tc.FriendsNoLimits = cfg.BuddiesNoLimits
 	tc.DownloadLimitKBps = uint64(max(cfg.MaxDownloadSpeedKBps, 0))
 	tc.UploadLimitKBps = uint64(max(cfg.MaxUploadSpeedKBps, 0))
+	if cfg.TransferIdleTimeoutSec > 0 {
+		tc.TransferIdleTimeout = time.Duration(cfg.TransferIdleTimeoutSec) * time.Second
+	}
 	return tc
 }
 

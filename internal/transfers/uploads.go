@@ -381,29 +381,43 @@ func (m *Manager) scheduleUploads(ctx context.Context) {
 		m.publishState(ev)
 
 		if sender != nil {
-			if err := sender.SendTransferRequest(ctx, username, DirUpload, token, virtPath, actualSize); err != nil {
-				m.mu.Lock()
-				var (
-					changed bool
-					errRec  PersistenceRecord
-					errEv   events.TransferPayload
-				)
-				if cand.Token == token && cand.State == StateQueued && cand.activeConn == nil {
-					m.cleanupTransferRuntimeLocked(cand)
-					cand.State = StateErrored
-					cand.Err = err.Error()
-					cand.UpdatedAt = time.Now()
-					errRec = cand.persistenceRecord()
-					errEv = m.eventPayloadLocked(cand)
-					changed = true
-				}
-				m.mu.Unlock()
-				if changed {
-					m.persistStateRecord(ctx, errRec)
-					m.publishState(errEv)
-				}
-				continue
-			}
+			candRef := cand
+			m.spawnAsync(func(bgCtx context.Context) {
+				m.dispatchUploadRequest(bgCtx, candRef, token, username, virtPath, actualSize, sender)
+			})
+		}
+	}
+}
+
+func (m *Manager) dispatchUploadRequest(
+	ctx context.Context,
+	cand *Transfer,
+	token uint32,
+	username, virtPath string,
+	actualSize uint64,
+	sender PeerSender,
+) {
+	if err := sender.SendTransferRequest(ctx, username, DirUpload, token, virtPath, actualSize); err != nil {
+		m.mu.Lock()
+		var (
+			changed bool
+			errRec  PersistenceRecord
+			errEv   events.TransferPayload
+		)
+		if cand.Token == token && cand.State == StateQueued && cand.activeConn == nil {
+			m.cleanupTransferRuntimeLocked(cand)
+			cand.State = StateErrored
+			cand.Err = err.Error()
+			cand.UpdatedAt = time.Now()
+			errRec = cand.persistenceRecord()
+			errEv = m.eventPayloadLocked(cand)
+			changed = true
+		}
+		m.mu.Unlock()
+		if changed {
+			m.persistStateRecord(ctx, errRec)
+			m.publishState(errEv)
+			m.scheduleUploads(ctx)
 		}
 	}
 }
@@ -556,6 +570,10 @@ func (m *Manager) runUploadStream(ctx context.Context, tr *Transfer, token uint3
 	tr.lastTickAt = time.Now()
 	m.mu.Unlock()
 
+	m.mu.RLock()
+	idleTimeout := m.cfg.TransferIdleTimeout
+	m.mu.RUnlock()
+
 	buf := make([]byte, 32*1024)
 	sent := offset
 	for sent < fileSize {
@@ -573,6 +591,9 @@ func (m *Manager) runUploadStream(ctx context.Context, tr *Transfer, token uint3
 
 		rn, readErr := io.ReadFull(f, buf[:allowed])
 		if rn > 0 {
+			if idleTimeout > 0 {
+				_ = conn.SetWriteDeadline(time.Now().Add(idleTimeout))
+			}
 			wn, writeErr := conn.Write(buf[:rn])
 			if wn > 0 {
 				sent += uint64(wn)
@@ -580,6 +601,10 @@ func (m *Manager) runUploadStream(ctx context.Context, tr *Transfer, token uint3
 			}
 			if writeErr != nil {
 				m.finishUploadError(tr, conn, writeErr.Error(), true)
+				return
+			}
+			if wn != rn {
+				m.finishUploadError(tr, conn, io.ErrShortWrite.Error(), true)
 				return
 			}
 		}
@@ -590,6 +615,12 @@ func (m *Manager) runUploadStream(ctx context.Context, tr *Transfer, token uint3
 		if rn == 0 && errors.Is(readErr, io.EOF) {
 			break
 		}
+	}
+	_ = conn.SetWriteDeadline(time.Time{})
+
+	if sent != fileSize {
+		m.finishUploadError(tr, conn, io.ErrUnexpectedEOF.Error(), true)
+		return
 	}
 
 	_ = conn.Close()

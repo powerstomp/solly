@@ -66,13 +66,15 @@ type daemon struct {
 	sharesMu       sync.Mutex
 	sharesScanning bool
 	lastScanAt     *time.Time
+	browseCache    atomic.Pointer[browseCache]
 
 	netMu  sync.Mutex
 	netMgr *slsk.NetManager
 	netErr string
 
-	excludedMu      sync.RWMutex
+	excludedMu      sync.Mutex
 	excludedPhrases []string
+	excludedIndex   atomic.Pointer[search.ExcludedIndex]
 
 	roomsMu        sync.RWMutex
 	joinedRooms    map[string]struct{}
@@ -160,6 +162,9 @@ func newDaemon(ctx context.Context, logger *slog.Logger, cfgPath string, cfg con
 			Store:  transferStoreAdapter{db: db},
 		}),
 	)
+	// Start offline until server login completes so queued downloads don't
+	// race network startup.
+	tm.SetOnline(ctx, false)
 	if err := tm.Restore(ctx); err != nil {
 		_ = db.Close()
 		broker.Close()
@@ -259,6 +264,60 @@ func (d *daemon) httpHandler() http.Handler {
 	)
 }
 
+type browseCache struct {
+	publicZlib []byte
+	buddyZlib  []byte
+}
+
+func (d *daemon) rebuildBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) {
+	if cat == nil {
+		d.browseCache.Store(nil)
+		return
+	}
+	pub, priv := cat.BrowseFolders(shares.PermPublic, revealBuddy)
+	pubZlib, err := (&slsk.SharedFileListResponse{
+		PublicFolders:  folderFilesToShareFolders(pub),
+		PrivateFolders: folderFilesToShareFolders(priv),
+	}).Pack()
+	if err != nil {
+		d.log.Warn("pack public browse response", "err", err)
+		return
+	}
+
+	var budZlib []byte
+	if cat.HasBuddyShares() {
+		bud, _ := cat.BrowseFolders(shares.PermBuddy, false)
+		budZlib, err = (&slsk.SharedFileListResponse{
+			PublicFolders: folderFilesToShareFolders(bud),
+		}).Pack()
+		if err != nil {
+			d.log.Warn("pack buddy browse response", "err", err)
+			budZlib = nil
+		}
+	}
+
+	d.browseCache.Store(&browseCache{
+		publicZlib: pubZlib,
+		buddyZlib:  budZlib,
+	})
+}
+
+func (d *daemon) rebuildExcludedIndex(cat *shares.ShareCatalog) {
+	d.excludedMu.Lock()
+	phrases := d.excludedPhrases
+	idx := search.NewExcludedIndex(cat, phrases)
+	d.excludedIndex.Store(idx)
+	d.excludedMu.Unlock()
+}
+
+func (d *daemon) setExcludedPhrases(phrases []string) {
+	d.excludedMu.Lock()
+	d.excludedPhrases = slices.Clone(phrases)
+	idx := search.NewExcludedIndex(d.sharesStore.Current(), d.excludedPhrases)
+	d.excludedIndex.Store(idx)
+	d.excludedMu.Unlock()
+}
+
 func (d *daemon) snapshotConfig() config.Config {
 	d.cfgMu.RLock()
 	defer d.cfgMu.RUnlock()
@@ -320,16 +379,12 @@ func (d *daemon) runSearchReplyWorker(ctx context.Context) {
 				continue
 			}
 
-			d.excludedMu.RLock()
-			excluded := d.excludedPhrases
-			d.excludedMu.RUnlock()
-
 			res := search.EvaluateInbound(cat, task.query, search.EvalOptions{
 				Tier:              tier,
 				RevealBuddyShares: cfg.revealBuddyShares,
 				MaxResults:        cfg.maxResults,
 				MinSearchChars:    cfg.minSearchChars,
-				ExcludedPhrases:   excluded,
+				ExcludedIndex:     d.excludedIndex.Load(),
 			})
 			if res.Total() == 0 {
 				continue
@@ -375,6 +430,9 @@ func (d *daemon) connectNet(ctx context.Context) error {
 		Username:             cfg.Username,
 		Password:             cfg.Password,
 		ListenAddr:           listenAddr,
+		MaxPeers:             cfg.MaxPeers,
+		MaxBrowseFrameBytes:  uint32(max(cfg.MaxBrowseFrameMB, 0)) << 20,
+		MaxDecompressedBytes: int64(max(cfg.MaxBrowseDecompressedMB, 0)) << 20,
 		StrictResponseFilter: true,
 		Logger:               d.log,
 	}, d.slskHandlers())
@@ -532,13 +590,14 @@ func (d *daemon) rescanShares(ctx context.Context, force bool) error {
 	}
 
 	cat, err := scanner.RescanAndSwap(ctx, d.sharesStore, shares.ScanOptions{
-		Roots:             shareRootsFromConfig(cfg),
-		RevealBuddyShares: cfg.RevealBuddyShares,
-		Filters:           cfg.ShareFilters,
+		Roots:   shareRootsFromConfig(cfg),
+		Filters: cfg.ShareFilters,
 	})
 	if err != nil {
 		return err
 	}
+	d.rebuildBrowseCache(cat, cfg.RevealBuddyShares)
+	d.rebuildExcludedIndex(cat)
 
 	now := time.Now().UTC()
 	d.sharesMu.Lock()
@@ -664,14 +723,14 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 			if tier == shares.PermBanned {
 				return nil, nil
 			}
-			cat := d.sharesStore.Current()
-			if cat == nil {
+			bc := d.browseCache.Load()
+			if bc == nil {
 				return &slsk.SharedFileListResponse{}, nil
 			}
-			if tier == shares.PermBuddy {
-				return &slsk.SharedFileListResponse{RawZlib: cat.BrowseBuddyZlib(), RawFrame: cat.BrowseBuddyFrame}, nil
+			if tier == shares.PermBuddy && bc.buddyZlib != nil {
+				return &slsk.SharedFileListResponse{RawZlib: bc.buddyZlib}, nil
 			}
-			return &slsk.SharedFileListResponse{RawZlib: cat.BrowsePublicZlib(), RawFrame: cat.BrowsePublicFrame}, nil
+			return &slsk.SharedFileListResponse{RawZlib: bc.publicZlib}, nil
 		},
 
 		OnSharedFileListResponse: func(username string, msg *slsk.SharedFileListResponse) {
@@ -709,21 +768,22 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 				return &slsk.FolderContentsResponse{Token: msg.Token, FolderPath: msg.FolderPath}, nil
 			}
 			cfg := d.snapshotConfig()
-			stream, ok := cat.FolderStream(msg.FolderPath, tier, cfg.RevealBuddyShares)
+			files, ok := cat.FolderContents(msg.FolderPath, tier, cfg.RevealBuddyShares)
 			if !ok {
 				return &slsk.FolderContentsResponse{Token: msg.Token, FolderPath: msg.FolderPath}, nil
 			}
 			return &slsk.FolderContentsResponse{
-				Token:           msg.Token,
-				FolderPath:      msg.FolderPath,
-				RawFolderStream: stream,
+				Token:      msg.Token,
+				FolderPath: msg.FolderPath,
+				Folders: []slsk.ShareFolder{{
+					Path:  msg.FolderPath,
+					Files: entriesToBaseSharedFiles(files),
+				}},
 			}, nil
 		},
 
 		OnExcludedSearchPhrases: func(phrases []string) {
-			d.excludedMu.Lock()
-			d.excludedPhrases = slices.Clone(phrases)
-			d.excludedMu.Unlock()
+			d.setExcludedPhrases(phrases)
 		},
 
 		OnWishlistInterval: func(seconds uint32) {

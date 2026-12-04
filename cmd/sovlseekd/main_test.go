@@ -24,11 +24,18 @@ import (
 func TestDaemonWiringSharesAPIAndShutdown(t *testing.T) {
 	tmp := t.TempDir()
 	shareDir := filepath.Join(tmp, "music")
+	vipDir := filepath.Join(tmp, "vip")
 	if err := os.MkdirAll(shareDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Create a valid shared file in shareDir.
+	if err := os.MkdirAll(vipDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Create shared files in public and buddy-only roots.
 	if err := os.WriteFile(filepath.Join(shareDir, "Miles Davis - So What.flac"), []byte("not-a-real-flac"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vipDir, "Rare Live.mp3"), []byte("not-a-real-mp3"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -42,6 +49,7 @@ func TestDaemonWiringSharesAPIAndShutdown(t *testing.T) {
 	cfg.RescanOnStartup = false
 	cfg.Shares = []config.ShareDir{
 		{VirtualName: "music", Path: shareDir},
+		{VirtualName: "vip", Path: vipDir, BuddyOnly: true},
 	}
 	cfg.Normalize()
 
@@ -86,8 +94,54 @@ func TestDaemonWiringSharesAPIAndShutdown(t *testing.T) {
 	var shSummary api.SharesSummary
 	_ = json.NewDecoder(resp.Body).Decode(&shSummary)
 	_ = resp.Body.Close()
-	if shSummary.FileCount != 1 {
-		t.Fatalf("expected 1 shared file, got %d", shSummary.FileCount)
+	if shSummary.FileCount != 2 {
+		t.Fatalf("expected 2 shared files, got %d", shSummary.FileCount)
+	}
+
+	// Verify pre-packed browse cache & FolderContents for public vs buddy + RevealBuddyShares patch.
+	handlers := d.slskHandlers()
+	pubResp, err := handlers.OnSharedFileListRequest(ctx, "stranger", netip.AddrPort{})
+	if err != nil || pubResp == nil || len(pubResp.RawZlib) == 0 {
+		t.Fatalf("OnSharedFileListRequest stranger failed: resp=%+v err=%v", pubResp, err)
+	}
+	pubUnpacked, err := slsk.UnpackSharedFileListResponse(pubResp.RawZlib)
+	if err != nil {
+		t.Fatalf("UnpackSharedFileListResponse stranger: %v", err)
+	}
+	if len(pubUnpacked.PublicFolders) != 1 || len(pubUnpacked.PrivateFolders) != 0 {
+		t.Fatalf("stranger browse before reveal = (%d pub, %d priv), want (1, 0)", len(pubUnpacked.PublicFolders), len(pubUnpacked.PrivateFolders))
+	}
+
+	// Patch reveal_buddy_shares=true -> updates browseCache immediately without needing a disk rescan.
+	patchReq, _ := http.NewRequestWithContext(ctx, http.MethodPatch, srv.URL+"/api/v1/config", bytes.NewReader([]byte(`{"reveal_buddy_shares":true}`)))
+	patchReq.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(patchReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch reveal_buddy_shares status = %d", resp.StatusCode)
+	}
+
+	pubResp2, err := handlers.OnSharedFileListRequest(ctx, "stranger", netip.AddrPort{})
+	if err != nil || pubResp2 == nil {
+		t.Fatalf("OnSharedFileListRequest stranger after reveal: %v", err)
+	}
+	pubUnpacked2, err := slsk.UnpackSharedFileListResponse(pubResp2.RawZlib)
+	if err != nil {
+		t.Fatalf("UnpackSharedFileListResponse stranger after reveal: %v", err)
+	}
+	if len(pubUnpacked2.PublicFolders) != 1 || len(pubUnpacked2.PrivateFolders) != 1 {
+		t.Fatalf("stranger browse after reveal = (%d pub, %d priv), want (1, 1)", len(pubUnpacked2.PublicFolders), len(pubUnpacked2.PrivateFolders))
+	}
+
+	fcResp, err := handlers.OnFolderContentsRequest(ctx, "stranger", netip.AddrPort{}, &slsk.FolderContentsRequest{Token: 9, FolderPath: "music"})
+	if err != nil || fcResp == nil || len(fcResp.Folders) != 1 || len(fcResp.Folders[0].Files) != 1 {
+		t.Fatalf("OnFolderContentsRequest failed: resp=%+v err=%v", fcResp, err)
+	}
+	if fcResp.Folders[0].Files[0].Path != "Miles Davis - So What.flac" {
+		t.Fatalf("unexpected folder file name: %q", fcResp.Folders[0].Files[0].Path)
 	}
 
 	// Peer CRUD persisted to SQLite.
@@ -302,5 +356,20 @@ func TestDaemonWishlistAutoSearchScheduler(t *testing.T) {
 	sess, ok := d.searchMgr.Get("wishlist-w1")
 	if !ok || sess.Mode != search.ModeWishlist || sess.Token != got[0].token {
 		t.Fatalf("expected wishlist-w1 ModeWishlist session, got ok=%v sess=%+v", ok, sess)
+	}
+}
+
+func TestTransfersConfigFromAppCaps(t *testing.T) {
+	cfg := config.Default()
+	cfg.TransferIdleTimeoutSec = 45
+	tc := transfersConfigFromApp(cfg)
+	if tc.TransferIdleTimeout != 45*time.Second {
+		t.Fatalf("TransferIdleTimeout = %v, want 45s", tc.TransferIdleTimeout)
+	}
+
+	cfg.TransferIdleTimeoutSec = 0
+	tcDefault := transfersConfigFromApp(cfg)
+	if tcDefault.TransferIdleTimeout != 60*time.Second {
+		t.Fatalf("default TransferIdleTimeout = %v, want 60s", tcDefault.TransferIdleTimeout)
 	}
 }

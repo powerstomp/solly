@@ -1,10 +1,9 @@
-// Package shares manages local share scanning, Roaring search indexing, and browse payloads.
+// Package shares manages local share scanning, Roaring search indexing, and catalog lookups.
 package shares
 
 import (
-	"bytes"
-	"compress/zlib"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -60,47 +59,44 @@ func (e FileEntry) IsLossless() bool {
 	return e.Flags&FlagLossless != 0
 }
 
-// folderRecord indexes a single virtual folder and its direct files.
+// folderRecord indexes a single virtual folder and its contiguous range in ShareCatalog.Files.
 type folderRecord struct {
-	tier    PermTier
-	fileIDs []uint32
+	tier  PermTier
+	start uint32
+	count uint32
+}
+
+func (r folderRecord) slice(files []FileEntry) []FileEntry {
+	if r.count == 0 {
+		return nil
+	}
+	end := int(r.start) + int(r.count)
+	if int(r.start) > len(files) || end > len(files) {
+		return nil
+	}
+	return files[r.start:end]
+}
+
+// FolderFiles pairs a virtual folder path with its direct files.
+type FolderFiles struct {
+	Path  string
+	Files []FileEntry
 }
 
 // ShareCatalog is an immutable snapshot of all shared files and search bitmaps.
 type ShareCatalog struct {
-	Files             []FileEntry
-	Postings          map[string]*roaring.Bitmap
-	BuddyMask         *roaring.Bitmap
-	Roots             []ShareRoot
-	BrowsePublicFrame []byte
-	BrowseBuddyFrame  []byte
+	Files     []FileEntry
+	Postings  map[string]*roaring.Bitmap
+	BuddyMask *roaring.Bitmap
+	Roots     []ShareRoot
 
-	realPaths         []string
-	virtToID          map[string]uint32
-	lowerVirtToID     map[string]uint32
-	folders           map[string]folderRecord
-	numPublicFolders  uint32
-	numBuddyFolders   uint32
-	numPublicFiles    uint32
-	numBuddyFiles     uint32
-	revealBuddyShares bool
-}
-
-// BrowsePublicZlib returns the zlib-compressed public SharedFileListResponse body.
-func (c *ShareCatalog) BrowsePublicZlib() []byte {
-	return browseBodyFromFrame(c.BrowsePublicFrame)
-}
-
-// BrowseBuddyZlib returns the zlib-compressed buddy SharedFileListResponse body.
-func (c *ShareCatalog) BrowseBuddyZlib() []byte {
-	return browseBodyFromFrame(c.BrowseBuddyFrame)
-}
-
-func browseBodyFromFrame(frame []byte) []byte {
-	if len(frame) < 8 {
-		return nil
-	}
-	return frame[8:]
+	byLowerVirt      map[string]uint32
+	caseCollisions   map[string]uint32
+	folders          map[string]folderRecord
+	numPublicFolders uint32
+	numBuddyFolders  uint32
+	numPublicFiles   uint32
+	numBuddyFiles    uint32
 }
 
 // Store holds the active ShareCatalog behind an atomic pointer for lock-free reads.
@@ -116,15 +112,10 @@ func NewStore() *Store {
 }
 
 func emptyCatalog() *ShareCatalog {
-	browse, _ := PackBrowseResponse(nil, nil)
-	frame := encodeBrowseFrame(browse)
 	return &ShareCatalog{
-		Postings:          make(map[string]*roaring.Bitmap),
-		virtToID:          make(map[string]uint32),
-		lowerVirtToID:     make(map[string]uint32),
-		folders:           make(map[string]folderRecord),
-		BrowsePublicFrame: frame,
-		BrowseBuddyFrame:  frame,
+		Postings:    make(map[string]*roaring.Bitmap),
+		byLowerVirt: make(map[string]uint32),
+		folders:     make(map[string]folderRecord),
 	}
 }
 
@@ -162,15 +153,19 @@ func (c *ShareCatalog) ResolveUpload(virtPath string, tier PermTier) (realPath s
 		return "", FileEntry{}, false
 	}
 
-	id, found := c.virtToID[virtPath]
+	var id uint32
+	var found bool
+	if c.caseCollisions != nil {
+		id, found = c.caseCollisions[virtPath]
+	}
 	if !found {
-		id, found = c.lowerVirtToID[strings.ToLower(virtPath)]
+		id, found = c.byLowerVirt[strings.ToLower(virtPath)]
 		if !found {
 			return "", FileEntry{}, false
 		}
 	}
 
-	if int(id) >= len(c.Files) || int(id) >= len(c.realPaths) {
+	if int(id) >= len(c.Files) {
 		return "", FileEntry{}, false
 	}
 
@@ -179,7 +174,30 @@ func (c *ShareCatalog) ResolveUpload(virtPath string, tier PermTier) (realPath s
 		return "", FileEntry{}, false
 	}
 
-	return c.realPaths[id], c.Files[id], true
+	entry = c.Files[id]
+	realPath = c.realPathFor(entry.VirtPath)
+	if realPath == "" {
+		return "", FileEntry{}, false
+	}
+	return realPath, entry, true
+}
+
+func (c *ShareCatalog) realPathFor(virtPath string) string {
+	for _, r := range c.Roots {
+		if rel, ok := strings.CutPrefix(virtPath, r.VirtualPrefix); ok {
+			parts := strings.Split(rel, `\`)
+			for i, part := range parts {
+				if strings.Contains(part, BackslashSentinel) {
+					parts[i] = strings.ReplaceAll(part, BackslashSentinel, `\`)
+				}
+			}
+			elem := make([]string, 0, 1+len(parts))
+			elem = append(elem, r.RealPath)
+			elem = append(elem, parts...)
+			return filepath.Join(elem...)
+		}
+	}
+	return ""
 }
 
 // FolderContents returns the files directly inside folderPath if accessible to tier.
@@ -196,54 +214,38 @@ func (c *ShareCatalog) FolderContents(folderPath string, tier PermTier, revealBu
 		return nil, false
 	}
 
-	out := make([]FileEntry, len(rec.fileIDs))
-	for i, id := range rec.fileIDs {
-		out[i] = c.Files[id]
-	}
-	return out, true
+	return slices.Clone(rec.slice(c.Files)), true
 }
 
-// FolderStream returns the uncompressed Soulseek folder stream ([uint32 count][FileInfo...])
-// for folderPath if accessible to tier, matching slsk.FolderContentsResponse.RawFolderStream.
-func (c *ShareCatalog) FolderStream(folderPath string, tier PermTier, revealBuddy bool) ([]byte, bool) {
-	files, ok := c.FolderContents(folderPath, tier, revealBuddy)
-	if !ok {
-		return nil, false
-	}
-	raw := make([]byte, 0, 4+len(files)*48)
-	raw = appendUint32(raw, uint32(len(files)))
-	for _, f := range files {
-		raw = AppendPackedFileInfo(raw, virtBase(f.VirtPath), f)
-	}
-	return raw, true
+// HasBuddyShares reports whether the catalog contains any buddy-tier folders or files.
+func (c *ShareCatalog) HasBuddyShares() bool {
+	return c != nil && (c.numBuddyFolders > 0 || c.numBuddyFiles > 0)
 }
 
-// PackFolderContentsResponse encodes and zlib-compresses a FolderContentsResponse (peer code 37) payload.
-func (c *ShareCatalog) PackFolderContentsResponse(token uint32, folderPath string, tier PermTier, revealBuddy bool) ([]byte, error) {
-	stream, ok := c.FolderStream(folderPath, tier, revealBuddy)
-
-	var raw []byte
-	raw = appendUint32(raw, token)
-	raw = AppendPackedString(raw, folderPath)
-
-	if ok {
-		raw = appendUint32(raw, 1)
-		raw = AppendPackedString(raw, folderPath)
-		raw = append(raw, stream...)
-	} else {
-		raw = appendUint32(raw, 0)
+// BrowseFolders returns sorted public and private (buddy-only) folder views visible to tier.
+// Each FolderFiles.Files entry retains its full VirtPath; callers formatting wire responses
+// use VirtBase when a relative filename is expected.
+func (c *ShareCatalog) BrowseFolders(tier PermTier, revealBuddy bool) (publicFolders, privateFolders []FolderFiles) {
+	if c == nil || tier == PermBanned {
+		return nil, nil
 	}
 
-	var buf bytes.Buffer
-	zw := zlib.NewWriter(&buf)
-	if _, err := zw.Write(raw); err != nil {
-		_ = zw.Close()
-		return nil, err
+	paths := slices.Collect(maps.Keys(c.folders))
+	slices.Sort(paths)
+
+	for _, p := range paths {
+		rec := c.folders[p]
+		if rec.tier == PermBuddy && tier != PermBuddy && !revealBuddy {
+			continue
+		}
+		ff := FolderFiles{Path: p, Files: rec.slice(c.Files)}
+		if rec.tier == PermBuddy && tier != PermBuddy {
+			privateFolders = append(privateFolders, ff)
+		} else {
+			publicFolders = append(publicFolders, ff)
+		}
 	}
-	if err := zw.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return publicFolders, privateFolders
 }
 
 // FolderList returns all sorted virtual folder paths visible to tier.
@@ -270,7 +272,8 @@ func (c *ShareCatalog) ClonePostingsKeys() []string {
 	return slices.Collect(maps.Keys(c.Postings))
 }
 
-func virtBase(virtPath string) string {
+// VirtBase returns the filename component after the last Soulseek backslash separator.
+func VirtBase(virtPath string) string {
 	if _, base, ok := strings.CutLast(virtPath, `\`); ok {
 		return base
 	}
