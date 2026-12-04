@@ -31,7 +31,10 @@ func (m *Manager) HandleQueueUpload(ctx context.Context, username, _ip, virtPath
 	allowed, reason, realPath, size := m.validateUploadRequest(username, virtPath)
 	if !allowed {
 		if reason != "" && reason != ReasonQueued && m.deps.Sender != nil {
-			_ = m.deps.Sender.SendUploadDenied(ctx, username, virtPath, reason)
+			sender := m.deps.Sender
+			m.spawnAsync(func(bgCtx context.Context) {
+				_ = sender.SendUploadDenied(bgCtx, username, virtPath, reason)
+			})
 		}
 		return
 	}
@@ -823,13 +826,16 @@ func (m *Manager) BanUser(ctx context.Context, username string) {
 		m.persistStateRecord(ctx, rec)
 		m.publishState(ev)
 		if wasQueued && sender != nil {
-			_ = sender.SendUploadDenied(ctx, username, virtPath, ReasonBanned)
+			vp := virtPath
+			m.spawnAsync(func(bgCtx context.Context) {
+				_ = sender.SendUploadDenied(bgCtx, username, vp, ReasonBanned)
+			})
 		}
 	}
 	m.scheduleUploads(ctx)
 }
 
-// HandleUserStatus pauses offline peers' pending transfers or resumes downloads when a peer logs back in.
+// HandleUserStatus pauses offline peers' pending transfers or resumes them when a peer logs back in.
 func (m *Manager) HandleUserStatus(ctx context.Context, username string, online bool) {
 	if !online {
 		m.mu.Lock()
@@ -851,15 +857,26 @@ func (m *Manager) HandleUserStatus(ctx context.Context, username string, online 
 	}
 
 	m.mu.Lock()
-	var toResume []*Transfer
+	var toResumeDL, toResumeUL []string
 	for _, tr := range m.byID {
-		if tr.Dir == DirDownload && tr.Username == username && tr.State == StatePaused && tr.Err == "user offline" {
-			toResume = append(toResume, tr)
+		if tr.Username != username || tr.State != StatePaused {
+			continue
+		}
+		if tr.Err != "user offline" && tr.Err != "offline" {
+			continue
+		}
+		if tr.Dir == DirDownload {
+			toResumeDL = append(toResumeDL, tr.ID)
+		} else {
+			toResumeUL = append(toResumeUL, tr.ID)
 		}
 	}
 	m.mu.Unlock()
 
-	for _, tr := range toResume {
-		_ = m.ResumeDownload(ctx, tr.ID)
+	for _, id := range toResumeDL {
+		_ = m.ResumeDownload(ctx, id)
+	}
+	for _, id := range toResumeUL {
+		_ = m.RetryUpload(ctx, id)
 	}
 }

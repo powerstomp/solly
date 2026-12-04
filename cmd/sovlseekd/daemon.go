@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -27,9 +28,10 @@ import (
 )
 
 const (
-	searchReplyWorkers   = 8
-	searchReplyQueueSize = 512
-	searchReplyTimeout   = 10 * time.Second
+	searchReplyWorkers      = 8
+	searchReplyQueueSize    = 512
+	searchReplyTimeout      = 10 * time.Second
+	maxUserInfoPictureBytes = 8 << 20
 )
 
 type searchReplyTask struct {
@@ -325,7 +327,7 @@ func (d *daemon) rebuildBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) 
 	return bc
 }
 
-func (d *daemon) dispatchAsync(timeout time.Duration, fn func(context.Context)) {
+func (d *daemon) spawnBackground(fn func(context.Context)) {
 	if d.shuttingDown.Load() {
 		return
 	}
@@ -339,6 +341,12 @@ func (d *daemon) dispatchAsync(timeout time.Duration, fn func(context.Context)) 
 		return
 	}
 	d.bgWG.Go(func() {
+		fn(parent)
+	})
+}
+
+func (d *daemon) dispatchAsync(timeout time.Duration, fn func(context.Context)) {
+	d.spawnBackground(func(parent context.Context) {
 		ctx, cancel := context.WithTimeout(parent, timeout)
 		defer cancel()
 		fn(ctx)
@@ -891,7 +899,11 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 			cfg := d.snapshotConfig()
 			var pic []byte
 			if cfg.UserInfoPicture != "" {
-				pic, _ = os.ReadFile(cfg.UserInfoPicture)
+				var picErr error
+				pic, picErr = readUserInfoPicture(cfg.UserInfoPicture, maxUserInfoPictureBytes)
+				if picErr != nil {
+					d.log.Warn("skipping user info picture", "path", cfg.UserInfoPicture, "err", picErr)
+				}
 			}
 			slotsTotal, queued, slotAvail := d.transferMgr.UploadQueueStats()
 			return &slsk.UserInfoResponse{
@@ -1034,4 +1046,24 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 			d.transferMgr.SetPrivilegedUsers(usernames)
 		},
 	}
+}
+
+func readUserInfoPicture(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	if info, err := f.Stat(); err == nil && info.Size() > maxBytes {
+		return nil, fmt.Errorf("picture exceeds %d byte limit", maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("picture exceeds %d byte limit", maxBytes)
+	}
+	return data, nil
 }

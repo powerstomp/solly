@@ -945,3 +945,62 @@ func TestNetManagerSlowTricklingBrowseRefreshesDeadline(t *testing.T) {
 		t.Fatal("timed out waiting for trickled browse response")
 	}
 }
+
+func TestNetManagerServerRejectsOversizedFrame(t *testing.T) {
+	triggerOversized := make(chan net.Conn, 1)
+	ms := startMockServer(t, func(c net.Conn, code uint32, _ []byte) {
+		if code == CodeLogin {
+			sendServerFrame(c, CodeLogin, packLoginSuccess("ok", netip.MustParseAddr("127.0.0.1")))
+			select {
+			case triggerOversized <- c:
+			default:
+			}
+		}
+	})
+
+	onlineCh := make(chan struct{}, 2)
+	reconnCh := make(chan error, 4)
+	nm := NewNetManager(Config{
+		ServerAddr:  ms.addr(),
+		Username:    "alice",
+		Password:    "pw",
+		ListenAddr:  "127.0.0.1:0",
+		DialTimeout: time.Second,
+	}, Handlers{
+		OnStateChange: func(state ConnState, err error) {
+			if state == StateOnline {
+				select {
+				case onlineCh <- struct{}{}:
+				default:
+				}
+			}
+			if state == StateReconnecting && err != nil {
+				select {
+				case reconnCh <- err:
+				default:
+				}
+			}
+		},
+	})
+	if err := nm.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nm.Close() }()
+	<-onlineCh
+
+	sc := <-triggerOversized
+	// Send only the 8-byte frame header advertising > MaxMsgSize16M.
+	var hdr [8]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], MaxMsgSize16M+5)
+	binary.LittleEndian.PutUint32(hdr[4:8], CodeSayChatroom)
+	_, _ = sc.Write(hdr[:])
+
+	select {
+	case err := <-reconnCh:
+		if !errors.Is(err, ErrFrameTooLarge) {
+			t.Fatalf("expected ErrFrameTooLarge on oversized server frame, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for oversized server frame disconnect")
+	}
+}

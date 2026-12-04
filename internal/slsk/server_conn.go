@@ -244,7 +244,7 @@ func (m *NetManager) runServerSession(ctx context.Context, conn net.Conn) (authF
 			return authFailed, relogged, ctx.Err()
 		}
 
-		code, payload, err := ReadUint32Frame(sc.br, MaxMsgSize448M)
+		code, payload, err := ReadUint32Frame(sc.br, MaxMsgSize16M)
 		if err != nil {
 			sc.close()
 			writerWG.Wait()
@@ -275,6 +275,7 @@ func (m *NetManager) runServerSession(ctx context.Context, conn net.Conn) (authF
 }
 
 func (m *NetManager) serverWriteLoop(ctx context.Context, sc *serverConn) {
+	writeTimeout := max(m.cfg.DialTimeout*3, 15*time.Second)
 	for {
 		select {
 		case <-ctx.Done():
@@ -283,6 +284,7 @@ func (m *NetManager) serverWriteLoop(ctx context.Context, sc *serverConn) {
 		case <-sc.done:
 			return
 		case frame := <-sc.outbox:
+			_ = sc.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 			if _, err := sc.conn.Write(frame); err != nil {
 				sc.close()
 				return

@@ -960,6 +960,98 @@ func (b *blockingFakeSender) SendTransferRequest(ctx context.Context, username s
 	return nil
 }
 
+func (b *blockingFakeSender) SendUploadDenied(ctx context.Context, username, virtPath, reason string) error {
+	select {
+	case <-b.gate:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	b.sentCh <- sentMessage{kind: "upload_denied", username: username, virtPath: virtPath, reason: reason}
+	return nil
+}
+
+func TestBanUserNonBlockingAndHandleUserStatusResumesUploads(t *testing.T) {
+	tmp := t.TempDir()
+	fPath := filepath.Join(tmp, "track.flac")
+	if err := os.WriteFile(fPath, make([]byte, 256), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	gate := make(chan struct{})
+	sentCh := make(chan sentMessage, 4)
+	blockSender := &blockingFakeSender{gate: gate, sentCh: sentCh}
+	pol := &fakePolicy{offline: map[string]bool{"bob": true}}
+
+	cfg := DefaultConfig()
+	cfg.DownloadDir = filepath.Join(tmp, "dl")
+	cfg.IncompleteDir = filepath.Join(tmp, "inc")
+	mgr := NewManager(WithConfig(cfg), WithDependencies(Dependencies{
+		Sender: blockSender,
+		Shares: &fakeShares{files: map[string]string{`music\track.flac`: fPath}},
+		Policy: pol,
+	}))
+	ctx := context.Background()
+	mgr.Start(ctx)
+	defer func() {
+		close(gate)
+		_ = mgr.Close(ctx)
+	}()
+
+	// Queue an upload offline so it stays queued with Token == 0, then test BanUser is non-blocking.
+	mgr.SetOnline(ctx, false)
+	mgr.HandleQueueUpload(ctx, "eve", "1.2.3.4", `music\track.flac`)
+
+	banDone := make(chan struct{})
+	go func() {
+		mgr.BanUser(ctx, "eve")
+		close(banDone)
+	}()
+	select {
+	case <-banDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("BanUser blocked on SendUploadDenied")
+	}
+
+	select {
+	case gate <- struct{}{}:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for HandleUserStatus to resume paused upload")
+	}
+	select {
+	case m := <-sentCh:
+		if m.kind != "upload_denied" || m.username != "eve" || m.reason != ReasonBanned {
+			t.Fatalf("unexpected BanUser message: %+v", m)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for async SendUploadDenied")
+	}
+
+	// Bring daemon online while bob is offline, pause bob's queued upload via HandleUserStatus(false),
+	// then bring bob online via HandleUserStatus(true) and verify upload resumes and dispatches.
+	mgr.SetOnline(ctx, true)
+	mgr.HandleQueueUpload(ctx, "bob", "1.2.3.4", `music\track.flac`)
+	mgr.HandleUserStatus(ctx, "bob", false)
+
+	pol.mu.Lock()
+	delete(pol.offline, "bob")
+	pol.mu.Unlock()
+	mgr.HandleUserStatus(ctx, "bob", true)
+
+	select {
+	case gate <- struct{}{}:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for HandleUserStatus to resume paused upload")
+	}
+	select {
+	case m := <-sentCh:
+		if m.kind != "transfer_req" || m.username != "bob" {
+			t.Fatalf("unexpected HandleUserStatus upload dispatch: %+v", m)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for HandleUserStatus to resume paused upload")
+	}
+}
+
 func TestEnqueueAndResumeDownloadNonBlocking(t *testing.T) {
 	gate := make(chan struct{})
 	sentCh := make(chan sentMessage, 4)
@@ -995,7 +1087,11 @@ func TestEnqueueAndResumeDownloadNonBlocking(t *testing.T) {
 		t.Fatal("EnqueueDownload blocked on peer dispatch")
 	}
 
-	gate <- struct{}{}
+	select {
+	case gate <- struct{}{}:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for HandleUserStatus to resume paused upload")
+	}
 	select {
 	case m := <-sentCh:
 		if m.kind != "queue_upload" || m.username != "alice" {
@@ -1021,7 +1117,11 @@ func TestEnqueueAndResumeDownloadNonBlocking(t *testing.T) {
 		t.Fatal("ResumeDownload blocked on peer dispatch")
 	}
 
-	gate <- struct{}{}
+	select {
+	case gate <- struct{}{}:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for HandleUserStatus to resume paused upload")
+	}
 	select {
 	case m := <-sentCh:
 		if m.kind != "queue_upload" || m.username != "alice" {

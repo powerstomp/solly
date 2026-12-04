@@ -397,3 +397,61 @@ func TestBrowseCacheAutoRebuildsOnVersionMismatch(t *testing.T) {
 		t.Fatal("expected stale browseCache entry to be replaced")
 	}
 }
+
+func TestReadUserInfoPictureLimitAndShutdownCancelsBackground(t *testing.T) {
+	tmp := t.TempDir()
+	smallPath := filepath.Join(tmp, "small.png")
+	if err := os.WriteFile(smallPath, []byte("ok-pic"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bigPath := filepath.Join(tmp, "big.bin")
+	if err := os.WriteFile(bigPath, make([]byte, 128), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := readUserInfoPicture(smallPath, 64)
+	if err != nil || string(got) != "ok-pic" {
+		t.Fatalf("readUserInfoPicture(small) = %q, %v", got, err)
+	}
+	if _, err := readUserInfoPicture(bigPath, 64); err == nil {
+		t.Fatal("expected error when picture exceeds size limit")
+	}
+
+	// Verify spawnBackground passes bgCtx so Shutdown cancels blocking tasks promptly.
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DownloadDir = filepath.Join(tmp, "dl")
+	cfg.IncompleteDir = filepath.Join(tmp, "inc")
+	cfg.AutoConnect = false
+	cfg.RescanOnStartup = false
+
+	ctx := context.Background()
+	d, err := newDaemon(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Start(ctx, true, true)
+
+	started := make(chan struct{})
+	d.spawnBackground(func(bgCtx context.Context) {
+		close(started)
+		<-bgCtx.Done()
+	})
+	<-started
+
+	shutDone := make(chan error, 1)
+	go func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		shutDone <- d.Shutdown(shutCtx)
+	}()
+
+	select {
+	case err := <-shutDone:
+		if err != nil {
+			t.Fatalf("Shutdown returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Shutdown blocked waiting for spawnBackground task")
+	}
+}

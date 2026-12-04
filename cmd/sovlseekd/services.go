@@ -207,8 +207,8 @@ func (s configService) apply(ctx context.Context, prev, next config.Config) (con
 	s.d.transferMgr.UpdateConfig(transfersConfigFromApp(next))
 
 	if !slices.Equal(prev.Shares, next.Shares) || !slices.Equal(prev.ShareFilters, next.ShareFilters) {
-		s.d.bgWG.Go(func() {
-			_ = s.d.rescanShares(context.Background(), false)
+		s.d.spawnBackground(func(bgCtx context.Context) {
+			_ = s.d.rescanShares(bgCtx, false)
 		})
 	} else if prev.RevealBuddyShares != next.RevealBuddyShares {
 		cat := s.d.sharesStore.Current()
