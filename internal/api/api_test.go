@@ -79,6 +79,18 @@ func (s *stubConfig) Update(_ context.Context, req ConfigUpdateRequest) (config.
 	return s.cfg.Clone(), nil
 }
 
+func (s *stubConfig) Patch(_ context.Context, req ConfigPatchRequest) (config.Config, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := req.ApplyTo(s.cfg)
+	next.Normalize()
+	if err := next.Validate(); err != nil {
+		return config.Config{}, ErrInvalidInput
+	}
+	s.cfg = next
+	return s.cfg.Clone(), nil
+}
+
 type stubShares struct {
 	rescanned bool
 }
@@ -253,6 +265,25 @@ func (s *stubBrowse) GetTree(_ context.Context, username, _ string, _ bool) (Bro
 			Path:  `music\album`,
 			Files: []RemoteFileDTO{{Name: "01.flac", Ext: "flac", Size: 2048}},
 		}},
+	}, nil
+}
+
+func (s *stubBrowse) GetChildren(_ context.Context, username, parentPath string, _ bool) (BrowseChildrenDTO, error) {
+	if parentPath == "" {
+		return BrowseChildrenDTO{
+			Username:   username,
+			FetchedAt:  time.Now(),
+			Path:       "",
+			Subfolders: []string{"music"},
+			Files:      []RemoteFileDTO{},
+		}, nil
+	}
+	return BrowseChildrenDTO{
+		Username:   username,
+		FetchedAt:  time.Now(),
+		Path:       parentPath,
+		Subfolders: []string{parentPath + `\album`},
+		Files:      []RemoteFileDTO{{Name: "01.flac", Ext: "flac", Size: 2048}},
 	}, nil
 }
 
@@ -700,31 +731,78 @@ func TestSSEEventStream(t *testing.T) {
 		}
 	}()
 
-	time.Sleep(30 * time.Millisecond)
-	broker.Publish(events.TypeSearchUpdated, map[string]any{
-		"session_id": "s1",
-		"token":      10,
-		"hit_count":  7,
-	})
-
-	var sawConn, sawSearch, sawSearchID bool
-	for line := range linesCh {
-		if strings.Contains(line, "connection.status") {
-			sawConn = true
-		}
-		if strings.Contains(line, "search.updated") {
-			sawSearch = true
-		}
-		if strings.Contains(line, `"search_id":"s1"`) {
-			sawSearchID = true
-		}
-		if sawConn && sawSearch && sawSearchID {
-			cancel()
-			break
+	var sawConn, sawSearch, sawSearchID, published bool
+	deadline := time.After(3 * time.Second)
+	for !sawConn || !sawSearch || !sawSearchID {
+		select {
+		case line, ok := <-linesCh:
+			if !ok {
+				t.Fatalf("SSE stream ended early: sawConn=%v sawSearch=%v sawSearchID=%v", sawConn, sawSearch, sawSearchID)
+			}
+			if strings.Contains(line, "connection.status") {
+				sawConn = true
+			}
+			if sawConn && !published {
+				published = true
+				broker.Publish(events.TypeSearchUpdated, map[string]any{
+					"session_id": "s1",
+					"token":      10,
+					"hit_count":  7,
+				})
+			}
+			if strings.Contains(line, "search.updated") {
+				sawSearch = true
+			}
+			if strings.Contains(line, `"search_id":"s1"`) {
+				sawSearchID = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for SSE events: sawConn=%v sawSearch=%v sawSearchID=%v", sawConn, sawSearch, sawSearchID)
 		}
 	}
+	cancel()
+}
 
-	if !sawConn || !sawSearch || !sawSearchID {
-		t.Fatalf("missing expected SSE events: sawConn=%v sawSearch=%v sawSearchID=%v", sawConn, sawSearch, sawSearchID)
+func TestPatchConfigAndBrowseChildren(t *testing.T) {
+	srv, _, _ := newTestServer(t, SecurityConfig{ListenAddr: "127.0.0.1:8080"})
+	defer srv.Close()
+
+	// PATCH only username & password without clobbering other fields.
+	patchReq, err := http.NewRequestWithContext(context.Background(), http.MethodPatch, srv.URL+"/api/v1/config", bytes.NewReader([]byte(`{"username":"patched_user","password":"secret"}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	patchReq.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(patchReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var view ConfigView
+	_ = json.NewDecoder(resp.Body).Decode(&view)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH /api/v1/config status = %d", resp.StatusCode)
+	}
+	if view.Username != "patched_user" || !view.PasswordSet || view.Password != "" || view.ServerAddr == "" {
+		t.Fatalf("unexpected patched config view: %+v", view)
+	}
+
+	// GET /api/v1/browse/{username}/children
+	childReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/api/v1/browse/alice/children?path=music", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err = http.DefaultClient.Do(childReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var children BrowseChildrenDTO
+	_ = json.NewDecoder(resp.Body).Decode(&children)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/browse/alice/children status = %d", resp.StatusCode)
+	}
+	if children.Username != "alice" || len(children.Subfolders) != 1 || len(children.Files) != 1 {
+		t.Fatalf("unexpected children response: %+v", children)
 	}
 }

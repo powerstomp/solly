@@ -379,7 +379,6 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 	if err != nil {
 		return nil, err
 	}
-	cat.BrowsePublic = browsePub
 	cat.BrowsePublicFrame = encodeBrowseFrame(browsePub)
 
 	allBuddyVisible := make([]FolderFiles, 0, len(publicFolders)+len(buddyFolders))
@@ -392,7 +391,6 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 	if err != nil {
 		return nil, err
 	}
-	cat.BrowseBuddy = browseBud
 	cat.BrowseBuddyFrame = encodeBrowseFrame(browseBud)
 
 	if len(dirtyCache) > 0 && s.cache != nil {

@@ -76,6 +76,11 @@ type indirectWaiter struct {
 	once     sync.Once
 }
 
+type latePeerToken struct {
+	username  string
+	expiresAt time.Time
+}
+
 func (w *indirectWaiter) deliver(bc *BufferedConn) bool {
 	delivered := false
 	w.once.Do(func() {
@@ -223,16 +228,32 @@ func (m *NetManager) dialDirectOrIndirect(
 	m.pendingIndirect[pierceTok] = waiter
 	m.peerMu.Unlock()
 
+	usedIndirect := false
 	defer func() {
 		m.peerMu.Lock()
 		delete(m.pendingIndirect, pierceTok)
+		if connType == ConnPeer && !usedIndirect && m.State() != StateShuttingDown {
+			m.latePeerTokens[pierceTok] = latePeerToken{
+				username:  username,
+				expiresAt: time.Now().Add(m.cfg.DialTimeout + m.cfg.IndirectTimeout),
+			}
+		}
 		m.peerMu.Unlock()
 		// Claim and close any late-arriving indirect socket if we exited via timeout/cancel/direct.
 		waiter.deliver(nil)
 		select {
 		case bc := <-waiter.ch:
 			if bc != nil {
-				_ = bc.Close()
+				runCtx := m.managerContext()
+				if connType == ConnPeer && runCtx != nil && m.State() != StateShuttingDown {
+					pc := newPeerConn(username, remoteAddrPort(bc.RemoteAddr()), bc)
+					m.peerMu.Lock()
+					m.secondaryPeers[pc] = struct{}{}
+					m.peerMu.Unlock()
+					m.wg.Go(func() { m.runPeerLoops(runCtx, pc, false) })
+				} else {
+					_ = bc.Close()
+				}
 			}
 		default:
 		}
@@ -314,6 +335,7 @@ func (m *NetManager) dialDirectOrIndirect(
 
 		case bc := <-waiter.ch:
 			if bc != nil {
+				usedIndirect = true
 				dialCancel()
 				return bc, remoteAddrPort(bc.RemoteAddr()), nil
 			}
@@ -435,9 +457,27 @@ func (m *NetManager) handleIncomingConn(ctx context.Context, conn net.Conn) {
 		if waiter != nil {
 			delete(m.pendingIndirect, v.Token)
 		}
+		var lateUser string
+		if waiter == nil {
+			if late, ok := m.latePeerTokens[v.Token]; ok {
+				delete(m.latePeerTokens, v.Token)
+				if time.Now().Before(late.expiresAt) {
+					lateUser = late.username
+				}
+			}
+		}
 		m.peerMu.Unlock()
 
 		if waiter == nil {
+			if lateUser != "" {
+				// Peer sent PierceFireWall after our direct dial won; keep reading so messages sent on it aren't lost.
+				pc := newPeerConn(lateUser, remoteAddrPort(bc.RemoteAddr()), bc)
+				m.peerMu.Lock()
+				m.secondaryPeers[pc] = struct{}{}
+				m.peerMu.Unlock()
+				m.runPeerLoops(ctx, pc, false)
+				return
+			}
 			_ = bc.Close()
 			return
 		}
@@ -832,6 +872,11 @@ func (m *NetManager) reapIdlePeers() {
 			delete(m.allowedFolders, k)
 		}
 	}
+	for tok, late := range m.latePeerTokens {
+		if now.After(late.expiresAt) {
+			delete(m.latePeerTokens, tok)
+		}
+	}
 	m.peerMu.Unlock()
 
 	for _, pc := range toClose {
@@ -875,6 +920,7 @@ func (m *NetManager) closeAllPeerAndDistrib() {
 	clear(m.allowedUserInfo)
 	clear(m.allowedFolders)
 	clear(m.allowedSearchTokens)
+	clear(m.latePeerTokens)
 	m.peerMu.Unlock()
 
 	for _, pc := range toClose {

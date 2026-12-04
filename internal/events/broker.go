@@ -5,7 +5,6 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
 // Type identifies a live daemon event emitted over SSE.
@@ -157,16 +156,6 @@ func (s *subscriber) close() {
 	close(s.ch)
 }
 
-type coalesceKey struct {
-	typ Type
-	key string
-}
-
-type coalescedEntry struct {
-	key     coalesceKey
-	payload any
-}
-
 // Broker fans out events without blocking slow subscribers.
 type Broker struct {
 	mu        sync.RWMutex
@@ -176,18 +165,12 @@ type Broker struct {
 	subs      map[uint64]*subscriber
 	published atomic.Uint64
 	dropped   atomic.Uint64
-	coalesced atomic.Uint64
-
-	coalMu    sync.Mutex
-	coalOrder []coalesceKey
-	coalMap   map[coalesceKey]any
 }
 
 // NewBroker constructs an empty event broker.
 func NewBroker() *Broker {
 	return &Broker{
-		subs:    make(map[uint64]*subscriber),
-		coalMap: make(map[coalesceKey]any),
+		subs: make(map[uint64]*subscriber),
 	}
 }
 
@@ -277,76 +260,6 @@ func (b *Broker) Publish(typ Type, payload any) {
 	}
 }
 
-// Coalesce buffers an event keyed by (typ, key), replacing any un-flushed payload for the same key.
-func (b *Broker) Coalesce(typ Type, key string, payload any) {
-	b.mu.RLock()
-	closed := b.closed
-	b.mu.RUnlock()
-	if closed {
-		return
-	}
-
-	ck := coalesceKey{typ: typ, key: key}
-
-	b.coalMu.Lock()
-	if _, exists := b.coalMap[ck]; exists {
-		b.coalesced.Add(1)
-	} else {
-		b.coalOrder = append(b.coalOrder, ck)
-	}
-	b.coalMap[ck] = payload
-	b.coalMu.Unlock()
-}
-
-// Flush publishes all pending coalesced events in insertion order and clears the buffer.
-func (b *Broker) Flush() int {
-	b.coalMu.Lock()
-	if len(b.coalOrder) == 0 {
-		b.coalMu.Unlock()
-		return 0
-	}
-	entries := make([]coalescedEntry, 0, len(b.coalOrder))
-	for _, ck := range b.coalOrder {
-		entries = append(entries, coalescedEntry{
-			key:     ck,
-			payload: b.coalMap[ck],
-		})
-	}
-	clear(b.coalMap)
-	b.coalOrder = b.coalOrder[:0]
-	b.coalMu.Unlock()
-
-	for _, entry := range entries {
-		b.Publish(entry.key.typ, entry.payload)
-	}
-	return len(entries)
-}
-
-// RunCoalescer periodically flushes coalesced events until ctx is canceled or the broker is closed.
-func (b *Broker) RunCoalescer(ctx context.Context, interval time.Duration) {
-	if interval <= 0 {
-		interval = 250 * time.Millisecond
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			b.Flush()
-			return
-		case <-ticker.C:
-			b.mu.RLock()
-			closed := b.closed
-			b.mu.RUnlock()
-			if closed {
-				return
-			}
-			b.Flush()
-		}
-	}
-}
-
 // SubscriberCount returns the number of active subscribers.
 func (b *Broker) SubscriberCount() int {
 	b.mu.RLock()
@@ -362,11 +275,6 @@ func (b *Broker) PublishedCount() uint64 {
 // DroppedCount returns the total number of per-subscriber deliveries dropped due to full buffers.
 func (b *Broker) DroppedCount() uint64 {
 	return b.dropped.Load()
-}
-
-// CoalescedCount returns the number of redundant updates collapsed prior to flushing.
-func (b *Broker) CoalescedCount() uint64 {
-	return b.coalesced.Load()
 }
 
 // Close closes all active subscriber channels and prevents further publishes.
@@ -387,9 +295,4 @@ func (b *Broker) Close() {
 	for _, sub := range subs {
 		sub.close()
 	}
-
-	b.coalMu.Lock()
-	clear(b.coalMap)
-	b.coalOrder = nil
-	b.coalMu.Unlock()
 }

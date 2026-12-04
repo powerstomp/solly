@@ -27,6 +27,10 @@ type updateConfigInput struct {
 	Body ConfigUpdateRequest
 }
 
+type patchConfigInput struct {
+	Body ConfigPatchRequest
+}
+
 type sharesOutput struct {
 	Body SharesSummary
 }
@@ -146,13 +150,30 @@ func registerSystemRoutes(api huma.API, deps Dependencies) {
 		OperationID: "update-config",
 		Method:      http.MethodPut,
 		Path:        "/api/v1/config",
-		Summary:     "Validate, save, and apply daemon configuration",
+		Summary:     "Validate, save, and apply full daemon configuration",
 		Tags:        []string{"Config"},
 	}, func(ctx context.Context, in *updateConfigInput) (*configOutput, error) {
 		if deps.Config == nil {
 			return nil, mapErr(ErrUnavailable)
 		}
 		cfg, err := deps.Config.Update(ctx, in.Body)
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		return &configOutput{Body: redactConfig(cfg)}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "patch-config",
+		Method:      http.MethodPatch,
+		Path:        "/api/v1/config",
+		Summary:     "Partially update, save, and apply daemon configuration",
+		Tags:        []string{"Config"},
+	}, func(ctx context.Context, in *patchConfigInput) (*configOutput, error) {
+		if deps.Config == nil {
+			return nil, mapErr(ErrUnavailable)
+		}
+		cfg, err := deps.Config.Patch(ctx, in.Body)
 		if err != nil {
 			return nil, mapErr(err)
 		}

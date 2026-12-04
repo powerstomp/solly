@@ -131,6 +131,23 @@ func (a transferStoreAdapter) UpdateTransferProgress(ctx context.Context, id str
 	return err
 }
 
+func (a transferStoreAdapter) UpdateTransferCheckpoints(ctx context.Context, cps []transfers.PersistenceRecord) error {
+	if len(cps) == 0 {
+		return nil
+	}
+	out := make([]store.TransferCheckpoint, len(cps))
+	for i, c := range cps {
+		out[i] = store.TransferCheckpoint{
+			ID:        c.ID,
+			State:     uint8(c.State),
+			BytesDone: c.BytesDone,
+			Error:     c.Err,
+			UpdatedAt: c.UpdatedAt,
+		}
+	}
+	return a.db.UpdateTransferCheckpoints(ctx, out)
+}
+
 func (a transferStoreAdapter) DeleteTransfer(ctx context.Context, id string) error {
 	err := a.db.DeleteTransfer(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
@@ -184,13 +201,12 @@ func (a shareResolverAdapter) ResolveUpload(_ string, virtPath string, isBuddy b
 	return realPath, entry.Size, true
 }
 
-// peerPolicyCache caches buddy/ban/ignore/online peer flags for lock-free hot checks.
+// peerPolicyCache caches buddy/ban/ignore peer flags for lock-free hot checks.
 type peerPolicyCache struct {
 	mu      sync.RWMutex
 	buddies map[string]bool
 	banned  map[string]bool
 	ignored map[string]bool
-	online  map[string]bool
 }
 
 func newPeerPolicyCache() *peerPolicyCache {
@@ -198,7 +214,6 @@ func newPeerPolicyCache() *peerPolicyCache {
 		buddies: make(map[string]bool),
 		banned:  make(map[string]bool),
 		ignored: make(map[string]bool),
-		online:  make(map[string]bool),
 	}
 }
 
@@ -249,16 +264,6 @@ func (p *peerPolicyCache) Remove(username string) {
 	p.mu.Unlock()
 }
 
-func (p *peerPolicyCache) SetOnline(username string, online bool) {
-	p.mu.Lock()
-	if online {
-		p.online[username] = true
-	} else {
-		p.online[username] = false
-	}
-	p.mu.Unlock()
-}
-
 func (p *peerPolicyCache) IsBuddy(username string) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -277,16 +282,6 @@ func (p *peerPolicyCache) IsIgnored(username string) bool {
 	return p.ignored[username]
 }
 
-func (p *peerPolicyCache) IsOnline(username string) bool {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	v, known := p.online[username]
-	if !known {
-		return true
-	}
-	return v
-}
-
 func (p *peerPolicyCache) TierFor(username string) shares.PermTier {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -297,6 +292,23 @@ func (p *peerPolicyCache) TierFor(username string) shares.PermTier {
 		return shares.PermBuddy
 	}
 	return shares.PermPublic
+}
+
+// transferPolicyAdapter bridges daemon peer policy and live user status to transfers.PeerPolicy.
+type transferPolicyAdapter struct {
+	d *daemon
+}
+
+func (a transferPolicyAdapter) IsBuddy(username string) bool {
+	return a.d.policy.IsBuddy(username)
+}
+
+func (a transferPolicyAdapter) IsBanned(username string) bool {
+	return a.d.policy.IsBanned(username)
+}
+
+func (a transferPolicyAdapter) IsOnline(username string) bool {
+	return a.d.isPeerOnline(username)
 }
 
 // transferNetAdapter routes PeerSender + FileConnector calls to the active slsk.NetManager.

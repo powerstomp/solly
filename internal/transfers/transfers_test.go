@@ -29,14 +29,25 @@ type sentMessage struct {
 }
 
 type fakeSender struct {
-	mu   sync.Mutex
-	msgs []sentMessage
+	mu     sync.Mutex
+	msgs   []sentMessage
+	notify chan struct{}
+}
+
+func newFakeSender() *fakeSender {
+	return &fakeSender{notify: make(chan struct{}, 1)}
 }
 
 func (f *fakeSender) record(m sentMessage) {
 	f.mu.Lock()
 	f.msgs = append(f.msgs, m)
 	f.mu.Unlock()
+	if f.notify != nil {
+		select {
+		case f.notify <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (f *fakeSender) all() []sentMessage {
@@ -153,8 +164,9 @@ func (p *fakePolicy) IsOnline(u string) bool {
 }
 
 type memStore struct {
-	mu   sync.Mutex
-	recs map[string]PersistenceRecord
+	mu              sync.Mutex
+	recs            map[string]PersistenceRecord
+	checkpointCalls int
 }
 
 func newMemStore() *memStore {
@@ -176,6 +188,22 @@ func (s *memStore) UpdateTransferProgress(_ context.Context, id string, state St
 		rec.Err = errMsg
 		rec.UpdatedAt = updatedAt
 		s.recs[id] = rec
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *memStore) UpdateTransferCheckpoints(_ context.Context, cps []PersistenceRecord) error {
+	s.mu.Lock()
+	s.checkpointCalls++
+	for _, cp := range cps {
+		if rec, ok := s.recs[cp.ID]; ok {
+			rec.State = cp.State
+			rec.BytesDone = cp.BytesDone
+			rec.Err = cp.Err
+			rec.UpdatedAt = cp.UpdatedAt
+			s.recs[cp.ID] = rec
+		}
 	}
 	s.mu.Unlock()
 	return nil
@@ -372,7 +400,7 @@ func TestUploadQueueBuddyPrioritySlotLimitsAndStreaming(t *testing.T) {
 
 	broker := events.NewBroker()
 	defer broker.Close()
-	sender := &fakeSender{}
+	sender := newFakeSender()
 	dialer := &fakeDialer{conns: make(map[string]net.Conn)}
 	shares := &fakeShares{files: map[string]string{
 		`music\a.flac`: fileA,
@@ -472,9 +500,9 @@ func TestUploadQueueBuddyPrioritySlotLimitsAndStreaming(t *testing.T) {
 	}
 
 	// After user1 completes, slot opens and buddy1 (not user2!) must get the next TransferRequest.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.After(2 * time.Second)
 	var buddyReq bool
-	for time.Now().Before(deadline) {
+	for !buddyReq {
 		for _, m := range sender.all() {
 			if m.kind == "transfer_req" && m.username == "buddy1" {
 				buddyReq = true
@@ -487,10 +515,11 @@ func TestUploadQueueBuddyPrioritySlotLimitsAndStreaming(t *testing.T) {
 		if buddyReq {
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !buddyReq {
-		t.Fatal("timed out waiting for buddy1 TransferRequest after slot freed")
+		select {
+		case <-sender.notify:
+		case <-deadline:
+			t.Fatal("timed out waiting for buddy1 TransferRequest after slot freed")
+		}
 	}
 }
 
@@ -545,5 +574,117 @@ func TestRateLimiterAndRestore(t *testing.T) {
 	defer func() { _ = c1.Close() }()
 	if err := mgr.HandleFileDownloadInit(ctx, "alice", 1, c2); err == nil {
 		t.Fatal("expected HandleFileDownloadInit to reject after Close")
+	}
+}
+
+func TestCheckpointBatchingTickTrimAndOnDemandUploadQueuePos(t *testing.T) {
+	broker := events.NewBroker()
+	defer broker.Close()
+	st := newMemStore()
+
+	mgr := NewManager(WithDependencies(Dependencies{
+		Broker: broker,
+		Store:  st,
+	}))
+
+	ctx := context.Background()
+	if _, err := mgr.EnqueueDownload(ctx, DownloadRequest{
+		Username: "alice",
+		VirtPath: `music\queued.flac`,
+		Size:     1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Queued-only transfers must not trigger checkpoint writes.
+	if err := mgr.checkpointAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	st.mu.Lock()
+	callsAfterQueued := st.checkpointCalls
+	st.mu.Unlock()
+	if callsAfterQueued != 0 {
+		t.Fatalf("checkpointCalls with only queued transfers = %d, want 0", callsAfterQueued)
+	}
+
+	// Add an active transferring download and verify a single batched checkpoint runs.
+	trActive := &Transfer{
+		ID:        "dl-active",
+		Dir:       DirDownload,
+		State:     StateTransferring,
+		Username:  "bob",
+		VirtPath:  `music\active.flac`,
+		Size:      2000,
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+	}
+	trActive.BytesDone.Store(500)
+	_ = st.UpsertTransfer(ctx, trActive.persistenceRecord())
+	mgr.mu.Lock()
+	mgr.byID[trActive.ID] = trActive
+	mgr.byKey[Key{Dir: DirDownload, Username: "bob", VirtPath: `music\active.flac`}] = trActive
+	mgr.mu.Unlock()
+
+	if err := mgr.checkpointAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	st.mu.Lock()
+	callsAfterActive := st.checkpointCalls
+	saved := st.recs[trActive.ID]
+	st.mu.Unlock()
+	if callsAfterActive != 1 {
+		t.Fatalf("checkpointCalls after active transfer = %d, want 1", callsAfterActive)
+	}
+	if saved.BytesDone != 500 {
+		t.Fatalf("checkpointed BytesDone = %d, want 500", saved.BytesDone)
+	}
+
+	// With 0 subscribers, emitTick must not publish.
+	pubBefore := broker.PublishedCount()
+	mgr.emitTick(time.Now())
+	if broker.PublishedCount() != pubBefore {
+		t.Fatalf("expected no publish with 0 subscribers")
+	}
+
+	// With a subscriber, emitTick publishes only StateTransferring (not queued).
+	ch, unsub := broker.Subscribe(4)
+	defer unsub()
+	mgr.emitTick(time.Now())
+	ev := <-ch
+	if ev.Type != events.TypeTransfersTick {
+		t.Fatalf("expected TypeTransfersTick, got %s", ev.Type)
+	}
+	tick := ev.Payload.(events.TransfersTickPayload)
+	if len(tick.Downloads) != 1 || tick.Downloads[0].ID != "dl-active" {
+		t.Fatalf("expected only active download in tick, got %+v", tick.Downloads)
+	}
+
+	// On-demand upload QueuePos calculation.
+	u1 := &Transfer{
+		ID:       "ul-1",
+		Dir:      DirUpload,
+		State:    StateQueued,
+		Username: "carol",
+		VirtPath: `music\u1.flac`,
+		seq:      1,
+	}
+	u2 := &Transfer{
+		ID:       "ul-2",
+		Dir:      DirUpload,
+		State:    StateQueued,
+		Username: "dave",
+		VirtPath: `music\u2.flac`,
+		seq:      2,
+	}
+	mgr.mu.Lock()
+	mgr.byID[u1.ID] = u1
+	mgr.byID[u2.ID] = u2
+	mgr.uploadQueue = []*Transfer{u1, u2}
+	mgr.mu.Unlock()
+
+	snap1, _ := mgr.Get("ul-1")
+	snap2, _ := mgr.Get("ul-2")
+	if snap1.QueuePos != 1 || snap2.QueuePos != 2 {
+		t.Fatalf("expected upload QueuePos (1, 2), got (%d, %d)", snap1.QueuePos, snap2.QueuePos)
 	}
 }

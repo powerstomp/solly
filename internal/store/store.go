@@ -4,7 +4,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	_ "embed"
 	"errors"
 	"fmt"
 	"runtime"
@@ -14,9 +13,6 @@ import (
 
 	_ "modernc.org/sqlite" // Register pure-Go sqlite driver.
 )
-
-//go:embed schema.sql
-var schemaSQL string
 
 const (
 	writeQueueSize   = 256
@@ -171,7 +167,7 @@ func Open(ctx context.Context, dsn string) (*DB, error) {
 		_ = writer.Close()
 		return nil, err
 	}
-	if _, err := writer.ExecContext(ctx, schemaSQL); err != nil {
+	if err := applyMigrations(ctx, writer); err != nil {
 		_ = writer.Close()
 		return nil, err
 	}
@@ -240,6 +236,13 @@ func (d *DB) JournalMode(ctx context.Context) (string, error) {
 	var mode string
 	err := d.reader.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&mode)
 	return mode, err
+}
+
+// SchemaVersion returns the current SQLite PRAGMA user_version.
+func (d *DB) SchemaVersion(ctx context.Context) (int, error) {
+	var ver int
+	err := d.reader.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&ver)
+	return ver, err
 }
 
 func (d *DB) submit(ctx context.Context, fn writeFunc) error {

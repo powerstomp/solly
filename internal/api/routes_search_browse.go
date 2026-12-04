@@ -87,6 +87,10 @@ type browseOutput struct {
 	Body BrowseTreeDTO
 }
 
+type browseChildrenOutput struct {
+	Body BrowseChildrenDTO
+}
+
 type browseRefreshInput struct {
 	Username string `path:"username" minLength:"1"`
 }
@@ -333,6 +337,29 @@ func registerBrowseRoutes(api huma.API, deps Dependencies) {
 			tree.Folders = []BrowseFolderDTO{}
 		}
 		return &browseOutput{Body: tree}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "browse-user-children",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/browse/{username}/children",
+		Summary:     "List immediate child folders and files under a remote user's path",
+		Tags:        []string{"Browse"},
+	}, func(ctx context.Context, in *browseInput) (*browseChildrenOutput, error) {
+		if deps.Browse == nil {
+			return nil, mapErr(ErrUnavailable)
+		}
+		children, err := deps.Browse.GetChildren(ctx, in.Username, in.Path, in.Refresh)
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		if children.Subfolders == nil {
+			children.Subfolders = []string{}
+		}
+		if children.Files == nil {
+			children.Files = []RemoteFileDTO{}
+		}
+		return &browseChildrenOutput{Body: children}, nil
 	})
 
 	huma.Register(api, huma.Operation{

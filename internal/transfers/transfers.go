@@ -226,6 +226,7 @@ type PersistenceRecord struct {
 type TransferStore interface {
 	UpsertTransfer(ctx context.Context, rec PersistenceRecord) error
 	UpdateTransferProgress(ctx context.Context, id string, state State, bytesDone uint64, errMsg string, updatedAt time.Time) error
+	UpdateTransferCheckpoints(ctx context.Context, cps []PersistenceRecord) error
 	DeleteTransfer(ctx context.Context, id string) error
 	ListTransfers(ctx context.Context) ([]PersistenceRecord, error)
 }
@@ -289,9 +290,8 @@ type Manager struct {
 	byKey   map[Key]*Transfer
 	byToken map[peerTokenKey]*Transfer
 
-	uploadQueue   []*Transfer // ordered list of queued uploads
-	uploadActive  map[string]map[string]*Transfer
-	uploadQueued  map[string]map[string]*Transfer
+	uploadQueue   []*Transfer          // ordered list of queued uploads
+	uploadActive  map[string]*Transfer // username -> active/awaiting upload
 	nextToken     uint32
 	nextSeq       uint64
 	shuttingDown  bool
@@ -311,8 +311,7 @@ func NewManager(opts ...Option) *Manager {
 		byID:          make(map[string]*Transfer),
 		byKey:         make(map[Key]*Transfer),
 		byToken:       make(map[peerTokenKey]*Transfer),
-		uploadActive:  make(map[string]map[string]*Transfer),
-		uploadQueued:  make(map[string]map[string]*Transfer),
+		uploadActive:  make(map[string]*Transfer),
 		nextToken:     1,
 		online:        true,
 		dlLimiter:     NewRateLimiter(cfg.DownloadLimitKBps * 1024),
@@ -549,7 +548,7 @@ func (m *Manager) Get(id string) (Snapshot, bool) {
 	if !ok {
 		return Snapshot{}, false
 	}
-	return tr.snapshot(), true
+	return m.snapshotLocked(tr), true
 }
 
 // ListDownloads returns snapshots of all tracked downloads sorted newest first.
@@ -567,7 +566,7 @@ func (m *Manager) listByDir(dir Direction) []Snapshot {
 	out := make([]Snapshot, 0)
 	for _, tr := range m.byID {
 		if tr.Dir == dir {
-			out = append(out, tr.snapshot())
+			out = append(out, m.snapshotLocked(tr))
 		}
 	}
 	m.mu.RUnlock()
@@ -582,6 +581,38 @@ func (m *Manager) listByDir(dir Direction) []Snapshot {
 		return 1
 	})
 	return out
+}
+
+func (m *Manager) snapshotLocked(tr *Transfer) Snapshot {
+	snap := tr.snapshot()
+	if tr.Dir == DirUpload && tr.State == StateQueued && tr.Token == 0 {
+		snap.QueuePos = m.computeQueuePositionLocked(tr)
+	}
+	return snap
+}
+
+func (m *Manager) eventPayloadLocked(tr *Transfer) events.TransferPayload {
+	p := tr.eventPayload()
+	if tr.Dir == DirUpload && tr.State == StateQueued && tr.Token == 0 {
+		p.QueuePos = m.computeQueuePositionLocked(tr)
+	}
+	return p
+}
+
+func (t *Transfer) persistenceRecord() PersistenceRecord {
+	return PersistenceRecord{
+		ID:        t.ID,
+		Dir:       t.Dir,
+		State:     t.State,
+		Username:  t.Username,
+		VirtPath:  t.VirtPath,
+		LocalPath: t.LocalPath,
+		Size:      t.Size,
+		BytesDone: t.BytesDone.Load(),
+		Err:       t.Err,
+		CreatedAt: t.CreatedAt,
+		UpdatedAt: t.UpdatedAt,
+	}
 }
 
 func (m *Manager) tickLoop(ctx context.Context, tickInterval, cpInterval time.Duration) {
@@ -605,6 +636,9 @@ func (m *Manager) tickLoop(ctx context.Context, tickInterval, cpInterval time.Du
 
 func (m *Manager) emitTick(now time.Time) {
 	m.mu.Lock()
+	broker := m.deps.Broker
+	hasSubs := broker != nil && broker.SubscriberCount() > 0
+
 	var downloads []events.TransferPayload
 	var uploads []events.TransferPayload
 	var dlBps, ulBps uint64
@@ -628,30 +662,23 @@ func (m *Manager) emitTick(now time.Time) {
 					tr.lastTickAt = now
 				}
 			}
+			if hasSubs {
+				p := tr.eventPayload()
+				if tr.Dir == DirDownload {
+					dlBps += p.SpeedBps
+					downloads = append(downloads, p)
+				} else {
+					ulBps += p.SpeedBps
+					uploads = append(uploads, p)
+				}
+			}
 		} else if tr.SpeedBps.Load() != 0 {
 			tr.SpeedBps.Store(0)
 		}
-
-		p := tr.eventPayload()
-		if tr.Dir == DirDownload {
-			dlBps += p.SpeedBps
-			if tr.State != StateCompleted && tr.State != StatePaused && tr.State != StateErrored {
-				downloads = append(downloads, p)
-			}
-		} else {
-			ulBps += p.SpeedBps
-			if tr.State != StateCompleted && tr.State != StatePaused && tr.State != StateErrored {
-				uploads = append(uploads, p)
-			}
-		}
 	}
-	broker := m.deps.Broker
 	m.mu.Unlock()
 
-	if broker == nil {
-		return
-	}
-	if len(downloads) == 0 && len(uploads) == 0 {
+	if !hasSubs || (len(downloads) == 0 && len(uploads) == 0) {
 		return
 	}
 	broker.Publish(events.TypeTransfersTick, events.TransfersTickPayload{
@@ -668,67 +695,42 @@ func (m *Manager) checkpointAll(ctx context.Context) error {
 	}
 
 	m.mu.RLock()
-	records := make([]PersistenceRecord, 0)
+	var records []PersistenceRecord
+	now := time.Now()
 	for _, tr := range m.byID {
-		if tr.State == StateTransferring || tr.State == StateQueued {
-			records = append(records, PersistenceRecord{
-				ID:        tr.ID,
-				Dir:       tr.Dir,
-				State:     tr.State,
-				Username:  tr.Username,
-				VirtPath:  tr.VirtPath,
-				LocalPath: tr.LocalPath,
-				Size:      tr.Size,
-				BytesDone: tr.BytesDone.Load(),
-				Err:       tr.Err,
-				CreatedAt: tr.CreatedAt,
-				UpdatedAt: time.Now(),
-			})
+		if tr.State == StateTransferring {
+			rec := tr.persistenceRecord()
+			rec.UpdatedAt = now
+			records = append(records, rec)
 		}
 	}
 	m.mu.RUnlock()
 
-	var firstErr error
-	for _, rec := range records {
-		if err := m.deps.Store.UpdateTransferProgress(ctx, rec.ID, rec.State, rec.BytesDone, rec.Err, rec.UpdatedAt); err != nil && firstErr == nil {
-			firstErr = err
-		}
+	if len(records) == 0 {
+		return nil
 	}
-	return firstErr
+	return m.deps.Store.UpdateTransferCheckpoints(ctx, records)
 }
 
-func (m *Manager) persistUpsert(ctx context.Context, tr *Transfer) {
+func (m *Manager) persistUpsertRecord(ctx context.Context, rec PersistenceRecord) {
 	if m.deps.Store == nil {
 		return
-	}
-	rec := PersistenceRecord{
-		ID:        tr.ID,
-		Dir:       tr.Dir,
-		State:     tr.State,
-		Username:  tr.Username,
-		VirtPath:  tr.VirtPath,
-		LocalPath: tr.LocalPath,
-		Size:      tr.Size,
-		BytesDone: tr.BytesDone.Load(),
-		Err:       tr.Err,
-		CreatedAt: tr.CreatedAt,
-		UpdatedAt: tr.UpdatedAt,
 	}
 	_ = m.deps.Store.UpsertTransfer(ctx, rec)
 }
 
-func (m *Manager) persistState(ctx context.Context, tr *Transfer) {
+func (m *Manager) persistStateRecord(ctx context.Context, rec PersistenceRecord) {
 	if m.deps.Store == nil {
 		return
 	}
-	_ = m.deps.Store.UpdateTransferProgress(ctx, tr.ID, tr.State, tr.BytesDone.Load(), tr.Err, tr.UpdatedAt)
+	_ = m.deps.Store.UpdateTransferProgress(ctx, rec.ID, rec.State, rec.BytesDone, rec.Err, rec.UpdatedAt)
 }
 
-func (m *Manager) emitState(tr *Transfer) {
+func (m *Manager) publishState(payload events.TransferPayload) {
 	if m.deps.Broker == nil {
 		return
 	}
-	m.deps.Broker.Publish(events.TypeTransferState, tr.eventPayload())
+	m.deps.Broker.Publish(events.TypeTransferState, payload)
 }
 
 func (m *Manager) allocTokenLocked(dir Direction, username string) uint32 {

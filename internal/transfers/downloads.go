@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/powerstomp/sovlseek/internal/events"
 )
 
 // DownloadRequest describes a file to enqueue for download from a remote peer.
@@ -33,7 +35,7 @@ func (m *Manager) EnqueueDownload(ctx context.Context, req DownloadRequest) (Sna
 	m.mu.Lock()
 	key := Key{Dir: DirDownload, Username: req.Username, VirtPath: req.VirtPath}
 	if existing, ok := m.byKey[key]; ok {
-		snap := existing.snapshot()
+		snap := m.snapshotLocked(existing)
 		m.mu.Unlock()
 		return snap, nil
 	}
@@ -66,17 +68,20 @@ func (m *Manager) EnqueueDownload(ctx context.Context, req DownloadRequest) (Sna
 
 	m.byID[tr.ID] = tr
 	m.byKey[key] = tr
+	shouldDispatch := tr.State == StateQueued
+	rec := tr.persistenceRecord()
+	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
-	m.persistUpsert(ctx, tr)
-	m.emitState(tr)
+	m.persistUpsertRecord(ctx, rec)
+	m.publishState(ev)
 
-	if tr.State == StateQueued {
+	if shouldDispatch {
 		m.dispatchDownloadRequest(ctx, tr)
 	}
 
 	m.mu.RLock()
-	snap := tr.snapshot()
+	snap := m.snapshotLocked(tr)
 	m.mu.RUnlock()
 	return snap, nil
 }
@@ -91,9 +96,11 @@ func (m *Manager) dispatchDownloadRequest(ctx context.Context, tr *Transfer) {
 		tr.State = StatePaused
 		tr.Err = "offline"
 		tr.UpdatedAt = time.Now()
+		rec := tr.persistenceRecord()
+		ev := m.eventPayloadLocked(tr)
 		m.mu.Unlock()
-		m.persistState(ctx, tr)
-		m.emitState(tr)
+		m.persistStateRecord(ctx, rec)
+		m.publishState(ev)
 		return
 	}
 	sender := m.deps.Sender
@@ -108,14 +115,24 @@ func (m *Manager) dispatchDownloadRequest(ctx context.Context, tr *Transfer) {
 	}
 	if err := sender.SendQueueUpload(ctx, username, virtPath); err != nil {
 		m.mu.Lock()
+		var (
+			changed bool
+			rec     PersistenceRecord
+			ev      events.TransferPayload
+		)
 		if tr.State == StateQueued && tr.Token == 0 {
 			tr.State = StateErrored
 			tr.Err = err.Error()
 			tr.UpdatedAt = time.Now()
+			rec = tr.persistenceRecord()
+			ev = m.eventPayloadLocked(tr)
+			changed = true
 		}
 		m.mu.Unlock()
-		m.persistState(ctx, tr)
-		m.emitState(tr)
+		if changed {
+			m.persistStateRecord(ctx, rec)
+			m.publishState(ev)
+		}
 	}
 }
 
@@ -160,10 +177,12 @@ func (m *Manager) ResumeDownload(ctx context.Context, id string) error {
 	tr.Err = ""
 	tr.QueuePos = 0
 	tr.UpdatedAt = time.Now()
+	rec := tr.persistenceRecord()
+	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
-	m.persistState(ctx, tr)
-	m.emitState(tr)
+	m.persistStateRecord(ctx, rec)
+	m.publishState(ev)
 	m.dispatchDownloadRequest(ctx, tr)
 	return nil
 }
@@ -239,9 +258,11 @@ func (m *Manager) HandlePlaceInQueueResponse(ctx context.Context, username, virt
 	if tr.State == StateQueued {
 		tr.QueuePos = place
 		tr.UpdatedAt = time.Now()
+		rec := tr.persistenceRecord()
+		ev := m.eventPayloadLocked(tr)
 		m.mu.Unlock()
-		m.persistState(ctx, tr)
-		m.emitState(tr)
+		m.persistStateRecord(ctx, rec)
+		m.publishState(ev)
 		return
 	}
 	m.mu.Unlock()
@@ -295,10 +316,12 @@ func (m *Manager) HandleTransferRequest(ctx context.Context, username, ip string
 	tr.awaitingTimer = time.AfterFunc(timeout, func() {
 		m.handleAwaitingTimeout(tr, token)
 	})
+	rec := tr.persistenceRecord()
+	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
-	m.persistState(ctx, tr)
-	m.emitState(tr)
+	m.persistStateRecord(ctx, rec)
+	m.publishState(ev)
 	return true, ""
 }
 
@@ -324,10 +347,12 @@ func (m *Manager) HandleUploadDenied(ctx context.Context, username, virtPath, re
 		tr.Err = reason
 	}
 	tr.UpdatedAt = time.Now()
+	rec := tr.persistenceRecord()
+	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
-	m.persistState(ctx, tr)
-	m.emitState(tr)
+	m.persistStateRecord(ctx, rec)
+	m.publishState(ev)
 }
 
 // HandleUploadFailed processes a peer UploadFailed message for one of our downloads.
@@ -347,10 +372,12 @@ func (m *Manager) HandleUploadFailed(ctx context.Context, username, virtPath str
 	tr.Err = "upload failed"
 	tr.SpeedBps.Store(0)
 	tr.UpdatedAt = time.Now()
+	rec := tr.persistenceRecord()
+	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
-	m.persistState(ctx, tr)
-	m.emitState(tr)
+	m.persistStateRecord(ctx, rec)
+	m.publishState(ev)
 }
 
 // HandleIncomingFileConn reads the 4-byte FileTransferInit token on an incoming "F" socket
@@ -436,10 +463,12 @@ func (m *Manager) HandleFileDownloadInit(ctx context.Context, username string, t
 	tr.lastTickBytes = offset
 	tr.lastTickAt = time.Now()
 	tr.UpdatedAt = time.Now()
+	rec := tr.persistenceRecord()
+	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
-	m.persistState(ctx, tr)
-	m.emitState(tr)
+	m.persistStateRecord(ctx, rec)
+	m.publishState(ev)
 
 	// Send 8-byte little-endian FileOffset handshake.
 	var offBuf [8]byte
@@ -459,6 +488,11 @@ func (m *Manager) HandleFileDownloadInit(ctx context.Context, username string, t
 
 	if err != nil {
 		m.mu.Lock()
+		var (
+			changed bool
+			rec     PersistenceRecord
+			ev      events.TransferPayload
+		)
 		wasPaused := tr.State == StatePaused
 		if !wasPaused && tr.activeConn == conn {
 			m.cleanupTransferRuntimeLocked(tr)
@@ -470,10 +504,15 @@ func (m *Manager) HandleFileDownloadInit(ctx context.Context, username string, t
 			}
 			tr.SpeedBps.Store(0)
 			tr.UpdatedAt = time.Now()
+			rec = tr.persistenceRecord()
+			ev = m.eventPayloadLocked(tr)
+			changed = true
 		}
 		m.mu.Unlock()
-		m.persistState(ctx, tr)
-		m.emitState(tr)
+		if changed {
+			m.persistStateRecord(ctx, rec)
+			m.publishState(ev)
+		}
 		return err
 	}
 
@@ -561,10 +600,12 @@ func (m *Manager) finalizeDownload(ctx context.Context, tr *Transfer, incPath st
 	tr.Err = ""
 	tr.QueuePos = 0
 	tr.UpdatedAt = time.Now()
+	rec := tr.persistenceRecord()
+	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
-	m.persistState(ctx, tr)
-	m.emitState(tr)
+	m.persistStateRecord(ctx, rec)
+	m.publishState(ev)
 	return nil
 }
 
@@ -580,10 +621,12 @@ func (m *Manager) failDownloadStream(ctx context.Context, tr *Transfer, conn net
 	}
 	tr.SpeedBps.Store(0)
 	tr.UpdatedAt = time.Now()
+	rec := tr.persistenceRecord()
+	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
-	m.persistState(ctx, tr)
-	m.emitState(tr)
+	m.persistStateRecord(ctx, rec)
+	m.publishState(ev)
 }
 
 func (m *Manager) handleAwaitingTimeout(tr *Transfer, token uint32) {
@@ -598,11 +641,13 @@ func (m *Manager) handleAwaitingTimeout(tr *Transfer, token uint32) {
 	tr.SpeedBps.Store(0)
 	tr.UpdatedAt = time.Now()
 	dir := tr.Dir
+	rec := tr.persistenceRecord()
+	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
 	ctx := context.Background()
-	m.persistState(ctx, tr)
-	m.emitState(tr)
+	m.persistStateRecord(ctx, rec)
+	m.publishState(ev)
 
 	if dir == DirUpload {
 		m.scheduleUploads(ctx)
@@ -623,10 +668,12 @@ func (m *Manager) pauseTransferLockedCall(ctx context.Context, tr *Transfer, rea
 	tr.SpeedBps.Store(0)
 	tr.QueuePos = 0
 	tr.UpdatedAt = time.Now()
+	rec := tr.persistenceRecord()
+	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
-	m.persistState(ctx, tr)
-	m.emitState(tr)
+	m.persistStateRecord(ctx, rec)
+	m.publishState(ev)
 
 	if wasUpload {
 		m.scheduleUploads(ctx)
@@ -650,13 +697,8 @@ func (m *Manager) cleanupTransferRuntimeLocked(tr *Transfer) {
 		_ = tr.activeConn.Close()
 		tr.activeConn = nil
 	}
-	if tr.Dir == DirUpload {
-		if active := m.uploadActive[tr.Username]; active != nil {
-			delete(active, tr.VirtPath)
-			if len(active) == 0 {
-				delete(m.uploadActive, tr.Username)
-			}
-		}
+	if tr.Dir == DirUpload && m.uploadActive[tr.Username] == tr {
+		delete(m.uploadActive, tr.Username)
 	}
 }
 

@@ -68,12 +68,10 @@ type folderRecord struct {
 
 // ShareCatalog is an immutable snapshot of all shared files and search bitmaps.
 type ShareCatalog struct {
-	Files        []FileEntry
-	Postings     map[string]*roaring.Bitmap
-	BuddyMask    *roaring.Bitmap
-	Roots        []ShareRoot
-	BrowsePublic      []byte
-	BrowseBuddy       []byte
+	Files             []FileEntry
+	Postings          map[string]*roaring.Bitmap
+	BuddyMask         *roaring.Bitmap
+	Roots             []ShareRoot
 	BrowsePublicFrame []byte
 	BrowseBuddyFrame  []byte
 
@@ -86,6 +84,23 @@ type ShareCatalog struct {
 	numPublicFiles    uint32
 	numBuddyFiles     uint32
 	revealBuddyShares bool
+}
+
+// BrowsePublicZlib returns the zlib-compressed public SharedFileListResponse body.
+func (c *ShareCatalog) BrowsePublicZlib() []byte {
+	return browseBodyFromFrame(c.BrowsePublicFrame)
+}
+
+// BrowseBuddyZlib returns the zlib-compressed buddy SharedFileListResponse body.
+func (c *ShareCatalog) BrowseBuddyZlib() []byte {
+	return browseBodyFromFrame(c.BrowseBuddyFrame)
+}
+
+func browseBodyFromFrame(frame []byte) []byte {
+	if len(frame) < 8 {
+		return nil
+	}
+	return frame[8:]
 }
 
 // Store holds the active ShareCatalog behind an atomic pointer for lock-free reads.
@@ -108,8 +123,6 @@ func emptyCatalog() *ShareCatalog {
 		virtToID:          make(map[string]uint32),
 		lowerVirtToID:     make(map[string]uint32),
 		folders:           make(map[string]folderRecord),
-		BrowsePublic:      browse,
-		BrowseBuddy:       browse,
 		BrowsePublicFrame: frame,
 		BrowseBuddyFrame:  frame,
 	}

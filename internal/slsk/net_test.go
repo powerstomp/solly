@@ -129,18 +129,15 @@ func TestNetManagerServerLoginAndReconnect(t *testing.T) {
 	ms := startMockServer(t, func(c net.Conn, code uint32, payload []byte) {
 		switch code {
 		case CodeLogin:
-			n := logins.Add(1)
+			logins.Add(1)
 			sendServerFrame(c, CodeLogin, packLoginSuccess("hello", netip.MustParseAddr("127.0.0.1")))
-			if n == 1 {
-				// Force disconnect after SetWaitPort to trigger reconnect.
-				go func() {
-					time.Sleep(80 * time.Millisecond)
-					_ = c.Close()
-				}()
-			}
 		case CodeSetWaitPort:
 			port, _ := NewReader(payload).ReadUint32()
 			waitPortCh <- port
+			if logins.Load() == 1 {
+				// Force disconnect deterministically after initial SetWaitPort to trigger reconnect.
+				_ = c.Close()
+			}
 		}
 	})
 
@@ -253,6 +250,7 @@ func TestNetManagerDirectAndIndirectPeerAndFileHandshake(t *testing.T) {
 	var mu sync.Mutex
 	serverConns := make(map[string]net.Conn)
 	peerAddrs := make(map[string]netip.AddrPort)
+	waitPortDone := make(chan string, 8)
 
 	ms := startMockServer(t, func(c net.Conn, code uint32, payload []byte) {
 		r := NewReader(payload)
@@ -266,13 +264,18 @@ func TestNetManagerDirectAndIndirectPeerAndFileHandshake(t *testing.T) {
 
 		case CodeSetWaitPort:
 			port, _ := r.ReadUint32()
+			var owner string
 			mu.Lock()
 			for u, sc := range serverConns {
 				if sc == c {
 					peerAddrs[u] = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port))
+					owner = u
 				}
 			}
 			mu.Unlock()
+			if owner != "" {
+				waitPortDone <- owner
+			}
 
 		case CodeGetPeerAddress:
 			target, _ := r.ReadString()
@@ -378,8 +381,13 @@ func TestNetManagerDirectAndIndirectPeerAndFileHandshake(t *testing.T) {
 
 	<-aliceOnline
 	<-bobOnline
-	// Allow SetWaitPort to reach mockServer.
-	time.Sleep(30 * time.Millisecond)
+	for range 2 {
+		select {
+		case <-waitPortDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timeout waiting for SetWaitPort")
+		}
+	}
 
 	// 1. Direct "P" peer message + pool reuse.
 	if err := alice.SendPeer(t.Context(), "bob", &QueueUpload{FilePath: `music\one.flac`}); err != nil {
@@ -389,14 +397,23 @@ func TestNetManagerDirectAndIndirectPeerAndFileHandshake(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := <-bobGotQueue; got != `alice:music\one.flac` {
-		t.Fatalf("got %q", got)
+	for _, want := range []string{`alice:music\one.flac`, `alice:music\two.flac`} {
+		select {
+		case got := <-bobGotQueue:
+			if got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timeout waiting for bobGotQueue %q", want)
+		}
 	}
-	if got := <-bobGotQueue; got != `alice:music\two.flac` {
-		t.Fatalf("got %q", got)
-	}
-	if place := <-alicePlaceCh; place != 2 {
-		t.Fatalf("got place %d, want 2", place)
+	select {
+	case place := <-alicePlaceCh:
+		if place != 2 {
+			t.Fatalf("got place %d, want 2", place)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for alice PlaceInQueueResponse")
 	}
 
 	// 2. Indirect "P" fallback when Bob's advertised address is unreachable (port 1).
@@ -428,13 +445,22 @@ func TestNetManagerDirectAndIndirectPeerAndFileHandshake(t *testing.T) {
 	}
 	defer func() { _ = carol.Close() }()
 	<-carolOnline
-	time.Sleep(30 * time.Millisecond)
+	select {
+	case <-waitPortDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for carol SetWaitPort")
+	}
 
 	if err := carol.SendPeer(t.Context(), "bob", &QueueUpload{FilePath: `music\indirect.flac`}); err != nil {
 		t.Fatalf("indirect SendPeer failed: %v", err)
 	}
-	if got := <-bobGotQueue; got != `carol:music\indirect.flac` {
-		t.Fatalf("got %q", got)
+	select {
+	case got := <-bobGotQueue:
+		if got != `carol:music\indirect.flac` {
+			t.Fatalf("got %q", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timeout waiting for indirect QueueUpload")
 	}
 
 	// 3. File ("F") handshake (indirect via Carol -> Bob using PierceFireWall + FileTransferInit + FileOffset).
@@ -492,6 +518,7 @@ func TestNetManagerDistribTreeAdoptionAndForwarding(t *testing.T) {
 	parentAP := netip.MustParseAddrPort(parentLn.Addr().String())
 
 	parentDone := make(chan struct{})
+	parentStop := make(chan struct{})
 	go func() {
 		defer close(parentDone)
 		c, err := parentLn.Accept()
@@ -517,7 +544,7 @@ func TestNetManagerDistribTreeAdoptionAndForwarding(t *testing.T) {
 			SearchTerm:     "boards of canada",
 		}).Pack()
 		_ = WriteUint8Frame(c, CodeDistribSearch, bSearch)
-		time.Sleep(200 * time.Millisecond)
+		<-parentStop
 	}()
 
 	onlineCh := make(chan struct{}, 1)
@@ -588,6 +615,7 @@ func TestNetManagerDistribTreeAdoptionAndForwarding(t *testing.T) {
 	if !stats.HasDistribParent || stats.DistribBranchLevel != 2 || stats.DistribBranchRoot != "rootnode" {
 		t.Fatalf("unexpected distrib stats: %+v", stats)
 	}
+	close(parentStop)
 	<-parentDone
 }
 

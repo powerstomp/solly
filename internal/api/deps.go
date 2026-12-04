@@ -139,6 +139,135 @@ func (r ConfigUpdateRequest) ToConfig() config.Config {
 	}
 }
 
+// ConfigPatchRequest partially updates daemon configuration fields (nil fields are preserved).
+type ConfigPatchRequest struct {
+	ServerAddr           *string            `json:"server_addr,omitempty"`
+	Username             *string            `json:"username,omitempty"`
+	Password             *string            `json:"password,omitempty"`
+	ClearPassword        bool               `json:"clear_password,omitempty"`
+	ListenPort           *uint16            `json:"listen_port,omitempty"`
+	HTTPListenAddr       *string            `json:"http_listen_addr,omitempty"`
+	HTTPAuthToken        *string            `json:"http_auth_token,omitempty"`
+	AllowedOrigins       *[]string          `json:"allowed_origins,omitempty"`
+	DataDir              *string            `json:"data_dir,omitempty"`
+	DownloadDir          *string            `json:"download_dir,omitempty"`
+	IncompleteDir        *string            `json:"incomplete_dir,omitempty"`
+	MaxSearchResults     *int               `json:"max_search_results,omitempty"`
+	MinSearchChars       *int               `json:"min_search_chars,omitempty"`
+	SearchEnabled        *bool              `json:"search_enabled,omitempty"`
+	RevealBuddyShares    *bool              `json:"reveal_buddy_shares,omitempty"`
+	UploadSlots          *int               `json:"upload_slots,omitempty"`
+	MaxDownloadSpeedKBps *int               `json:"max_download_speed_kbps,omitempty"`
+	MaxUploadSpeedKBps   *int               `json:"max_upload_speed_kbps,omitempty"`
+	MaxQueueSize         *int               `json:"max_queue_size,omitempty"`
+	MaxUserQueueFiles    *int               `json:"max_user_queue_files,omitempty"`
+	PreferBuddies        *bool              `json:"prefer_buddies,omitempty"`
+	BuddiesNoLimits      *bool              `json:"buddies_no_limits,omitempty"`
+	UsernameSubfolders   *bool              `json:"username_subfolders,omitempty"`
+	RescanOnStartup      *bool              `json:"rescan_on_startup,omitempty"`
+	AutoConnect          *bool              `json:"auto_connect,omitempty"`
+	AutoJoinRooms        *[]string          `json:"auto_join_rooms,omitempty"`
+	UserInfoDescription  *string            `json:"user_info_description,omitempty"`
+	UserInfoPicture      *string            `json:"user_info_picture,omitempty"`
+	ShareFilters         *[]string          `json:"share_filters,omitempty"`
+	Shares               *[]config.ShareDir `json:"shares,omitempty"`
+}
+
+// ApplyTo merges non-nil fields from p onto a copy of cfg.
+func (p ConfigPatchRequest) ApplyTo(cfg config.Config) config.Config {
+	next := cfg.Clone()
+	if p.ServerAddr != nil {
+		next.ServerAddr = *p.ServerAddr
+	}
+	if p.Username != nil {
+		next.Username = *p.Username
+	}
+	if p.ClearPassword {
+		next.Password = ""
+	} else if p.Password != nil && *p.Password != "" {
+		next.Password = *p.Password
+	}
+	if p.ListenPort != nil {
+		next.ListenPort = *p.ListenPort
+	}
+	if p.HTTPListenAddr != nil {
+		next.HTTPListenAddr = *p.HTTPListenAddr
+	}
+	if p.HTTPAuthToken != nil {
+		next.HTTPAuthToken = *p.HTTPAuthToken
+	}
+	if p.AllowedOrigins != nil {
+		next.AllowedOrigins = *p.AllowedOrigins
+	}
+	if p.DataDir != nil {
+		next.DataDir = *p.DataDir
+	}
+	if p.DownloadDir != nil {
+		next.DownloadDir = *p.DownloadDir
+	}
+	if p.IncompleteDir != nil {
+		next.IncompleteDir = *p.IncompleteDir
+	}
+	if p.MaxSearchResults != nil {
+		next.MaxSearchResults = *p.MaxSearchResults
+	}
+	if p.MinSearchChars != nil {
+		next.MinSearchChars = *p.MinSearchChars
+	}
+	if p.SearchEnabled != nil {
+		next.SearchEnabled = *p.SearchEnabled
+	}
+	if p.RevealBuddyShares != nil {
+		next.RevealBuddyShares = *p.RevealBuddyShares
+	}
+	if p.UploadSlots != nil {
+		next.UploadSlots = *p.UploadSlots
+	}
+	if p.MaxDownloadSpeedKBps != nil {
+		next.MaxDownloadSpeedKBps = *p.MaxDownloadSpeedKBps
+	}
+	if p.MaxUploadSpeedKBps != nil {
+		next.MaxUploadSpeedKBps = *p.MaxUploadSpeedKBps
+	}
+	if p.MaxQueueSize != nil {
+		next.MaxQueueSize = *p.MaxQueueSize
+	}
+	if p.MaxUserQueueFiles != nil {
+		next.MaxUserQueueFiles = *p.MaxUserQueueFiles
+	}
+	if p.PreferBuddies != nil {
+		next.PreferBuddies = *p.PreferBuddies
+	}
+	if p.BuddiesNoLimits != nil {
+		next.BuddiesNoLimits = *p.BuddiesNoLimits
+	}
+	if p.UsernameSubfolders != nil {
+		next.UsernameSubfolders = *p.UsernameSubfolders
+	}
+	if p.RescanOnStartup != nil {
+		next.RescanOnStartup = *p.RescanOnStartup
+	}
+	if p.AutoConnect != nil {
+		next.AutoConnect = *p.AutoConnect
+	}
+	if p.AutoJoinRooms != nil {
+		next.AutoJoinRooms = *p.AutoJoinRooms
+	}
+	if p.UserInfoDescription != nil {
+		next.UserInfoDescription = *p.UserInfoDescription
+	}
+	if p.UserInfoPicture != nil {
+		next.UserInfoPicture = *p.UserInfoPicture
+	}
+	if p.ShareFilters != nil {
+		next.ShareFilters = *p.ShareFilters
+	}
+	if p.Shares != nil {
+		next.Shares = *p.Shares
+	}
+	return next.Clone()
+}
+
 // SharesSummary summarizes the local share catalog.
 type SharesSummary struct {
 	Roots      []config.ShareDir `json:"roots"`
@@ -263,6 +392,15 @@ type BrowseTreeDTO struct {
 	Folders   []BrowseFolderDTO `json:"folders"`
 }
 
+// BrowseChildrenDTO represents immediate child folders and files under a remote directory path.
+type BrowseChildrenDTO struct {
+	Username   string          `json:"username"`
+	FetchedAt  time.Time       `json:"fetched_at"`
+	Path       string          `json:"path"`
+	Subfolders []string        `json:"subfolders"`
+	Files      []RemoteFileDTO `json:"files"`
+}
+
 // BrowseUpdatedEvent is emitted over SSE when a peer's browse tree updates.
 type BrowseUpdatedEvent struct {
 	Username    string `json:"username"`
@@ -335,6 +473,7 @@ type ConnectionService interface {
 type ConfigService interface {
 	Get(ctx context.Context) (config.Config, error)
 	Update(ctx context.Context, req ConfigUpdateRequest) (config.Config, error)
+	Patch(ctx context.Context, req ConfigPatchRequest) (config.Config, error)
 }
 
 // ShareService inspects and rescans local shared folders.
@@ -363,6 +502,7 @@ type SearchService interface {
 // BrowseService retrieves remote users' shared trees and triggers folder downloads.
 type BrowseService interface {
 	GetTree(ctx context.Context, username string, pathFilter string, refresh bool) (BrowseTreeDTO, error)
+	GetChildren(ctx context.Context, username string, parentPath string, refresh bool) (BrowseChildrenDTO, error)
 	RefreshTree(ctx context.Context, username string) error
 	DownloadFolder(ctx context.Context, username string, req DownloadFolderRequest) ([]transfers.Snapshot, error)
 }

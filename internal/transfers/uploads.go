@@ -8,6 +8,8 @@ import (
 	"net"
 	"os"
 	"time"
+
+	"github.com/powerstomp/sovlseek/internal/events"
 )
 
 // UploadQueueStats returns live upload slot availability and queued upload count.
@@ -65,17 +67,13 @@ func (m *Manager) validateUploadRequest(username, virtPath string) (allowed bool
 		m.mu.RUnlock()
 		return false, ReasonPendingShutdown, "", 0
 	}
-	if active := m.uploadActive[username]; active != nil {
-		if _, exists := active[virtPath]; exists {
-			m.mu.RUnlock()
-			return false, ReasonQueued, "", 0
-		}
+	if active := m.uploadActive[username]; active != nil && active.VirtPath == virtPath {
+		m.mu.RUnlock()
+		return false, ReasonQueued, "", 0
 	}
-	if queued := m.uploadQueued[username]; queued != nil {
-		if _, exists := queued[virtPath]; exists {
-			m.mu.RUnlock()
-			return false, ReasonQueued, "", 0
-		}
+	if existing, exists := m.byKey[Key{Dir: DirUpload, Username: username, VirtPath: virtPath}]; exists && (existing.State == StateQueued || existing.State == StateTransferring) {
+		m.mu.RUnlock()
+		return false, ReasonQueued, "", 0
 	}
 	shares := m.deps.Shares
 	cfg := m.cfg
@@ -106,23 +104,24 @@ func (m *Manager) validateUploadRequest(username, virtPath string) (allowed bool
 
 	if !cfg.FriendsNoLimits || !isBuddy {
 		m.mu.RLock()
-		queuedMap := m.uploadQueued[username]
-		if cfg.QueueFileLimit > 0 && len(queuedMap) >= cfg.QueueFileLimit {
-			m.mu.RUnlock()
-			return false, ReasonTooManyFiles, "", 0
-		}
-		if cfg.QueueSizeLimitMB > 0 {
-			var totalBytes uint64
-			for _, q := range queuedMap {
+		var queuedCount int
+		var totalBytes uint64
+		for _, q := range m.uploadQueue {
+			if q.Username == username {
+				queuedCount++
 				totalBytes += q.Size
-			}
-			limitBytes := uint64(cfg.QueueSizeLimitMB) * 1024 * 1024
-			if totalBytes+actualSize > limitBytes {
-				m.mu.RUnlock()
-				return false, ReasonTooManyMegabytes, "", 0
 			}
 		}
 		m.mu.RUnlock()
+		if cfg.QueueFileLimit > 0 && queuedCount >= cfg.QueueFileLimit {
+			return false, ReasonTooManyFiles, "", 0
+		}
+		if cfg.QueueSizeLimitMB > 0 {
+			limitBytes := uint64(cfg.QueueSizeLimitMB) * 1024 * 1024
+			if totalBytes+actualSize > limitBytes {
+				return false, ReasonTooManyMegabytes, "", 0
+			}
+		}
 	}
 
 	return true, "", resolvedPath, actualSize
@@ -163,25 +162,17 @@ func (m *Manager) enqueueUpload(ctx context.Context, username, virtPath, realPat
 	}
 
 	m.uploadQueue = append(m.uploadQueue, tr)
-	if m.uploadQueued[username] == nil {
-		m.uploadQueued[username] = make(map[string]*Transfer)
-	}
-	m.uploadQueued[username][virtPath] = tr
+	rec := tr.persistenceRecord()
+	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
-	m.persistUpsert(ctx, tr)
-	m.emitState(tr)
+	m.persistUpsertRecord(ctx, rec)
+	m.publishState(ev)
 }
 
 func (m *Manager) dequeueUploadLocked(tr *Transfer) {
 	if tr.Dir != DirUpload {
 		return
-	}
-	if q := m.uploadQueued[tr.Username]; q != nil {
-		delete(q, tr.VirtPath)
-		if len(q) == 0 {
-			delete(m.uploadQueued, tr.Username)
-		}
 	}
 	for i, item := range m.uploadQueue {
 		if item == tr {
@@ -200,12 +191,12 @@ func (m *Manager) HandlePlaceInQueueRequest(ctx context.Context, username, virtP
 		return
 	}
 	place := m.computeQueuePositionLocked(tr)
-	tr.QueuePos = place
 	tr.UpdatedAt = time.Now()
+	ev := m.eventPayloadLocked(tr)
 	sender := m.deps.Sender
 	m.mu.Unlock()
 
-	m.emitState(tr)
+	m.publishState(ev)
 	if sender != nil && place > 0 {
 		_ = sender.SendPlaceInQueueResponse(ctx, username, virtPath, place)
 	}
@@ -318,9 +309,11 @@ func (m *Manager) scheduleUploads(ctx context.Context) {
 			cand.State = StatePaused
 			cand.Err = "offline"
 			cand.UpdatedAt = time.Now()
+			rec := cand.persistenceRecord()
+			ev := m.eventPayloadLocked(cand)
 			m.mu.Unlock()
-			m.persistState(ctx, cand)
-			m.emitState(cand)
+			m.persistStateRecord(ctx, rec)
+			m.publishState(ev)
 			continue
 		}
 
@@ -372,10 +365,7 @@ func (m *Manager) scheduleUploads(ctx context.Context) {
 		cand.State = StateQueued
 		cand.UpdatedAt = time.Now()
 		m.byToken[peerTokenKey{dir: DirUpload, username: username, token: token}] = cand
-		if m.uploadActive[username] == nil {
-			m.uploadActive[username] = make(map[string]*Transfer)
-		}
-		m.uploadActive[username][virtPath] = cand
+		m.uploadActive[username] = cand
 		if cand.awaitingTimer != nil {
 			cand.awaitingTimer.Stop()
 		}
@@ -383,23 +373,35 @@ func (m *Manager) scheduleUploads(ctx context.Context) {
 			m.handleAwaitingTimeout(cand, token)
 		})
 		sender := m.deps.Sender
+		rec := cand.persistenceRecord()
+		ev := m.eventPayloadLocked(cand)
 		m.mu.Unlock()
 
-		m.persistState(ctx, cand)
-		m.emitState(cand)
+		m.persistStateRecord(ctx, rec)
+		m.publishState(ev)
 
 		if sender != nil {
 			if err := sender.SendTransferRequest(ctx, username, DirUpload, token, virtPath, actualSize); err != nil {
 				m.mu.Lock()
+				var (
+					changed bool
+					errRec  PersistenceRecord
+					errEv   events.TransferPayload
+				)
 				if cand.Token == token && cand.State == StateQueued && cand.activeConn == nil {
 					m.cleanupTransferRuntimeLocked(cand)
 					cand.State = StateErrored
 					cand.Err = err.Error()
 					cand.UpdatedAt = time.Now()
+					errRec = cand.persistenceRecord()
+					errEv = m.eventPayloadLocked(cand)
+					changed = true
 				}
 				m.mu.Unlock()
-				m.persistState(ctx, cand)
-				m.emitState(cand)
+				if changed {
+					m.persistStateRecord(ctx, errRec)
+					m.publishState(errEv)
+				}
 				continue
 			}
 		}
@@ -416,10 +418,12 @@ func (m *Manager) failQueuedUpload(ctx context.Context, tr *Transfer, reason str
 	sender := m.deps.Sender
 	username := tr.Username
 	virtPath := tr.VirtPath
+	rec := tr.persistenceRecord()
+	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
-	m.persistState(ctx, tr)
-	m.emitState(tr)
+	m.persistStateRecord(ctx, rec)
+	m.publishState(ev)
 	if notifyPeer && sender != nil {
 		_ = sender.SendUploadDenied(ctx, username, virtPath, reason)
 	}
@@ -450,10 +454,12 @@ func (m *Manager) HandleTransferResponse(ctx context.Context, username string, t
 		}
 		tr.SpeedBps.Store(0)
 		tr.UpdatedAt = time.Now()
+		rec := tr.persistenceRecord()
+		ev := m.eventPayloadLocked(tr)
 		m.mu.Unlock()
 
-		m.persistState(ctx, tr)
-		m.emitState(tr)
+		m.persistStateRecord(ctx, rec)
+		m.publishState(ev)
 		m.scheduleUploads(ctx)
 		return
 	}
@@ -464,9 +470,11 @@ func (m *Manager) HandleTransferResponse(ctx context.Context, username string, t
 		tr.State = StateErrored
 		tr.Err = "no file dialer configured"
 		tr.UpdatedAt = time.Now()
+		rec := tr.persistenceRecord()
+		ev := m.eventPayloadLocked(tr)
 		m.mu.Unlock()
-		m.persistState(ctx, tr)
-		m.emitState(tr)
+		m.persistStateRecord(ctx, rec)
+		m.publishState(ev)
 		m.scheduleUploads(ctx)
 		return
 	}
@@ -480,10 +488,12 @@ func (m *Manager) HandleTransferResponse(ctx context.Context, username string, t
 	tr.UpdatedAt = time.Now()
 	localPath := tr.LocalPath
 	fileSize := tr.Size
+	rec := tr.persistenceRecord()
+	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
-	m.persistState(ctx, tr)
-	m.emitState(tr)
+	m.persistStateRecord(ctx, rec)
+	m.publishState(ev)
 
 	m.runWG.Go(func() {
 		m.runUploadStream(ulCtx, tr, token, username, localPath, fileSize, dialer)
@@ -597,11 +607,13 @@ func (m *Manager) runUploadStream(ctx context.Context, tr *Transfer, token uint3
 	tr.Err = ""
 	tr.UpdatedAt = time.Now()
 	sender := m.deps.Sender
+	rec := tr.persistenceRecord()
+	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
 	bg := context.Background()
-	m.persistState(bg, tr)
-	m.emitState(tr)
+	m.persistStateRecord(bg, rec)
+	m.publishState(ev)
 	if sender != nil && avgSpeed > 0 {
 		_ = sender.SendUploadSpeed(bg, avgSpeed)
 	}
@@ -631,11 +643,13 @@ func (m *Manager) finishUploadError(tr *Transfer, conn net.Conn, errMsg string, 
 		tr.SpeedBps.Store(0)
 		tr.UpdatedAt = time.Now()
 	}
+	rec := tr.persistenceRecord()
+	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
 	bg := context.Background()
-	m.persistState(bg, tr)
-	m.emitState(tr)
+	m.persistStateRecord(bg, rec)
+	m.publishState(ev)
 
 	if notifyFailed && !wasPaused && !shuttingDown && sender != nil {
 		_ = sender.SendUploadFailed(bg, username, virtPath)
@@ -684,14 +698,12 @@ func (m *Manager) RetryUpload(ctx context.Context, id string) error {
 	tr.SpeedBps.Store(0)
 	tr.UpdatedAt = time.Now()
 	m.uploadQueue = append(m.uploadQueue, tr)
-	if m.uploadQueued[tr.Username] == nil {
-		m.uploadQueued[tr.Username] = make(map[string]*Transfer)
-	}
-	m.uploadQueued[tr.Username][tr.VirtPath] = tr
+	rec := tr.persistenceRecord()
+	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
-	m.persistState(ctx, tr)
-	m.emitState(tr)
+	m.persistStateRecord(ctx, rec)
+	m.publishState(ev)
 	m.scheduleUploads(ctx)
 	return nil
 }
@@ -778,10 +790,12 @@ func (m *Manager) BanUser(ctx context.Context, username string) {
 		tr.SpeedBps.Store(0)
 		tr.UpdatedAt = time.Now()
 		virtPath := tr.VirtPath
+		rec := tr.persistenceRecord()
+		ev := m.eventPayloadLocked(tr)
 		m.mu.Unlock()
 
-		m.persistState(ctx, tr)
-		m.emitState(tr)
+		m.persistStateRecord(ctx, rec)
+		m.publishState(ev)
 		if wasQueued && sender != nil {
 			_ = sender.SendUploadDenied(ctx, username, virtPath, ReasonBanned)
 		}

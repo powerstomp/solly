@@ -2,12 +2,14 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"runtime"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 )
 
@@ -550,5 +552,71 @@ func TestSubmitResultCancellationAndBatchReplayRaceFree(t *testing.T) {
 	})
 	if err != nil || id <= 0 {
 		t.Fatalf("InsertChatMessage after cancellations failed: id=%d err=%v", id, err)
+	}
+}
+
+func TestSchemaMigrationsAndUpgrades(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "migrate.db")
+
+	// Simulate a legacy unversioned database (user_version=0) with existing tables and data.
+	legacy, err := sql.Open("sqlite", buildDSN(dbPath, true, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	initSQL, err := migrationsFS.ReadFile("migrations/0001_init.sql")
+	if err != nil {
+		_ = legacy.Close()
+		t.Fatal(err)
+	}
+	if _, err := legacy.ExecContext(ctx, string(initSQL)); err != nil {
+		_ = legacy.Close()
+		t.Fatal(err)
+	}
+	if _, err := legacy.ExecContext(ctx, `INSERT INTO search_history(query, last_used_at) VALUES('boards of canada', 1234)`); err != nil {
+		_ = legacy.Close()
+		t.Fatal(err)
+	}
+	_ = legacy.Close()
+
+	// Opening via store.Open must upgrade user_version to 1 while preserving existing rows.
+	db, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open legacy DB failed: %v", err)
+	}
+	ver, err := db.SchemaVersion(ctx)
+	if err != nil || ver != 1 {
+		_ = db.Close()
+		t.Fatalf("SchemaVersion = (%d, %v), want (1, nil)", ver, err)
+	}
+	history, err := db.ListSearchHistory(ctx, 10)
+	if err != nil || len(history) != 1 || history[0].Query != "boards of canada" {
+		_ = db.Close()
+		t.Fatalf("legacy search_history lost: %+v err=%v", history, err)
+	}
+
+	// Simulate applying a v2 migration on top of v1.
+	fsys := fstest.MapFS{
+		"migrations/0001_init.sql":     {Data: initSQL},
+		"migrations/0002_add_note.sql": {Data: []byte(`ALTER TABLE search_history ADD COLUMN tag TEXT NOT NULL DEFAULT '';`)},
+	}
+	if err := applyMigrationsFromFS(ctx, db.writer, fsys, "migrations"); err != nil {
+		_ = db.Close()
+		t.Fatalf("applyMigrationsFromFS v2 failed: %v", err)
+	}
+	if err := applyMigrationsFromFS(ctx, db.writer, fsys, "migrations"); err != nil {
+		_ = db.Close()
+		t.Fatalf("idempotent re-apply v2 failed: %v", err)
+	}
+	ver, err = db.SchemaVersion(ctx)
+	if err != nil || ver != 2 {
+		_ = db.Close()
+		t.Fatalf("SchemaVersion after v2 = (%d, %v), want (2, nil)", ver, err)
+	}
+
+	// Opening with an older binary (only v1 known) against a v2 DB must fail safely.
+	_ = db.Close()
+	if _, err := Open(ctx, dbPath); err == nil {
+		t.Fatal("expected Open to fail when DB schema version is newer than binary")
 	}
 }

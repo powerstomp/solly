@@ -271,6 +271,7 @@ type NetManager struct {
 	secondaryPeers      map[*peerConn]struct{}
 	inflightDials       map[string]*inflightPeerDial
 	pendingIndirect     map[uint32]*indirectWaiter
+	latePeerTokens      map[uint32]latePeerToken
 	allowedBrowse       map[string]time.Time
 	allowedUserInfo     map[string]time.Time
 	allowedFolders      map[string]time.Time
@@ -303,6 +304,7 @@ func NewNetManager(cfg Config, handlers Handlers) *NetManager {
 		secondaryPeers:      make(map[*peerConn]struct{}),
 		inflightDials:       make(map[string]*inflightPeerDial),
 		pendingIndirect:     make(map[uint32]*indirectWaiter),
+		latePeerTokens:      make(map[uint32]latePeerToken),
 		allowedBrowse:       make(map[string]time.Time),
 		allowedUserInfo:     make(map[string]time.Time),
 		allowedFolders:      make(map[string]time.Time),

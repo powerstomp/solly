@@ -96,38 +96,6 @@ func TestBrokerDropSemantics(t *testing.T) {
 	}
 }
 
-func TestBrokerCoalescing(t *testing.T) {
-	b := NewBroker()
-	defer b.Close()
-
-	ch, unsub := b.Subscribe(8)
-	defer unsub()
-
-	b.Coalesce(TypeSearchUpdated, "s1", SearchUpdatedPayload{SearchID: "s1", HitCount: 1})
-	b.Coalesce(TypeSearchUpdated, "s2", SearchUpdatedPayload{SearchID: "s2", HitCount: 5})
-	b.Coalesce(TypeSearchUpdated, "s1", SearchUpdatedPayload{SearchID: "s1", HitCount: 12})
-
-	if got := b.CoalescedCount(); got != 1 {
-		t.Fatalf("CoalescedCount() = %d, want 1", got)
-	}
-
-	flushed := b.Flush()
-	if flushed != 2 {
-		t.Fatalf("Flush() = %d, want 2", flushed)
-	}
-
-	ev1 := <-ch
-	ev2 := <-ch
-	p1 := ev1.Payload.(SearchUpdatedPayload)
-	p2 := ev2.Payload.(SearchUpdatedPayload)
-	if p1.SearchID != "s1" || p1.HitCount != 12 {
-		t.Fatalf("unexpected first flushed payload: %+v", p1)
-	}
-	if p2.SearchID != "s2" || p2.HitCount != 5 {
-		t.Fatalf("unexpected second flushed payload: %+v", p2)
-	}
-}
-
 func TestBrokerSubscribeContextAndClose(t *testing.T) {
 	b := NewBroker()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -177,10 +145,6 @@ func TestBrokerConcurrentPublishAndUnsubscribe(t *testing.T) {
 					DropPolicy: DropOldest,
 				})
 				b.Publish(TypeTransfersTick, worker*100+j)
-				b.Coalesce(TypeSearchUpdated, "shared", worker*100+j)
-				if j%5 == 0 {
-					b.Flush()
-				}
 				select {
 				case <-ch:
 				default:

@@ -290,22 +290,22 @@ func TestScannerCacheHitMissAndBrowseAndResolve(t *testing.T) {
 	verifyFolderContentsBlob(t, packedFC, 42, `Music\Miles Davis`, 2)
 
 	// Verify BrowsePublic and BrowseBuddy zlib payloads.
-	pubCount, privCount := verifyBrowseBlob(t, cat1.BrowsePublic)
+	pubBody := cat1.BrowsePublicZlib()
+	pubCount, privCount := verifyBrowseBlob(t, pubBody)
 	if pubCount != 3 || privCount != 2 {
 		t.Fatalf("BrowsePublic folders = (%d, %d), want (3, 2)", pubCount, privCount)
 	}
-	budPubCount, budPrivCount := verifyBrowseBlob(t, cat1.BrowseBuddy)
+	budBody := cat1.BrowseBuddyZlib()
+	budPubCount, budPrivCount := verifyBrowseBlob(t, budBody)
 	if budPubCount != 5 || budPrivCount != 0 {
 		t.Fatalf("BrowseBuddy folders = (%d, %d), want (5, 0)", budPubCount, budPrivCount)
 	}
-	if len(cat1.BrowsePublicFrame) != 8+len(cat1.BrowsePublic) ||
-		binary.LittleEndian.Uint32(cat1.BrowsePublicFrame[4:8]) != 5 ||
-		!bytes.Equal(cat1.BrowsePublicFrame[8:], cat1.BrowsePublic) {
+	if len(cat1.BrowsePublicFrame) != 8+len(pubBody) ||
+		binary.LittleEndian.Uint32(cat1.BrowsePublicFrame[4:8]) != 5 {
 		t.Fatal("BrowsePublicFrame header/payload mismatch")
 	}
-	if len(cat1.BrowseBuddyFrame) != 8+len(cat1.BrowseBuddy) ||
-		binary.LittleEndian.Uint32(cat1.BrowseBuddyFrame[4:8]) != 5 ||
-		!bytes.Equal(cat1.BrowseBuddyFrame[8:], cat1.BrowseBuddy) {
+	if len(cat1.BrowseBuddyFrame) != 8+len(budBody) ||
+		binary.LittleEndian.Uint32(cat1.BrowseBuddyFrame[4:8]) != 5 {
 		t.Fatal("BrowseBuddyFrame header/payload mismatch")
 	}
 

@@ -105,13 +105,14 @@ type connService struct {
 func (s connService) Status(_ context.Context) api.StatusSnapshot {
 	cfg := s.d.snapshotConfig()
 	s.d.netMu.Lock()
-	st := s.d.netState
 	errText := s.d.netErr
 	nm := s.d.netMgr
 	s.d.netMu.Unlock()
 
+	st := slsk.StateDisconnected
 	var lp uint16
 	if nm != nil {
+		st = nm.State()
 		lp = nm.ListenPort()
 	}
 	return api.StatusSnapshot{
@@ -150,6 +151,19 @@ func (s configService) Update(ctx context.Context, req api.ConfigUpdateRequest) 
 	if !req.ClearPassword && next.Password == "" {
 		next.Password = prev.Password
 	}
+	return s.apply(ctx, prev, next)
+}
+
+func (s configService) Patch(ctx context.Context, req api.ConfigPatchRequest) (config.Config, error) {
+	s.d.cfgMu.RLock()
+	prev := s.d.cfg.Clone()
+	s.d.cfgMu.RUnlock()
+
+	next := req.ApplyTo(prev)
+	return s.apply(ctx, prev, next)
+}
+
+func (s configService) apply(ctx context.Context, prev, next config.Config) (config.Config, error) {
 	next.Normalize()
 	if err := next.Validate(); err != nil {
 		return config.Config{}, fmt.Errorf("%w: %w", api.ErrInvalidInput, err)
@@ -171,7 +185,20 @@ func (s configService) Update(ctx context.Context, req api.ConfigUpdateRequest) 
 			_ = s.d.rescanShares(context.Background(), false)
 		})
 	}
-	_ = ctx
+
+	netChanged := prev.Username != next.Username ||
+		prev.Password != next.Password ||
+		prev.ServerAddr != next.ServerAddr ||
+		prev.ListenPort != next.ListenPort
+	if netChanged && s.d.currentNet() != nil {
+		_ = s.d.disconnectNet()
+		if !next.NeedSetup() {
+			if err := s.d.connectNet(ctx); err != nil {
+				s.d.log.Warn("reconnect after config update failed", "err", err)
+			}
+		}
+	}
+
 	return next, nil
 }
 
@@ -484,13 +511,13 @@ type browseService struct {
 	d *daemon
 }
 
-func (s browseService) GetTree(ctx context.Context, username, pathFilter string, refresh bool) (api.BrowseTreeDTO, error) {
+func (s browseService) ensureTree(ctx context.Context, username string, refresh bool) (*browse.Tree, error) {
 	tree, ok := s.d.browseMgr.Get(username)
 	if !ok || refresh {
 		nm := s.d.currentNet()
 		if nm == nil {
 			if !ok {
-				return api.BrowseTreeDTO{}, fmt.Errorf("%w: not connected", api.ErrUnavailable)
+				return nil, fmt.Errorf("%w: not connected", api.ErrUnavailable)
 			}
 		} else {
 			ch := make(chan *browse.Tree, 1)
@@ -501,7 +528,7 @@ func (s browseService) GetTree(ctx context.Context, username, pathFilter string,
 
 			if err := nm.SendPeer(ctx, username, &slsk.SharedFileListRequest{}); err != nil {
 				if !ok {
-					return api.BrowseTreeDTO{}, err
+					return nil, err
 				}
 			} else {
 				waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -512,14 +539,39 @@ func (s browseService) GetTree(ctx context.Context, username, pathFilter string,
 					ok = true
 				case <-waitCtx.Done():
 					if !ok {
-						return api.BrowseTreeDTO{}, waitCtx.Err()
+						return nil, waitCtx.Err()
 					}
 				}
 			}
 		}
 	}
 	if !ok || tree == nil {
-		return api.BrowseTreeDTO{}, api.ErrNotFound
+		return nil, api.ErrNotFound
+	}
+	return tree, nil
+}
+
+func toRemoteFileDTOs(files []browse.RemoteFile) []api.RemoteFileDTO {
+	out := make([]api.RemoteFileDTO, len(files))
+	for i, rf := range files {
+		out[i] = api.RemoteFileDTO{
+			Name:       rf.Name,
+			Ext:        rf.Ext,
+			Size:       rf.Size,
+			Duration:   rf.Duration,
+			Bitrate:    rf.Bitrate,
+			SampleRate: rf.SampleRate,
+			BitDepth:   rf.BitDepth,
+			IsVBR:      rf.IsVBR,
+		}
+	}
+	return out
+}
+
+func (s browseService) GetTree(ctx context.Context, username, pathFilter string, refresh bool) (api.BrowseTreeDTO, error) {
+	tree, err := s.ensureTree(ctx, username, refresh)
+	if err != nil {
+		return api.BrowseTreeDTO{}, err
 	}
 
 	var folders []browse.Folder
@@ -530,29 +582,31 @@ func (s browseService) GetTree(ctx context.Context, username, pathFilter string,
 	}
 	dtoFolders := make([]api.BrowseFolderDTO, len(folders))
 	for i, f := range folders {
-		files := make([]api.RemoteFileDTO, len(f.Files))
-		for j, rf := range f.Files {
-			files[j] = api.RemoteFileDTO{
-				Name:       rf.Name,
-				Ext:        rf.Ext,
-				Size:       rf.Size,
-				Duration:   rf.Duration,
-				Bitrate:    rf.Bitrate,
-				SampleRate: rf.SampleRate,
-				BitDepth:   rf.BitDepth,
-				IsVBR:      rf.IsVBR,
-			}
-		}
 		dtoFolders[i] = api.BrowseFolderDTO{
 			Path:      f.Path,
 			IsPrivate: f.IsPrivate,
-			Files:     files,
+			Files:     toRemoteFileDTOs(f.Files),
 		}
 	}
 	return api.BrowseTreeDTO{
 		Username:  tree.Username,
 		FetchedAt: tree.FetchedAt,
 		Folders:   dtoFolders,
+	}, nil
+}
+
+func (s browseService) GetChildren(ctx context.Context, username, parentPath string, refresh bool) (api.BrowseChildrenDTO, error) {
+	tree, err := s.ensureTree(ctx, username, refresh)
+	if err != nil {
+		return api.BrowseChildrenDTO{}, err
+	}
+	subfolders, files := tree.DirectChildren(parentPath)
+	return api.BrowseChildrenDTO{
+		Username:   tree.Username,
+		FetchedAt:  tree.FetchedAt,
+		Path:       parentPath,
+		Subfolders: subfolders,
+		Files:      toRemoteFileDTOs(files),
 	}, nil
 }
 
@@ -949,7 +1003,7 @@ func (s peerService) enrichPeer(rec store.PeerRecord) api.PeerDTO {
 		IsBanned:  rec.IsBanned,
 		IsIgnored: rec.IsIgnored,
 		Note:      rec.Note,
-		Online:    s.d.policy.IsOnline(rec.Username),
+		Online:    s.d.isPeerOnline(rec.Username),
 		UpdatedAt: rec.UpdatedAt,
 	}
 

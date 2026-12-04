@@ -35,7 +35,8 @@ const (
 type searchReplyTask struct {
 	nm       *slsk.NetManager
 	username string
-	resp     *slsk.FileSearchResponse
+	token    uint32
+	query    string
 }
 
 type searchEvalConfig struct {
@@ -66,11 +67,9 @@ type daemon struct {
 	sharesScanning bool
 	lastScanAt     *time.Time
 
-	netMu         sync.Mutex
-	netMgr        *slsk.NetManager
-	netState      slsk.ConnState
-	netErr        string
-	myUploadSpeed atomic.Uint32
+	netMu  sync.Mutex
+	netMgr *slsk.NetManager
+	netErr string
 
 	excludedMu      sync.RWMutex
 	excludedPhrases []string
@@ -85,14 +84,14 @@ type daemon struct {
 	userInfoWaiters map[string][]chan *slsk.UserInfoResponse
 	browseWaiters   map[string][]chan *browse.Tree
 
-	shuttingDown  atomic.Bool
-	searchReplyCh chan searchReplyTask
-	wishlistMu    sync.Mutex
+	shuttingDown   atomic.Bool
+	searchReplyCh  chan searchReplyTask
+	wishlistMu     sync.Mutex
 	wishlistCancel context.CancelFunc
 	wishlistLastID string
-	bgCtx         context.Context
-	bgCancel      context.CancelFunc
-	bgWG          sync.WaitGroup
+	bgCtx          context.Context
+	bgCancel       context.CancelFunc
+	bgWG           sync.WaitGroup
 }
 
 func newDaemon(ctx context.Context, logger *slog.Logger, cfgPath string, cfg config.Config) (*daemon, error) {
@@ -139,7 +138,6 @@ func newDaemon(ctx context.Context, logger *slog.Logger, cfgPath string, cfg con
 		scanner:         scanner,
 		browseMgr:       browseMgr,
 		policy:          policy,
-		netState:        slsk.StateDisconnected,
 		joinedRooms:     make(map[string]struct{}),
 		userStats:       make(map[string]slsk.UserStats),
 		userInfo:        make(map[string]*slsk.UserInfoResponse),
@@ -158,7 +156,7 @@ func newDaemon(ctx context.Context, logger *slog.Logger, cfgPath string, cfg con
 			Sender: transferNetAdapter{d: d},
 			Dialer: transferNetAdapter{d: d},
 			Shares: shareResolverAdapter{shares: sharesStore},
-			Policy: policy,
+			Policy: transferPolicyAdapter{d: d},
 			Store:  transferStoreAdapter{db: db},
 		}),
 	)
@@ -279,6 +277,27 @@ func (d *daemon) readSearchEvalConfig() searchEvalConfig {
 	}
 }
 
+func (d *daemon) isPeerOnline(username string) bool {
+	d.userMetaMu.RLock()
+	st, ok := d.userStats[username]
+	d.userMetaMu.RUnlock()
+	if !ok || !st.HasStatus {
+		return true
+	}
+	return st.Status != slsk.StatusOffline
+}
+
+func (d *daemon) selfUploadSpeed() uint32 {
+	username := d.snapshotConfig().Username
+	if username == "" {
+		return 0
+	}
+	d.userMetaMu.RLock()
+	speed := d.userStats[username].UploadSpeed
+	d.userMetaMu.RUnlock()
+	return speed
+}
+
 func (d *daemon) runSearchReplyWorker(ctx context.Context) {
 	for {
 		select {
@@ -288,8 +307,46 @@ func (d *daemon) runSearchReplyWorker(ctx context.Context) {
 			if d.shuttingDown.Load() || task.nm == nil {
 				continue
 			}
+			cfg := d.readSearchEvalConfig()
+			if !cfg.enabled {
+				continue
+			}
+			tier := d.policy.TierFor(task.username)
+			if tier == shares.PermBanned {
+				continue
+			}
+			cat := d.sharesStore.Current()
+			if cat == nil {
+				continue
+			}
+
+			d.excludedMu.RLock()
+			excluded := d.excludedPhrases
+			d.excludedMu.RUnlock()
+
+			res := search.EvaluateInbound(cat, task.query, search.EvalOptions{
+				Tier:              tier,
+				RevealBuddyShares: cfg.revealBuddyShares,
+				MaxResults:        cfg.maxResults,
+				MinSearchChars:    cfg.minSearchChars,
+				ExcludedPhrases:   excluded,
+			})
+			if res.Total() == 0 {
+				continue
+			}
+
+			_, queued, slotAvail := d.transferMgr.UploadQueueStats()
+			resp := &slsk.FileSearchResponse{
+				SearchUsername:   cfg.username,
+				Token:            task.token,
+				PublicFiles:      entriesToSharedFiles(res.Public),
+				SlotAvailable:    slotAvail,
+				UploadSpeed:      d.selfUploadSpeed(),
+				NumQueuedUploads: queued,
+				PrivateFiles:     entriesToSharedFiles(res.Private),
+			}
 			sendCtx, cancel := context.WithTimeout(ctx, searchReplyTimeout)
-			_ = task.nm.SendPeer(sendCtx, task.username, task.resp)
+			_ = task.nm.SendPeer(sendCtx, task.username, resp)
 			cancel()
 		}
 	}
@@ -329,7 +386,6 @@ func (d *daemon) connectNet(ctx context.Context) error {
 		d.netMu.Lock()
 		if d.netMgr == nm {
 			d.netMgr = nil
-			d.netState = slsk.StateDisconnected
 			d.netErr = err.Error()
 		}
 		d.netMu.Unlock()
@@ -342,7 +398,6 @@ func (d *daemon) disconnectNet() error {
 	d.netMu.Lock()
 	nm := d.netMgr
 	d.netMgr = nil
-	d.netState = slsk.StateDisconnected
 	d.netErr = ""
 	d.netMu.Unlock()
 
@@ -506,7 +561,6 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 	return slsk.Handlers{
 		OnStateChange: func(state slsk.ConnState, err error) {
 			d.netMu.Lock()
-			d.netState = state
 			if err != nil {
 				d.netErr = err.Error()
 			} else if state == slsk.StateOnline || state == slsk.StateDisconnected {
@@ -571,48 +625,17 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 			if !cfg.enabled {
 				return
 			}
-			tier := d.policy.TierFor(username)
-			if tier == shares.PermBanned {
+			if d.policy.TierFor(username) == shares.PermBanned {
 				return
 			}
-			cat := d.sharesStore.Current()
-			if cat == nil {
-				return
-			}
-
-			d.excludedMu.RLock()
-			excluded := d.excludedPhrases
-			d.excludedMu.RUnlock()
-
-			res := search.EvaluateInbound(cat, query, search.EvalOptions{
-				Tier:              tier,
-				RevealBuddyShares: cfg.revealBuddyShares,
-				MaxResults:        cfg.maxResults,
-				MinSearchChars:    cfg.minSearchChars,
-				ExcludedPhrases:   excluded,
-			})
-			if res.Total() == 0 {
-				return
-			}
-
 			nm := d.currentNet()
 			if nm == nil {
 				return
 			}
-			_, queued, slotAvail := d.transferMgr.UploadQueueStats()
-			resp := &slsk.FileSearchResponse{
-				SearchUsername:   cfg.username,
-				Token:            token,
-				PublicFiles:      entriesToSharedFiles(res.Public),
-				SlotAvailable:    slotAvail,
-				UploadSpeed:      d.myUploadSpeed.Load(),
-				NumQueuedUploads: queued,
-				PrivateFiles:     entriesToSharedFiles(res.Private),
-			}
 			select {
-			case d.searchReplyCh <- searchReplyTask{nm: nm, username: username, resp: resp}:
+			case d.searchReplyCh <- searchReplyTask{nm: nm, username: username, token: token, query: query}:
 			default:
-				// Drop outbound search reply if worker queue is saturated.
+				// Drop inbound search task if worker queue is saturated.
 			}
 		},
 
@@ -646,9 +669,9 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 				return &slsk.SharedFileListResponse{}, nil
 			}
 			if tier == shares.PermBuddy {
-				return &slsk.SharedFileListResponse{RawZlib: cat.BrowseBuddy, RawFrame: cat.BrowseBuddyFrame}, nil
+				return &slsk.SharedFileListResponse{RawZlib: cat.BrowseBuddyZlib(), RawFrame: cat.BrowseBuddyFrame}, nil
 			}
-			return &slsk.SharedFileListResponse{RawZlib: cat.BrowsePublic, RawFrame: cat.BrowsePublicFrame}, nil
+			return &slsk.SharedFileListResponse{RawZlib: cat.BrowsePublicZlib(), RawFrame: cat.BrowsePublicFrame}, nil
 		},
 
 		OnSharedFileListResponse: func(username string, msg *slsk.SharedFileListResponse) {
@@ -866,23 +889,29 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 
 		OnUserStatus: func(msg *slsk.GetUserStatus) {
 			online := msg.Status != slsk.StatusOffline
-			d.policy.SetOnline(msg.Username, online)
+			d.userMetaMu.Lock()
+			st := d.userStats[msg.Username]
+			st.HasStatus = true
+			st.Status = msg.Status
+			d.userStats[msg.Username] = st
+			d.userMetaMu.Unlock()
 			d.transferMgr.HandleUserStatus(context.Background(), msg.Username, online)
 		},
 
 		OnUserStats: func(msg *slsk.GetUserStats) {
-			if msg.Username == d.snapshotConfig().Username {
-				d.myUploadSpeed.Store(msg.Stats.UploadSpeed)
-			}
 			d.userMetaMu.Lock()
-			d.userStats[msg.Username] = msg.Stats
+			prev := d.userStats[msg.Username]
+			next := msg.Stats
+			if !next.HasStatus && prev.HasStatus {
+				next.HasStatus = true
+				next.Status = prev.Status
+			}
+			d.userStats[msg.Username] = next
 			d.userMetaMu.Unlock()
 		},
 
 		OnWatchUser: func(msg *slsk.WatchUser) {
 			if msg.Exists && msg.Stats != nil {
-				online := msg.Stats.Status != slsk.StatusOffline
-				d.policy.SetOnline(msg.Username, online)
 				d.userMetaMu.Lock()
 				d.userStats[msg.Username] = *msg.Stats
 				d.userMetaMu.Unlock()
