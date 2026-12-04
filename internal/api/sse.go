@@ -40,6 +40,16 @@ func registerSSERoute(api huma.API, deps Dependencies) {
 	}
 
 	sse.Register(api, op, eventTypes, func(ctx context.Context, _ *sseInput, send sse.Sender) {
+		var ch <-chan events.Event
+		if deps.Broker != nil {
+			// Subscribe before sending the initial snapshot so events published in
+			// immediate response to connection.status are never missed.
+			ch = deps.Broker.SubscribeContext(ctx, events.SubscribeOptions{
+				BufSize:    128,
+				DropPolicy: events.DropOldest,
+			})
+		}
+
 		if deps.Conn != nil {
 			st := deps.Conn.Status(ctx)
 			_ = send(sse.Message{
@@ -54,15 +64,10 @@ func registerSSERoute(api huma.API, deps Dependencies) {
 			})
 		}
 
-		if deps.Broker == nil {
+		if ch == nil {
 			<-ctx.Done()
 			return
 		}
-
-		ch := deps.Broker.SubscribeContext(ctx, events.SubscribeOptions{
-			BufSize:    128,
-			DropPolicy: events.DropOldest,
-		})
 
 		heartbeat := time.NewTicker(15 * time.Second)
 		defer heartbeat.Stop()

@@ -608,37 +608,11 @@ func (m *NetManager) runPeerLoops(ctx context.Context, pc *peerConn, isPrimary b
 
 		maxSize := MaxMsgSize1M
 		switch code {
-		case CodeFileSearchResponse, CodeFolderContentsResponse:
-			maxSize = MaxMsgSize16M
-		case CodeSharedFileListResponse:
-			if !m.isPeerResponseAllowed(code, pc.username) || msgLen > m.cfg.MaxBrowseFrameBytes {
+		case CodeSharedFileListResponse, CodeFileSearchResponse, CodeFolderContentsResponse:
+			if !m.streamZlibPeerMessage(pc, code, msgLen) {
 				pc.close()
 				writeWG.Wait()
 				return
-			}
-			payloadLen := msgLen - 4
-			if payloadLen == 0 {
-				pc.close()
-				writeWG.Wait()
-				return
-			}
-			_ = pc.conn.SetReadDeadline(time.Now().Add(m.cfg.LargeMsgReadTimeout))
-			lr := io.LimitReader(pc.conn.Reader(), int64(payloadLen))
-			msg, err := UnpackSharedFileListResponseReader(lr, m.cfg.MaxDecompressedBytes)
-			if err == nil {
-				_, _ = io.Copy(io.Discard, lr)
-			}
-			_ = pc.conn.SetReadDeadline(time.Time{})
-			if err != nil {
-				pc.close()
-				writeWG.Wait()
-				return
-			}
-			pc.postInit.Store(true)
-			pc.searchReceived.Store(false)
-			pc.touch()
-			if m.handlers.OnSharedFileListResponse != nil {
-				m.handlers.OnSharedFileListResponse(pc.username, msg)
 			}
 			continue
 		case CodeUserInfoResponse:
@@ -746,41 +720,77 @@ func (m *NetManager) isFolderAllowed(username string, folderPath string) bool {
 	return ok && now.Before(exp)
 }
 
-func (m *NetManager) handlePeerPayload(ctx context.Context, pc *peerConn, code uint32, payload []byte) {
+func (m *NetManager) streamZlibPeerMessage(pc *peerConn, code uint32, msgLen uint32) bool {
+	maxSize := MaxMsgSize16M
+	if code == CodeSharedFileListResponse {
+		maxSize = m.cfg.MaxBrowseFrameBytes
+		if !m.isPeerResponseAllowed(code, pc.username) {
+			return false
+		}
+	}
+	if msgLen > maxSize || msgLen <= 4 {
+		return false
+	}
+
+	pc.postInit.Store(true)
+	pc.searchReceived.Store(code == CodeFileSearchResponse)
+	lr := io.LimitReader(&deadlineReader{
+		r:       pc.conn.Reader(),
+		pc:      pc,
+		timeout: m.cfg.LargeMsgReadTimeout,
+	}, int64(msgLen-4))
+
+	var (
+		deliver func()
+		err     error
+	)
 	switch code {
+	case CodeSharedFileListResponse:
+		var msg *SharedFileListResponse
+		msg, err = UnpackSharedFileListResponseReader(lr, m.cfg.MaxDecompressedBytes)
+		if err == nil && m.handlers.OnSharedFileListResponse != nil {
+			deliver = func() { m.handlers.OnSharedFileListResponse(pc.username, msg) }
+		}
 	case CodeFileSearchResponse:
-		pc.searchReceived.Store(true)
 		var filter func(uint32) bool
 		if m.cfg.StrictResponseFilter {
 			filter = m.isSearchTokenAllowed
 		}
-		msg, err := UnpackFileSearchResponseWithLimit(payload, m.cfg.MaxDecompressedBytes, filter)
-		if err != nil || msg == nil || msg.Rejected {
-			return
+		var msg *FileSearchResponse
+		msg, err = UnpackFileSearchResponseReader(lr, m.cfg.MaxDecompressedBytes, filter)
+		if err == nil && msg != nil && !msg.Rejected && m.handlers.OnFileSearchResponse != nil {
+			deliver = func() { m.handlers.OnFileSearchResponse(pc.username, msg) }
 		}
-		if m.handlers.OnFileSearchResponse != nil {
-			m.handlers.OnFileSearchResponse(pc.username, msg)
-		}
-		return
-
 	case CodeFolderContentsResponse:
-		pc.searchReceived.Store(false)
 		var filter func(uint32, string) bool
 		if m.cfg.StrictResponseFilter {
 			filter = func(_ uint32, fp string) bool {
 				return m.isFolderAllowed(pc.username, fp)
 			}
 		}
-		msg, err := UnpackFolderContentsResponseWithLimit(payload, m.cfg.MaxDecompressedBytes, filter)
-		if err != nil || msg == nil || msg.Rejected {
-			return
+		var msg *FolderContentsResponse
+		msg, err = UnpackFolderContentsResponseReader(lr, m.cfg.MaxDecompressedBytes, filter)
+		if err == nil && msg != nil && !msg.Rejected && m.handlers.OnFolderContentsResponse != nil {
+			deliver = func() { m.handlers.OnFolderContentsResponse(pc.username, msg) }
 		}
-		if m.handlers.OnFolderContentsResponse != nil {
-			m.handlers.OnFolderContentsResponse(pc.username, msg)
-		}
-		return
 	}
 
+	if err == nil {
+		// Drain unread compressed tail (including early-rejected frames) to preserve stream framing.
+		_, err = io.Copy(io.Discard, lr)
+	}
+	_ = pc.conn.SetReadDeadline(time.Time{})
+	if err != nil {
+		return false
+	}
+	pc.touch()
+	if deliver != nil {
+		deliver()
+	}
+	return true
+}
+
+func (m *NetManager) handlePeerPayload(ctx context.Context, pc *peerConn, code uint32, payload []byte) {
 	pc.searchReceived.Store(false)
 	msg, err := UnpackPeerMessage(code, payload)
 	if err != nil || msg == nil {
@@ -958,6 +968,23 @@ func (m *NetManager) closeAllPeerAndDistrib() {
 	}
 
 	m.closeAllDistrib()
+}
+
+type deadlineReader struct {
+	r       io.Reader
+	pc      *peerConn
+	timeout time.Duration
+}
+
+func (dr *deadlineReader) Read(p []byte) (int, error) {
+	if dr.timeout > 0 {
+		_ = dr.pc.conn.SetReadDeadline(time.Now().Add(dr.timeout))
+	}
+	n, err := dr.r.Read(p)
+	if n > 0 {
+		dr.pc.touch()
+	}
+	return n, err
 }
 
 func remoteAddrPort(addr net.Addr) netip.AddrPort {

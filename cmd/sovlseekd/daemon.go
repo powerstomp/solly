@@ -66,6 +66,7 @@ type daemon struct {
 	sharesMu       sync.Mutex
 	sharesScanning bool
 	lastScanAt     *time.Time
+	browseMu       sync.Mutex
 	browseCache    atomic.Pointer[browseCache]
 
 	netMu  sync.Mutex
@@ -265,15 +266,33 @@ func (d *daemon) httpHandler() http.Handler {
 }
 
 type browseCache struct {
-	publicZlib []byte
-	buddyZlib  []byte
+	cat         *shares.ShareCatalog
+	revealBuddy bool
+	publicZlib  []byte
+	buddyZlib   []byte
 }
 
-func (d *daemon) rebuildBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) {
+func (d *daemon) getBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) *browseCache {
+	if cat == nil {
+		return nil
+	}
+	if bc := d.browseCache.Load(); bc != nil && bc.cat == cat && bc.revealBuddy == revealBuddy {
+		return bc
+	}
+	return d.rebuildBrowseCache(cat, revealBuddy)
+}
+
+func (d *daemon) rebuildBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) *browseCache {
 	if cat == nil {
 		d.browseCache.Store(nil)
-		return
+		return nil
 	}
+	d.browseMu.Lock()
+	defer d.browseMu.Unlock()
+	if bc := d.browseCache.Load(); bc != nil && bc.cat == cat && bc.revealBuddy == revealBuddy {
+		return bc
+	}
+
 	pub, priv := cat.BrowseFolders(shares.PermPublic, revealBuddy)
 	pubZlib, err := (&slsk.SharedFileListResponse{
 		PublicFolders:  folderFilesToShareFolders(pub),
@@ -281,7 +300,7 @@ func (d *daemon) rebuildBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) 
 	}).Pack()
 	if err != nil {
 		d.log.Warn("pack public browse response", "err", err)
-		return
+		return nil
 	}
 
 	var budZlib []byte
@@ -296,9 +315,33 @@ func (d *daemon) rebuildBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) 
 		}
 	}
 
-	d.browseCache.Store(&browseCache{
-		publicZlib: pubZlib,
-		buddyZlib:  budZlib,
+	bc := &browseCache{
+		cat:         cat,
+		revealBuddy: revealBuddy,
+		publicZlib:  pubZlib,
+		buddyZlib:   budZlib,
+	}
+	d.browseCache.Store(bc)
+	return bc
+}
+
+func (d *daemon) dispatchAsync(timeout time.Duration, fn func(context.Context)) {
+	if d.shuttingDown.Load() {
+		return
+	}
+	d.wishlistMu.Lock()
+	parent := d.bgCtx
+	d.wishlistMu.Unlock()
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		return
+	}
+	d.bgWG.Go(func() {
+		ctx, cancel := context.WithTimeout(parent, timeout)
+		defer cancel()
+		fn(ctx)
 	})
 }
 
@@ -651,29 +694,30 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 			if !msg.Success {
 				return
 			}
-			nm := d.currentNet()
-			if nm == nil {
-				return
-			}
-			cfg := d.snapshotConfig()
-			ctx := context.Background()
-			if cat := d.sharesStore.Current(); cat != nil {
-				numFolders, numFiles := cat.Stats(cfg.RevealBuddyShares)
-				_ = nm.SendServer(ctx, &slsk.SharedFoldersFiles{
-					NumFolders: numFolders,
-					NumFiles:   numFiles,
-				})
-			}
-			if peers, err := d.db.ListBuddies(ctx); err == nil {
-				for _, p := range peers {
-					_ = nm.SendServer(ctx, &slsk.WatchUser{Username: p.Username})
+			d.dispatchAsync(15*time.Second, func(ctx context.Context) {
+				nm := d.currentNet()
+				if nm == nil {
+					return
 				}
-			}
-			for _, room := range cfg.AutoJoinRooms {
-				if strings.TrimSpace(room) != "" {
-					_ = nm.SendServer(ctx, &slsk.JoinRoom{RoomName: room})
+				cfg := d.snapshotConfig()
+				if cat := d.sharesStore.Current(); cat != nil {
+					numFolders, numFiles := cat.Stats(cfg.RevealBuddyShares)
+					_ = nm.SendServer(ctx, &slsk.SharedFoldersFiles{
+						NumFolders: numFolders,
+						NumFiles:   numFiles,
+					})
 				}
-			}
+				if peers, err := d.db.ListBuddies(ctx); err == nil {
+					for _, p := range peers {
+						_ = nm.SendServer(ctx, &slsk.WatchUser{Username: p.Username})
+					}
+				}
+				for _, room := range cfg.AutoJoinRooms {
+					if strings.TrimSpace(room) != "" {
+						_ = nm.SendServer(ctx, &slsk.JoinRoom{RoomName: room})
+					}
+				}
+			})
 		},
 
 		OnFileSearchRequest: func(_ context.Context, _ slsk.MessageType, username string, token uint32, query string) {
@@ -723,7 +767,9 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 			if tier == shares.PermBanned {
 				return nil, nil
 			}
-			bc := d.browseCache.Load()
+			cat := d.sharesStore.Current()
+			cfg := d.snapshotConfig()
+			bc := d.getBrowseCache(cat, cfg.RevealBuddyShares)
 			if bc == nil {
 				return &slsk.SharedFileListResponse{}, nil
 			}
@@ -807,15 +853,16 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 			if msg.Direction == slsk.TransferUpload {
 				dir = transfers.DirUpload
 			}
-			ctx := context.Background()
-			allowed, reason := d.transferMgr.HandleTransferRequest(ctx, username, "", dir, msg.Token, msg.FilePath, msg.FileSize)
-			if nm := d.currentNet(); nm != nil {
-				_ = nm.SendPeer(ctx, username, &slsk.TransferResponse{
-					Token:   msg.Token,
-					Allowed: allowed,
-					Reason:  reason,
-				})
-			}
+			allowed, reason := d.transferMgr.HandleTransferRequest(context.Background(), username, "", dir, msg.Token, msg.FilePath, msg.FileSize)
+			d.dispatchAsync(5*time.Second, func(ctx context.Context) {
+				if nm := d.currentNet(); nm != nil {
+					_ = nm.SendPeer(ctx, username, &slsk.TransferResponse{
+						Token:   msg.Token,
+						Allowed: allowed,
+						Reason:  reason,
+					})
+				}
+			})
 		},
 
 		OnTransferResponse: func(username string, msg *slsk.TransferResponse) {
@@ -894,8 +941,13 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 		},
 
 		OnPrivateMessage: func(msg *slsk.MessageUser) {
-			if nm := d.currentNet(); nm != nil && msg.MessageID != 0 {
-				_ = nm.SendServer(context.Background(), &slsk.MessageAcked{MessageID: msg.MessageID})
+			if msg.MessageID != 0 {
+				msgID := msg.MessageID
+				d.dispatchAsync(5*time.Second, func(ctx context.Context) {
+					if nm := d.currentNet(); nm != nil {
+						_ = nm.SendServer(ctx, &slsk.MessageAcked{MessageID: msgID})
+					}
+				})
 			}
 			if d.policy.IsIgnored(msg.Username) {
 				return

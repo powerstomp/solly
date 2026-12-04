@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"path/filepath"
 	"slices"
@@ -861,4 +862,33 @@ func (m *Manager) isBuddy(username string) bool {
 		return m.deps.Policy.IsBuddy(username)
 	}
 	return false
+}
+
+// idleConn wraps a net.Conn so every Read/Write enforces a bounded idle deadline
+// and never clears deadlines inside transfer or handshake loops.
+type idleConn struct {
+	c       net.Conn
+	timeout time.Duration
+}
+
+func (ic idleConn) Read(p []byte) (int, error) {
+	if ic.timeout > 0 {
+		_ = ic.c.SetReadDeadline(time.Now().Add(ic.timeout))
+	}
+	return ic.c.Read(p)
+}
+
+func (ic idleConn) Write(p []byte) (int, error) {
+	if ic.timeout > 0 {
+		_ = ic.c.SetWriteDeadline(time.Now().Add(ic.timeout))
+	}
+	return ic.c.Write(p)
+}
+
+// completeIfExact verifies exact byte-count completion before transitioning to StateCompleted.
+func completeIfExact(done, total uint64) error {
+	if total > 0 && done < total {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
 }

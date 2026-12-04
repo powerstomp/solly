@@ -387,13 +387,11 @@ func (m *Manager) HandleUploadFailed(ctx context.Context, username, virtPath str
 // HandleIncomingFileConn reads the 4-byte FileTransferInit token on an incoming "F" socket
 // and starts streaming the matching download.
 func (m *Manager) HandleIncomingFileConn(ctx context.Context, username string, conn net.Conn) error {
-	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	var buf [4]byte
-	if _, err := io.ReadFull(conn, buf[:]); err != nil {
+	if _, err := io.ReadFull(idleConn{c: conn, timeout: 15 * time.Second}, buf[:]); err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("read file transfer init: %w", err)
 	}
-	_ = conn.SetReadDeadline(time.Time{})
 	token := binary.LittleEndian.Uint32(buf[:])
 	return m.HandleFileDownloadInit(ctx, username, token, conn)
 }
@@ -477,7 +475,7 @@ func (m *Manager) HandleFileDownloadInit(ctx context.Context, username string, t
 	// Send 8-byte little-endian FileOffset handshake.
 	var offBuf [8]byte
 	binary.LittleEndian.PutUint64(offBuf[:], offset)
-	if _, err := conn.Write(offBuf[:]); err != nil {
+	if _, err := (idleConn{c: conn, timeout: 15 * time.Second}).Write(offBuf[:]); err != nil {
 		_ = f.Close()
 		m.failDownloadStream(ctx, tr, conn, err.Error())
 		return err
@@ -535,8 +533,8 @@ func (m *Manager) streamDownload(ctx context.Context, tr *Transfer, conn net.Con
 		_ = conn.Close()
 	})
 	defer stopCancel()
-	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
 
+	ic := idleConn{c: conn, timeout: idleTimeout}
 	for targetSize == 0 || written < targetSize {
 		toRead := len(buf)
 		if targetSize > 0 {
@@ -551,10 +549,7 @@ func (m *Manager) streamDownload(ctx context.Context, tr *Transfer, conn net.Con
 			return err
 		}
 
-		if idleTimeout > 0 {
-			_ = conn.SetReadDeadline(time.Now().Add(idleTimeout))
-		}
-		n, readErr := conn.Read(buf[:allowed])
+		n, readErr := ic.Read(buf[:allowed])
 		if n > 0 {
 			wn, writeErr := f.Write(buf[:n])
 			if wn > 0 {
@@ -570,14 +565,14 @@ func (m *Manager) streamDownload(ctx context.Context, tr *Transfer, conn net.Con
 		}
 
 		if readErr != nil {
-			if errors.Is(readErr, io.EOF) && (targetSize == 0 || written >= targetSize) {
-				return nil
+			if errors.Is(readErr, io.EOF) {
+				return completeIfExact(written, targetSize)
 			}
 			return readErr
 		}
 	}
 
-	return nil
+	return completeIfExact(written, targetSize)
 }
 
 func (m *Manager) finalizeDownload(ctx context.Context, tr *Transfer, incPath string) error {

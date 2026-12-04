@@ -3,6 +3,7 @@ package slsk
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -864,5 +865,83 @@ func TestNetManagerBrowseFrameLimitAndStreaming(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout waiting for small streamed SharedFileListResponse")
+	}
+}
+
+func TestNetManagerSlowTricklingBrowseRefreshesDeadline(t *testing.T) {
+	ms := startMockServer(t, func(c net.Conn, code uint32, _ []byte) {
+		if code == CodeLogin {
+			sendServerFrame(c, CodeLogin, packLoginSuccess("ok", netip.MustParseAddr("127.0.0.1")))
+		}
+	})
+
+	onlineCh := make(chan struct{}, 1)
+	gotBrowse := make(chan *SharedFileListResponse, 1)
+	nm := NewNetManager(Config{
+		ServerAddr:          ms.addr(),
+		Username:            "alice",
+		Password:            "pw",
+		ListenAddr:          "127.0.0.1:0",
+		DialTimeout:         time.Second,
+		LargeMsgReadTimeout: 80 * time.Millisecond,
+	}, Handlers{
+		OnStateChange: func(state ConnState, _ error) {
+			if state == StateOnline {
+				select {
+				case onlineCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+		OnSharedFileListResponse: func(_ string, msg *SharedFileListResponse) {
+			gotBrowse <- msg
+		},
+	})
+	if err := nm.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nm.Close() }()
+	<-onlineCh
+
+	var d net.Dialer
+	addr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), nm.ListenPort()).String()
+	c, err := d.DialContext(t.Context(), "tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pi, _ := (&PeerInit{InitUsername: "bob", ConnType: ConnPeer}).Pack()
+	_ = WriteUint8Frame(c, CodePeerInit, pi)
+
+	browsePayload, err := (&SharedFileListResponse{
+		PublicFolders: []ShareFolder{{
+			Path:  `@@music\Trickle`,
+			Files: []SharedFile{{Code: 1, Path: "track.flac", Size: 42}},
+		}},
+	}).Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hdr [8]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], uint32(4+len(browsePayload)))
+	binary.LittleEndian.PutUint32(hdr[4:8], CodeSharedFileListResponse)
+	_, _ = c.Write(hdr[:])
+
+	// Trickle chunks every 40ms across ~160ms (> 80ms LargeMsgReadTimeout).
+	chunks := 4
+	step := max(len(browsePayload)/chunks, 1)
+	for off := 0; off < len(browsePayload); off += step {
+		time.Sleep(40 * time.Millisecond)
+		end := min(off+step, len(browsePayload))
+		_, _ = c.Write(browsePayload[off:end])
+	}
+	_ = c.Close()
+
+	select {
+	case msg := <-gotBrowse:
+		if len(msg.PublicFolders) != 1 || msg.PublicFolders[0].Path != `@@music\Trickle` {
+			t.Fatalf("unexpected streamed trickle browse: %+v", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for trickled browse response")
 	}
 }

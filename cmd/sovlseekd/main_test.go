@@ -17,6 +17,7 @@ import (
 	"github.com/powerstomp/sovlseek/internal/api"
 	"github.com/powerstomp/sovlseek/internal/config"
 	"github.com/powerstomp/sovlseek/internal/search"
+	"github.com/powerstomp/sovlseek/internal/shares"
 	"github.com/powerstomp/sovlseek/internal/slsk"
 	"github.com/powerstomp/sovlseek/internal/store"
 )
@@ -371,5 +372,28 @@ func TestTransfersConfigFromAppCaps(t *testing.T) {
 	tcDefault := transfersConfigFromApp(cfg)
 	if tcDefault.TransferIdleTimeout != 60*time.Second {
 		t.Fatalf("default TransferIdleTimeout = %v, want 60s", tcDefault.TransferIdleTimeout)
+	}
+}
+
+func TestBrowseCacheAutoRebuildsOnVersionMismatch(t *testing.T) {
+	cat := &shares.ShareCatalog{
+		Files: []shares.FileEntry{
+			{VirtPath: `music\a.flac`, Size: 100},
+		},
+	}
+	d := &daemon{}
+	// Seed stale cache tied to a different revealBuddy flag.
+	d.browseCache.Store(&browseCache{
+		cat:         cat,
+		revealBuddy: false,
+		publicZlib:  []byte("stale"),
+	})
+
+	bc := d.getBrowseCache(cat, true)
+	if bc == nil || !bc.revealBuddy || bc.cat != cat {
+		t.Fatalf("expected self-rebuilt browseCache for (cat, true), got %+v", bc)
+	}
+	if string(bc.publicZlib) == "stale" {
+		t.Fatal("expected stale browseCache entry to be replaced")
 	}
 }

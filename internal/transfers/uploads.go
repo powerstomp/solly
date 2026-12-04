@@ -536,13 +536,11 @@ func (m *Manager) runUploadStream(ctx context.Context, tr *Transfer, token uint3
 	defer stopCancel()
 
 	// Read 8-byte little-endian FileOffset from downloader.
-	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 	var offBuf [8]byte
-	if _, err := io.ReadFull(conn, offBuf[:]); err != nil {
+	if _, err := io.ReadFull(idleConn{c: conn, timeout: 30 * time.Second}, offBuf[:]); err != nil {
 		m.finishUploadError(tr, conn, err.Error(), true)
 		return
 	}
-	_ = conn.SetReadDeadline(time.Time{})
 
 	offset := binary.LittleEndian.Uint64(offBuf[:])
 	if offset > fileSize {
@@ -574,6 +572,7 @@ func (m *Manager) runUploadStream(ctx context.Context, tr *Transfer, token uint3
 	idleTimeout := m.cfg.TransferIdleTimeout
 	m.mu.RUnlock()
 
+	ic := idleConn{c: conn, timeout: idleTimeout}
 	buf := make([]byte, 32*1024)
 	sent := offset
 	for sent < fileSize {
@@ -591,10 +590,7 @@ func (m *Manager) runUploadStream(ctx context.Context, tr *Transfer, token uint3
 
 		rn, readErr := io.ReadFull(f, buf[:allowed])
 		if rn > 0 {
-			if idleTimeout > 0 {
-				_ = conn.SetWriteDeadline(time.Now().Add(idleTimeout))
-			}
-			wn, writeErr := conn.Write(buf[:rn])
+			wn, writeErr := ic.Write(buf[:rn])
 			if wn > 0 {
 				sent += uint64(wn)
 				tr.BytesDone.Store(sent)
@@ -616,10 +612,9 @@ func (m *Manager) runUploadStream(ctx context.Context, tr *Transfer, token uint3
 			break
 		}
 	}
-	_ = conn.SetWriteDeadline(time.Time{})
 
-	if sent != fileSize {
-		m.finishUploadError(tr, conn, io.ErrUnexpectedEOF.Error(), true)
+	if err := completeIfExact(sent, fileSize); err != nil {
+		m.finishUploadError(tr, conn, err.Error(), true)
 		return
 	}
 

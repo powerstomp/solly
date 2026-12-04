@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/netip"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -569,17 +570,94 @@ func TestUnpackSharedFileListResponseReader(t *testing.T) {
 		t.Fatalf("expected ErrDecompressedTooLarge, got %v", err)
 	}
 
-	// Corrupt huge string length inside valid zlib frame fails cleanly with EOF without large alloc.
+	// Corrupt huge string length (50 MiB) inside valid zlib frame fails cleanly without large alloc.
 	var corruptBuf bytes.Buffer
 	zw2 := zlib.NewWriter(&corruptBuf)
 	cw := NewWriter(16)
-	cw.WriteUint32(1)          // 1 folder
-	cw.WriteUint32(1_000_0000) // 10MB string length, payload ends right after
+	cw.WriteUint32(1)        // 1 folder
+	cw.WriteUint32(50 << 20) // 50 MiB string length, payload ends right after
 	_, _ = zw2.Write(cw.Bytes())
 	_ = zw2.Close()
 
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
 	if _, err := UnpackSharedFileListResponseReader(&corruptBuf, 1<<20); err == nil {
 		t.Fatal("expected error for truncated corrupt folder path")
+	}
+	runtime.ReadMemStats(&after)
+	if allocBytes := after.TotalAlloc - before.TotalAlloc; allocBytes > 1<<20 {
+		t.Fatalf("corrupt string length allocated too much memory: %d bytes", allocBytes)
+	}
+}
+
+func TestUnpackFileSearchAndFolderContentsReader(t *testing.T) {
+	fsr := &FileSearchResponse{
+		SearchUsername:   "peer1",
+		Token:            42,
+		SlotAvailable:    true,
+		UploadSpeed:      123456,
+		NumQueuedUploads: 3,
+		Unknown:          7,
+		PublicFiles: []SharedFile{
+			{Code: 1, Path: `music\a.flac`, Size: 1000, Attrs: FileAttributes{Bitrate: 900, Present: AttrPresentBitrate}},
+		},
+		PrivateFiles: []SharedFile{
+			{Code: 1, Path: `buddy\b.mp3`, Size: 500},
+		},
+	}
+	packedFSR, err := fsr.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gotFSR, err := UnpackFileSearchResponseReader(&oneByteReader{r: bytes.NewReader(packedFSR)}, 1<<20, func(tok uint32) bool { return tok == 42 })
+	if err != nil {
+		t.Fatalf("UnpackFileSearchResponseReader failed: %v", err)
+	}
+	if !reflect.DeepEqual(gotFSR, fsr) {
+		t.Fatalf("search stream roundtrip mismatch:\ngot:  %#v\nwant: %#v", gotFSR, fsr)
+	}
+
+	// Early rejection must not fail even with tiny limit on the rest of payload after token.
+	rejFSR, err := UnpackFileSearchResponseReader(bytes.NewReader(packedFSR), 64, func(tok uint32) bool { return tok == 999 })
+	if err != nil || !rejFSR.Rejected || rejFSR.Token != 42 || len(rejFSR.PublicFiles) != 0 {
+		t.Fatalf("unexpected rejected FileSearchResponse: %+v err=%v", rejFSR, err)
+	}
+
+	// Decompression limit enforced on accepted search response.
+	if _, err := UnpackFileSearchResponseReader(bytes.NewReader(packedFSR), 32, nil); !errors.Is(err, ErrDecompressedTooLarge) {
+		t.Fatalf("expected ErrDecompressedTooLarge for search response, got %v", err)
+	}
+
+	fcr := &FolderContentsResponse{
+		Token:      88,
+		FolderPath: `music\Album`,
+		Folders: []ShareFolder{
+			{Path: `music\Album`, Files: []SharedFile{{Code: 1, Path: "track.flac", Size: 2048}}},
+		},
+	}
+	packedFCR, err := fcr.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gotFCR, err := UnpackFolderContentsResponseReader(&oneByteReader{r: bytes.NewReader(packedFCR)}, 1<<20, func(tok uint32, p string) bool {
+		return tok == 88 && p == `music\Album`
+	})
+	if err != nil {
+		t.Fatalf("UnpackFolderContentsResponseReader failed: %v", err)
+	}
+	if !reflect.DeepEqual(gotFCR, fcr) {
+		t.Fatalf("folder stream roundtrip mismatch:\ngot:  %#v\nwant: %#v", gotFCR, fcr)
+	}
+
+	rejFCR, err := UnpackFolderContentsResponseReader(bytes.NewReader(packedFCR), 64, func(_ uint32, _ string) bool { return false })
+	if err != nil || !rejFCR.Rejected || rejFCR.Token != 88 || len(rejFCR.Folders) != 0 {
+		t.Fatalf("unexpected rejected FolderContentsResponse: %+v err=%v", rejFCR, err)
+	}
+
+	if _, err := UnpackFolderContentsResponseReader(bytes.NewReader(packedFCR), 24, nil); !errors.Is(err, ErrDecompressedTooLarge) {
+		t.Fatalf("expected ErrDecompressedTooLarge for folder response, got %v", err)
 	}
 }
 

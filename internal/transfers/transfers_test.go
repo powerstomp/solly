@@ -959,3 +959,75 @@ func (b *blockingFakeSender) SendTransferRequest(ctx context.Context, username s
 	b.sentCh <- m
 	return nil
 }
+
+func TestEnqueueAndResumeDownloadNonBlocking(t *testing.T) {
+	gate := make(chan struct{})
+	sentCh := make(chan sentMessage, 4)
+	blockSender := &blockingFakeSender{gate: gate, sentCh: sentCh}
+
+	tmp := t.TempDir()
+	cfg := DefaultConfig()
+	cfg.DownloadDir = filepath.Join(tmp, "dl")
+	cfg.IncompleteDir = filepath.Join(tmp, "inc")
+	mgr := NewManager(WithConfig(cfg), WithDependencies(Dependencies{
+		Sender: blockSender,
+	}))
+	ctx := context.Background()
+	mgr.Start(ctx)
+	defer func() {
+		close(gate)
+		_ = mgr.Close(ctx)
+	}()
+
+	var tr Snapshot
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		tr, err = mgr.EnqueueDownload(ctx, DownloadRequest{Username: "alice", VirtPath: `music\track.flac`, Size: 100})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("EnqueueDownload blocked on peer dispatch")
+	}
+
+	gate <- struct{}{}
+	select {
+	case m := <-sentCh:
+		if m.kind != "queue_upload" || m.username != "alice" {
+			t.Fatalf("unexpected sent message: %+v", m)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for async EnqueueDownload dispatch")
+	}
+
+	if err := mgr.PauseDownload(ctx, tr.ID); err != nil {
+		t.Fatal(err)
+	}
+	resDone := make(chan error, 1)
+	go func() {
+		resDone <- mgr.ResumeDownload(ctx, tr.ID)
+	}()
+	select {
+	case err := <-resDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("ResumeDownload blocked on peer dispatch")
+	}
+
+	gate <- struct{}{}
+	select {
+	case m := <-sentCh:
+		if m.kind != "queue_upload" || m.username != "alice" {
+			t.Fatalf("unexpected resumed message: %+v", m)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for async ResumeDownload dispatch")
+	}
+}

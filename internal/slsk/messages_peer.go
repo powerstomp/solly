@@ -165,20 +165,11 @@ func UnpackSharedFileListResponse(zlibBody []byte) (*SharedFileListResponse, err
 // UnpackSharedFileListResponseReader streams, decompresses, and parses a SharedFileListResponse
 // body from r without buffering the full compressed or uncompressed payload in memory.
 func UnpackSharedFileListResponseReader(r io.Reader, maxDecompressed int64) (*SharedFileListResponse, error) {
-	if maxDecompressed <= 0 {
-		maxDecompressed = MaxDecompressedSize
-	}
-	zr, err := zlib.NewReader(r)
+	sr, closeZlib, err := newZlibStreamReader(r, maxDecompressed)
 	if err != nil {
-		return nil, fmt.Errorf("slsk: invalid zlib stream: %w", err)
+		return nil, err
 	}
-	defer func() { _ = zr.Close() }()
-
-	lr := &io.LimitedReader{R: zr, N: maxDecompressed + 1}
-	sr := &streamReader{
-		br: bufio.NewReaderSize(lr, 32*1024),
-		lr: lr,
-	}
+	defer closeZlib()
 
 	pub, err := sr.readShareFolders(true)
 	if err != nil {
@@ -216,20 +207,40 @@ func UnpackSharedFileListResponseReader(r io.Reader, maxDecompressed int64) (*Sh
 	return msg, nil
 }
 
-type streamReader struct {
-	br *bufio.Reader
-	lr *io.LimitedReader
+func newZlibStreamReader(r io.Reader, maxDecompressed int64) (*streamReader, func(), error) {
+	if maxDecompressed <= 0 {
+		maxDecompressed = MaxDecompressedSize
+	}
+	zr, err := zlib.NewReader(r)
+	if err != nil {
+		return nil, nil, fmt.Errorf("slsk: invalid zlib stream: %w", err)
+	}
+	lr := &io.LimitedReader{R: zr, N: maxDecompressed + 1}
+	sr := &streamReader{
+		br:  bufio.NewReaderSize(lr, 32*1024),
+		lr:  lr,
+		max: maxDecompressed,
+	}
+	return sr, func() { _ = zr.Close() }, nil
 }
 
-func (sr *streamReader) checkBomb() error {
-	if sr.lr.N <= 0 {
+type streamReader struct {
+	br       *bufio.Reader
+	lr       *io.LimitedReader
+	max      int64
+	consumed int64
+}
+
+func (sr *streamReader) account(n int64) error {
+	sr.consumed += n
+	if sr.consumed > sr.max {
 		return ErrDecompressedTooLarge
 	}
 	return nil
 }
 
 func (sr *streamReader) mapErr(err error) error {
-	if sr.lr.N <= 0 {
+	if sr.consumed > sr.max || sr.lr.N <= 0 {
 		return ErrDecompressedTooLarge
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -239,15 +250,18 @@ func (sr *streamReader) mapErr(err error) error {
 }
 
 func (sr *streamReader) hasRemaining() (bool, error) {
-	if err := sr.checkBomb(); err != nil {
-		return false, err
-	}
-	_, err := sr.br.Peek(1)
-	if sr.lr.N <= 0 {
+	if sr.consumed > sr.max {
 		return false, ErrDecompressedTooLarge
 	}
+	_, err := sr.br.Peek(1)
 	if err == nil {
+		if sr.consumed >= sr.max {
+			return false, ErrDecompressedTooLarge
+		}
 		return true, nil
+	}
+	if sr.lr.N <= 0 {
+		return false, ErrDecompressedTooLarge
 	}
 	if errors.Is(err, io.EOF) {
 		return false, nil
@@ -260,18 +274,24 @@ func (sr *streamReader) readUint8() (uint8, error) {
 	if err != nil {
 		return 0, sr.mapErr(err)
 	}
-	if err := sr.checkBomb(); err != nil {
+	if err := sr.account(1); err != nil {
 		return 0, err
 	}
 	return b, nil
 }
 
+func (sr *streamReader) readBool() (bool, error) {
+	b, err := sr.readUint8()
+	return b != 0, err
+}
+
 func (sr *streamReader) readUint32() (uint32, error) {
 	var b [4]byte
-	if _, err := io.ReadFull(sr.br, b[:]); err != nil {
+	if n, err := io.ReadFull(sr.br, b[:]); err != nil {
+		sr.consumed += int64(n)
 		return 0, sr.mapErr(err)
 	}
-	if err := sr.checkBomb(); err != nil {
+	if err := sr.account(4); err != nil {
 		return 0, err
 	}
 	return binary.LittleEndian.Uint32(b[:]), nil
@@ -279,10 +299,11 @@ func (sr *streamReader) readUint32() (uint32, error) {
 
 func (sr *streamReader) readUint64() (uint64, error) {
 	var b [8]byte
-	if _, err := io.ReadFull(sr.br, b[:]); err != nil {
+	if n, err := io.ReadFull(sr.br, b[:]); err != nil {
+		sr.consumed += int64(n)
 		return 0, sr.mapErr(err)
 	}
-	if err := sr.checkBomb(); err != nil {
+	if err := sr.account(8); err != nil {
 		return 0, err
 	}
 	return binary.LittleEndian.Uint64(b[:]), nil
@@ -290,10 +311,11 @@ func (sr *streamReader) readUint64() (uint64, error) {
 
 func (sr *streamReader) readFileSize() (uint64, error) {
 	var b [8]byte
-	if _, err := io.ReadFull(sr.br, b[:]); err != nil {
+	if n, err := io.ReadFull(sr.br, b[:]); err != nil {
+		sr.consumed += int64(n)
 		return 0, sr.mapErr(err)
 	}
-	if err := sr.checkBomb(); err != nil {
+	if err := sr.account(8); err != nil {
 		return 0, err
 	}
 	if b[7] == 0xFF {
@@ -320,11 +342,13 @@ func (sr *streamReader) readString() (string, error) {
 		step := min(total-len(buf), streamChunk)
 		off := len(buf)
 		buf = buf[:off+step]
-		if _, err := io.ReadFull(sr.br, buf[off:]); err != nil {
+		rn, err := io.ReadFull(sr.br, buf[off:])
+		sr.consumed += int64(rn)
+		if err != nil {
 			return "", sr.mapErr(err)
 		}
-		if err := sr.checkBomb(); err != nil {
-			return "", err
+		if sr.consumed > sr.max {
+			return "", ErrDecompressedTooLarge
 		}
 	}
 	if utf8.Valid(buf) {
@@ -341,10 +365,15 @@ func (sr *streamReader) skipString() error {
 	if n == 0 {
 		return nil
 	}
-	if _, err := io.CopyN(io.Discard, sr.br, int64(n)); err != nil {
+	copied, err := io.CopyN(io.Discard, sr.br, int64(n))
+	sr.consumed += copied
+	if err != nil {
 		return sr.mapErr(err)
 	}
-	return sr.checkBomb()
+	if sr.consumed > sr.max {
+		return ErrDecompressedTooLarge
+	}
+	return nil
 }
 
 func (sr *streamReader) readFileAttributes() (FileAttributes, error) {
@@ -452,34 +481,6 @@ func (sr *streamReader) readShareFolders(sortFolders bool) ([]ShareFolder, error
 	return folders, nil
 }
 
-func readShareFolders(r *Reader, sortFolders bool) ([]ShareFolder, error) {
-	count, err := r.ReadUint32()
-	if err != nil {
-		return nil, err
-	}
-	if uint64(count)*8 > uint64(r.Remaining()) {
-		return nil, ErrInvalidCount
-	}
-	folders := make([]ShareFolder, count)
-	for i := range folders {
-		dir, err := r.ReadString()
-		if err != nil {
-			return nil, err
-		}
-		files, err := r.ReadFiles()
-		if err != nil {
-			return nil, err
-		}
-		folders[i] = ShareFolder{Path: dir, Files: files}
-	}
-	if sortFolders && len(folders) > 1 {
-		slices.SortFunc(folders, func(a, b ShareFolder) int {
-			return strings.Compare(a.Path, b.Path)
-		})
-	}
-	return folders, nil
-}
-
 // FileSearchRequest is the direct peer search message (code 8, obsolete).
 type FileSearchRequest struct {
 	Token      uint32
@@ -535,38 +536,26 @@ func UnpackFileSearchResponseWithFilter(zlibBody []byte, allow func(token uint32
 
 // UnpackFileSearchResponseWithLimit behaves like UnpackFileSearchResponseWithFilter with a configurable maxDecompressed cap.
 func UnpackFileSearchResponseWithLimit(zlibBody []byte, maxDecompressed int64, allow func(token uint32) bool) (*FileSearchResponse, error) {
-	if maxDecompressed <= 0 {
-		maxDecompressed = MaxDecompressedSize
-	}
-	zr, err := zlib.NewReader(bytes.NewReader(zlibBody))
-	if err != nil {
-		return nil, fmt.Errorf("slsk: invalid zlib stream: %w", err)
-	}
-	defer func() { _ = zr.Close() }()
+	return UnpackFileSearchResponseReader(bytes.NewReader(zlibBody), maxDecompressed, allow)
+}
 
-	var lenBuf [4]byte
-	if _, err := io.ReadFull(zr, lenBuf[:]); err != nil {
-		return nil, fmt.Errorf("slsk: zlib decompress header: %w", err)
-	}
-	userLen := binary.LittleEndian.Uint32(lenBuf[:])
-	if int64(userLen)+8 > maxDecompressed {
-		return nil, ErrDecompressedTooLarge
-	}
-	headBuf := make([]byte, 4+userLen+4)
-	copy(headBuf[:4], lenBuf[:])
-	if _, err := io.ReadFull(zr, headBuf[4:]); err != nil {
-		return nil, fmt.Errorf("slsk: zlib decompress prefix: %w", err)
-	}
-	hr := NewReader(headBuf)
-	username, err := hr.ReadString()
+// UnpackFileSearchResponseReader streams, decompresses, and parses a FileSearchResponse from r
+// without buffering the full compressed or uncompressed payload in memory.
+func UnpackFileSearchResponseReader(r io.Reader, maxDecompressed int64, allow func(token uint32) bool) (*FileSearchResponse, error) {
+	sr, closeZlib, err := newZlibStreamReader(r, maxDecompressed)
 	if err != nil {
 		return nil, err
 	}
-	token, err := hr.ReadUint32()
+	defer closeZlib()
+
+	username, err := sr.readString()
 	if err != nil {
 		return nil, err
 	}
-
+	token, err := sr.readUint32()
+	if err != nil {
+		return nil, err
+	}
 	if allow != nil && !allow(token) {
 		return &FileSearchResponse{
 			SearchUsername: username,
@@ -575,29 +564,19 @@ func UnpackFileSearchResponseWithLimit(zlibBody []byte, maxDecompressed int64, a
 		}, nil
 	}
 
-	remainingMax := maxDecompressed - int64(len(headBuf))
-	rest, err := io.ReadAll(io.LimitReader(zr, remainingMax+1))
-	if err != nil {
-		return nil, fmt.Errorf("slsk: zlib decompress body: %w", err)
-	}
-	if int64(len(rest)) > remainingMax {
-		return nil, ErrDecompressedTooLarge
-	}
-
-	r := NewReader(rest)
-	pub, err := r.ReadFiles()
+	pub, err := sr.readFiles()
 	if err != nil {
 		return nil, err
 	}
-	slotAvail, err := r.ReadBool()
+	slotAvail, err := sr.readBool()
 	if err != nil {
 		return nil, err
 	}
-	speed, err := r.ReadUint32()
+	speed, err := sr.readUint32()
 	if err != nil {
 		return nil, err
 	}
-	queued, err := r.ReadUint32()
+	queued, err := sr.readUint32()
 	if err != nil {
 		return nil, err
 	}
@@ -609,19 +588,30 @@ func UnpackFileSearchResponseWithLimit(zlibBody []byte, maxDecompressed int64, a
 		UploadSpeed:      speed,
 		NumQueuedUploads: queued,
 	}
-	if r.HasRemaining() {
-		unk, err := r.ReadUint32()
+	hasMore, err := sr.hasRemaining()
+	if err != nil {
+		return nil, err
+	}
+	if hasMore {
+		unk, err := sr.readUint32()
 		if err != nil {
 			return nil, err
 		}
 		msg.Unknown = unk
 	}
-	if r.HasRemaining() {
-		priv, err := r.ReadFiles()
+	hasMore, err = sr.hasRemaining()
+	if err != nil {
+		return nil, err
+	}
+	if hasMore {
+		priv, err := sr.readFiles()
 		if err != nil {
 			return nil, err
 		}
 		msg.PrivateFiles = priv
+	}
+	if _, err := sr.hasRemaining(); err != nil {
+		return nil, err
 	}
 	return msg, nil
 }
@@ -769,37 +759,30 @@ func UnpackFolderContentsResponseWithLimit(
 	maxDecompressed int64,
 	allow func(token uint32, folderPath string) bool,
 ) (*FolderContentsResponse, error) {
-	if maxDecompressed <= 0 {
-		maxDecompressed = MaxDecompressedSize
-	}
-	zr, err := zlib.NewReader(bytes.NewReader(zlibBody))
-	if err != nil {
-		return nil, fmt.Errorf("slsk: invalid zlib stream: %w", err)
-	}
-	defer func() { _ = zr.Close() }()
+	return UnpackFolderContentsResponseReader(bytes.NewReader(zlibBody), maxDecompressed, allow)
+}
 
-	var hdr [8]byte
-	if _, err := io.ReadFull(zr, hdr[:]); err != nil {
-		return nil, fmt.Errorf("slsk: zlib decompress header: %w", err)
-	}
-	token := binary.LittleEndian.Uint32(hdr[0:4])
-	pathLen := binary.LittleEndian.Uint32(hdr[4:8])
-	if int64(pathLen)+8 > maxDecompressed {
-		return nil, ErrDecompressedTooLarge
-	}
-	pathBuf := make([]byte, 4+pathLen)
-	binary.LittleEndian.PutUint32(pathBuf[0:4], pathLen)
-	if pathLen > 0 {
-		if _, err := io.ReadFull(zr, pathBuf[4:]); err != nil {
-			return nil, fmt.Errorf("slsk: zlib decompress folder path: %w", err)
-		}
-	}
-	pr := NewReader(pathBuf)
-	folderPath, err := pr.ReadString()
+// UnpackFolderContentsResponseReader streams, decompresses, and parses a FolderContentsResponse from r
+// without buffering the full compressed or uncompressed payload in memory.
+func UnpackFolderContentsResponseReader(
+	r io.Reader,
+	maxDecompressed int64,
+	allow func(token uint32, folderPath string) bool,
+) (*FolderContentsResponse, error) {
+	sr, closeZlib, err := newZlibStreamReader(r, maxDecompressed)
 	if err != nil {
 		return nil, err
 	}
+	defer closeZlib()
 
+	token, err := sr.readUint32()
+	if err != nil {
+		return nil, err
+	}
+	folderPath, err := sr.readString()
+	if err != nil {
+		return nil, err
+	}
 	if allow != nil && !allow(token, folderPath) {
 		return &FolderContentsResponse{
 			Token:      token,
@@ -808,18 +791,11 @@ func UnpackFolderContentsResponseWithLimit(
 		}, nil
 	}
 
-	remainingMax := maxDecompressed - 8 - int64(pathLen)
-	rest, err := io.ReadAll(io.LimitReader(zr, remainingMax+1))
+	folders, err := sr.readShareFolders(false)
 	if err != nil {
-		return nil, fmt.Errorf("slsk: zlib decompress body: %w", err)
+		return nil, err
 	}
-	if int64(len(rest)) > remainingMax {
-		return nil, ErrDecompressedTooLarge
-	}
-
-	r := NewReader(rest)
-	folders, err := readShareFolders(r, false)
-	if err != nil {
+	if _, err := sr.hasRemaining(); err != nil {
 		return nil, err
 	}
 	return &FolderContentsResponse{
