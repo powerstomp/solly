@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { resource, watch } from 'runed';
   import { LoaderCircle, Play, Plus, Trash2 } from '@lucide/svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import { unwrap } from '$lib/api/client';
@@ -10,38 +11,47 @@
     startSearch,
     upsertWishlist,
   } from '$lib/api/generated/sdk.gen';
-  import type { SearchHistoryDto, WishlistDto } from '$lib/api/generated/types.gen';
+  import type { WishlistDto } from '$lib/api/generated/types.gen';
   import { router } from '$lib/stores/router.svelte';
   import { sse } from '$lib/stores/sse.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
   import { formatTimestamp } from '$lib/utils/format';
 
-  let wishlists = $state<WishlistDto[]>([]);
-  let history = $state<SearchHistoryDto[]>([]);
-  let loading = $state(true);
   let runningQuery = $state('');
   let newQuery = $state('');
   let autoSearch = $state(true);
 
-  async function loadAll(): Promise<void> {
-    try {
+  const dataRes = resource(
+    () => null,
+    async (_v, _prev, { signal }) => {
       const [wRes, hRes] = await Promise.all([
-        unwrap(listWishlists()),
-        unwrap(listSearchHistory({ query: { limit: 100 } })),
+        unwrap(listWishlists({ signal })),
+        unwrap(listSearchHistory({ query: { limit: 100 }, signal })),
       ]);
-      wishlists = wRes.items ?? [];
-      history = hRes.items ?? [];
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to load wishlists');
-    } finally {
-      loading = false;
-    }
-  }
+      return {
+        wishlists: wRes.items ?? [],
+        history: hRes.items ?? [],
+      };
+    },
+    { once: true },
+  );
+
+  let wishlists = $derived(dataRes.current?.wishlists ?? []);
+  let history = $derived(dataRes.current?.history ?? []);
+  let loading = $derived(dataRes.loading && !dataRes.current);
+
+  watch(
+    () => dataRes.error,
+    (err) => {
+      if (err) {
+        toasts.error(err instanceof Error ? err.message : 'Failed to load wishlists');
+      }
+    },
+  );
 
   $effect(() => {
-    void loadAll();
     return sse.on('wishlist.updated', () => {
-      void loadAll();
+      void dataRes.refetch();
     });
   });
 
@@ -52,7 +62,7 @@
     try {
       await unwrap(upsertWishlist({ body: { query: q, auto_search: autoSearch } }));
       newQuery = '';
-      await loadAll();
+      await dataRes.refetch();
       toasts.success(`Added wishlist "${q}"`);
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to add wishlist');
@@ -71,7 +81,7 @@
           },
         }),
       );
-      await loadAll();
+      await dataRes.refetch();
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to update wishlist');
     }
@@ -80,7 +90,10 @@
   async function removeWishlist(id: string): Promise<void> {
     try {
       await unwrap(deleteWishlist({ path: { id } }));
-      wishlists = wishlists.filter((w) => w.id !== id);
+      dataRes.mutate({
+        wishlists: wishlists.filter((w) => w.id !== id),
+        history,
+      });
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to delete wishlist');
     }
@@ -102,7 +115,7 @@
   async function removeHistory(query?: string): Promise<void> {
     try {
       await unwrap(deleteSearchHistory(query ? { query: { query } } : undefined));
-      await loadAll();
+      await dataRes.refetch();
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to delete history');
     }

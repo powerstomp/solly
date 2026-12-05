@@ -92,21 +92,21 @@
   .sidebar {
     display: flex;
     flex-direction: column;
-    width: 12.5rem;
+    width: 11rem;
     flex-shrink: 0;
-    background-color: var(--color-surface);
+    background-color: var(--color-rail);
     border-right: 1px solid var(--color-border);
-    padding: 0.75rem 0.5rem;
-    gap: 0.75rem;
+    padding: 0.65rem 0.45rem;
+    gap: 0.65rem;
   }
 
   .brand {
     display: flex;
     align-items: center;
     gap: 0.5rem;
-    padding: 0.25rem 0.625rem 0.5rem;
+    padding: 0.2rem 0.55rem 0.45rem;
     font-weight: 700;
-    font-size: 14px;
+    font-size: 13.5px;
     letter-spacing: -0.01em;
   }
 
@@ -136,10 +136,11 @@
     display: flex;
     align-items: center;
     gap: 0.55rem;
-    padding: 0.45rem 0.625rem;
+    padding: 0.42rem 0.55rem;
     border-radius: 6px;
     color: var(--color-text-muted);
     text-decoration: none;
+    font-size: 12.5px;
     font-weight: 500;
     transition:
       background-color 100ms ease,
@@ -147,12 +148,12 @@
   }
 
   .nav-link:hover {
-    background-color: var(--color-surface-hover);
+    background-color: var(--color-surface);
     color: var(--color-text);
   }
 
   .nav-link.active {
-    background-color: var(--color-accent-soft);
+    background-color: var(--color-surface-elevated);
     color: var(--color-text);
   }
 

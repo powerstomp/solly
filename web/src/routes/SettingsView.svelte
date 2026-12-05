@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { resource, watch } from 'runed';
   import { LoaderCircle, Plus, Save, Trash2 } from '@lucide/svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import { unwrap } from '$lib/api/client';
@@ -7,7 +8,6 @@
   import { daemonStatus } from '$lib/stores/status.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
 
-  let initial = $state<ConfigView | null>(null);
   let draft = $state<ConfigView | null>(null);
   let passwordDraft = $state('');
   let clearPassword = $state(false);
@@ -17,7 +17,6 @@
   let saving = $state(false);
 
   function hydrate(cfg: ConfigView): void {
-    initial = structuredClone(cfg);
     draft = structuredClone(cfg);
     passwordDraft = '';
     clearPassword = false;
@@ -26,18 +25,24 @@
     originsText = (cfg.allowed_origins ?? []).join(', ');
   }
 
-  async function loadConfig(): Promise<void> {
-    try {
-      const cfg = await unwrap(getConfig());
+  const configRes = resource(
+    () => null,
+    async (_v, _prev, { signal }) => {
+      const cfg = await unwrap(getConfig({ signal }));
       hydrate(cfg);
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to load config');
-    }
-  }
+      return cfg;
+    },
+    { once: true },
+  );
 
-  $effect(() => {
-    void loadConfig();
-  });
+  watch(
+    () => configRes.error,
+    (err) => {
+      if (err) {
+        toasts.error(err instanceof Error ? err.message : 'Failed to load config');
+      }
+    },
+  );
 
   function splitCommaList(raw: string): string[] {
     return raw
@@ -61,7 +66,7 @@
 
   async function handleSave(event: SubmitEvent): Promise<void> {
     event.preventDefault();
-    if (!draft || !initial) return;
+    if (!draft) return;
     saving = true;
     try {
       const patch: ConfigPatchRequest = {
@@ -110,6 +115,7 @@
       }
 
       const updated = await unwrap(patchConfig({ body: patch }));
+      configRes.mutate(updated);
       hydrate(updated);
       await daemonStatus.refresh();
       toasts.success('Configuration saved & applied');
@@ -127,7 +133,15 @@
       <div class="toolbar sticky-bar">
         <strong>Daemon Configuration</strong>
         <div class="spacer"></div>
-        <button type="button" class="btn btn-sm" onclick={loadConfig}>Reset</button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          onclick={() => {
+            if (configRes.current) hydrate(configRes.current);
+          }}
+        >
+          Reset
+        </button>
         <button type="submit" class="btn btn-sm btn-primary" disabled={saving}>
           {#if saving}
             <span class="spin" aria-hidden="true"><LoaderCircle size={13} /></span>

@@ -1,4 +1,8 @@
-export interface BrowseTreeRow {
+export const DEFAULT_FOLDER_CHILD_LIMIT = 200;
+export const FOLDER_CHILD_STEP = 200;
+
+export interface BrowseFolderRow {
+  kind: 'folder';
   path: string;
   name: string;
   depth: number;
@@ -6,6 +10,21 @@ export interface BrowseTreeRow {
   loading: boolean;
   /** null = children not fetched yet; true/false once known */
   hasChildren: boolean | null;
+}
+
+export interface BrowseMoreRow {
+  kind: 'more';
+  parentPath: string;
+  depth: number;
+  shown: number;
+  total: number;
+  remaining: number;
+}
+
+export type BrowseTreeRow = BrowseFolderRow | BrowseMoreRow;
+
+export function treeRowKey(row: BrowseTreeRow): string {
+  return row.kind === 'folder' ? row.path : `\0more\0${row.parentPath}`;
 }
 
 export function folderLeafName(path: string): string {
@@ -43,11 +62,27 @@ export function breadcrumbsForPath(path: string): Array<{ label: string; path: s
   return crumbs;
 }
 
+/** Computes a per-parent limit large enough to keep childPath visible in the slice. */
+export function limitIncludingChild(
+  children: ReadonlyArray<string>,
+  childPath: string,
+  currentLimit = DEFAULT_FOLDER_CHILD_LIMIT,
+  step = FOLDER_CHILD_STEP,
+): number {
+  const idx = children.indexOf(childPath);
+  if (idx < 0 || idx < currentLimit) {
+    return currentLimit;
+  }
+  const safeStep = Math.max(1, step);
+  return Math.ceil((idx + 1) / safeStep) * safeStep;
+}
+
 export function buildVisibleTreeRows(
-  childrenByParent: Readonly<Record<string, ReadonlyArray<string>>>,
-  expandedDirs: Readonly<Record<string, boolean>>,
-  loadingDirs: Readonly<Record<string, boolean>>,
+  childrenByParent: ReadonlyMap<string, ReadonlyArray<string>>,
+  expandedDirs: ReadonlySet<string>,
+  loadingDirs: ReadonlySet<string>,
   filterText = '',
+  childLimits: ReadonlyMap<string, number> = new Map(),
 ): BrowseTreeRow[] {
   const needle = filterText.trim().toLowerCase();
   const rows: BrowseTreeRow[] = [];
@@ -55,32 +90,48 @@ export function buildVisibleTreeRows(
 
   if (!needle) {
     const walk = (parent: string, depth: number) => {
-      const children = childrenByParent[parent];
-      if (!children) return;
-      for (const path of children) {
+      const children = childrenByParent.get(parent);
+      if (!children || children.length === 0) return;
+
+      const limit = childLimits.get(parent) ?? DEFAULT_FOLDER_CHILD_LIMIT;
+      const cap = Math.min(children.length, Math.max(0, limit));
+
+      for (let i = 0; i < cap; i++) {
+        const path = children[i]!;
         if (visited.has(path)) continue;
         visited.add(path);
-        const knownKids = childrenByParent[path];
-        const expanded = Boolean(expandedDirs[path]);
-        const loading = Boolean(loadingDirs[path]);
+        const knownKids = childrenByParent.get(path);
+        const expanded = expandedDirs.has(path);
         rows.push({
+          kind: 'folder',
           path,
           name: folderLeafName(path),
           depth,
           expanded,
-          loading,
+          loading: loadingDirs.has(path),
           hasChildren: knownKids === undefined ? null : knownKids.length > 0,
         });
         if (expanded && knownKids && knownKids.length > 0) {
           walk(path, depth + 1);
         }
       }
+
+      if (children.length > cap) {
+        rows.push({
+          kind: 'more',
+          parentPath: parent,
+          depth,
+          shown: cap,
+          total: children.length,
+          remaining: children.length - cap,
+        });
+      }
     };
     walk('', 0);
     return rows;
   }
 
-  // When filtering, memoize subtree matches in O(N) loaded nodes instead of re-walking descendants.
+  // Memoize subtree matches in O(N) loaded nodes instead of re-walking descendants.
   const memo = new Map<string, boolean>();
   const visiting = new Set<string>();
   const hasMatchInSubtree = (path: string): boolean => {
@@ -90,7 +141,7 @@ export function buildVisibleTreeRows(
     visiting.add(path);
     let matched = path.toLowerCase().includes(needle);
     if (!matched) {
-      const kids = childrenByParent[path];
+      const kids = childrenByParent.get(path);
       if (kids) {
         for (const k of kids) {
           if (hasMatchInSubtree(k)) {
@@ -106,13 +157,25 @@ export function buildVisibleTreeRows(
   };
 
   const walkFiltered = (parent: string, depth: number) => {
-    const children = childrenByParent[parent];
-    if (!children) return;
+    const children = childrenByParent.get(parent);
+    if (!children || children.length === 0) return;
+
+    const matching: string[] = [];
     for (const path of children) {
+      if (hasMatchInSubtree(path)) {
+        matching.push(path);
+      }
+    }
+    if (matching.length === 0) return;
+
+    const limit = childLimits.get(parent) ?? DEFAULT_FOLDER_CHILD_LIMIT;
+    const cap = Math.min(matching.length, Math.max(0, limit));
+
+    for (let i = 0; i < cap; i++) {
+      const path = matching[i]!;
       if (visited.has(path)) continue;
-      if (!hasMatchInSubtree(path)) continue;
       visited.add(path);
-      const knownKids = childrenByParent[path];
+      const knownKids = childrenByParent.get(path);
       let descendantMatch = false;
       if (knownKids) {
         for (const k of knownKids) {
@@ -123,16 +186,28 @@ export function buildVisibleTreeRows(
         }
       }
       rows.push({
+        kind: 'folder',
         path,
         name: folderLeafName(path),
         depth,
         expanded: descendantMatch,
-        loading: Boolean(loadingDirs[path]),
+        loading: loadingDirs.has(path),
         hasChildren: knownKids === undefined ? null : knownKids.length > 0,
       });
       if (descendantMatch && knownKids) {
         walkFiltered(path, depth + 1);
       }
+    }
+
+    if (matching.length > cap) {
+      rows.push({
+        kind: 'more',
+        parentPath: parent,
+        depth,
+        shown: cap,
+        total: matching.length,
+        remaining: matching.length - cap,
+      });
     }
   };
   walkFiltered('', 0);

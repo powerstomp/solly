@@ -102,7 +102,7 @@
     {#if daemonStatus.data.online}
       <button
         type="button"
-        class="btn btn-sm"
+        class="btn btn-sm btn-ghost"
         disabled={daemonStatus.actionBusy}
         onclick={() => daemonStatus.disconnect()}
       >
@@ -126,7 +126,13 @@
       </button>
     {/if}
 
-    <button type="button" class="btn btn-sm" title="Configure API token" onclick={onOpenAuth}>
+    <button
+      type="button"
+      class="btn btn-sm btn-ghost btn-icon"
+      title="Configure API token"
+      aria-label="Configure API token"
+      onclick={onOpenAuth}
+    >
       <KeyRound size={13} />
     </button>
   </div>
@@ -138,9 +144,10 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 0.75rem;
-    padding: 0.45rem 1rem;
-    background-color: var(--color-surface);
+    gap: 0.65rem;
+    min-height: 40px;
+    padding: 0.35rem 0.875rem;
+    background-color: var(--color-rail);
     border-bottom: 1px solid var(--color-border);
   }
 

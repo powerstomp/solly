@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { resource, watch } from 'runed';
   import { tick } from 'svelte';
   import {
     FolderOpen,
@@ -34,16 +35,11 @@
 
   type ChannelRef = { kind: 'room' | 'pm'; name: string };
 
-  let joinedRooms = $state<string[]>([]);
-  let availableRooms = $state<RoomInfo[]>([]);
   let pmPeers = $state<string[]>([]);
   let active = $state<ChannelRef | null>(null);
-  let messages = $state<ChatMessageDto[]>([]);
-  let loadingRooms = $state(true);
-  let loadingMsgs = $state(false);
   let loadingOlder = $state(false);
-  let hasMore = $state(false);
   let msgLogEl = $state<HTMLDivElement | null>(null);
+  let scrollOnNextMessages = false;
 
   let joinInput = $state('');
   let pmInput = $state('');
@@ -54,29 +50,72 @@
   let searchQuery = $state('');
   let searchResults = $state<ChatMessageDto[]>([]);
 
-  async function loadRooms(): Promise<void> {
-    try {
-      const res = await unwrap(listRooms());
-      joinedRooms = res.joined ?? [];
-      availableRooms = res.available ?? [];
+  const roomsRes = resource(
+    () => null,
+    async (_v, _prev, { signal }) => {
+      const res = await unwrap(listRooms({ signal }));
+      const joined = res.joined ?? [];
       if (!active) {
         const paramRoom = router.current.params['room'];
         const paramPm = router.current.params['pm'];
         if (paramPm) {
           if (!pmPeers.includes(paramPm)) pmPeers = [paramPm, ...pmPeers];
-          await openChannel({ kind: 'pm', name: paramPm });
+          openChannel({ kind: 'pm', name: paramPm });
         } else if (paramRoom) {
-          await openChannel({ kind: 'room', name: paramRoom });
-        } else if (joinedRooms[0]) {
-          await openChannel({ kind: 'room', name: joinedRooms[0] });
+          openChannel({ kind: 'room', name: paramRoom });
+        } else if (joined[0]) {
+          openChannel({ kind: 'room', name: joined[0] });
         }
       }
-    } catch {
-      // Handled globally if unauthorized.
-    } finally {
-      loadingRooms = false;
-    }
-  }
+      return {
+        joined,
+        available: res.available ?? ([] as RoomInfo[]),
+      };
+    },
+    { once: true, initialValue: { joined: [] as string[], available: [] as RoomInfo[] } },
+  );
+
+  let joinedRooms = $derived(roomsRes.current.joined);
+  let availableRooms = $derived(roomsRes.current.available);
+  let loadingRooms = $derived(roomsRes.loading && joinedRooms.length === 0);
+
+  const messagesRes = resource(
+    () => active,
+    async (ch, _prev, { signal }) => {
+      if (!ch) {
+        return { items: [] as ChatMessageDto[], hasMore: false };
+      }
+      const res =
+        ch.kind === 'room'
+          ? await unwrap(
+              listRoomMessages({ path: { room: ch.name }, query: { limit: 50 }, signal }),
+            )
+          : await unwrap(listPms({ path: { username: ch.name }, query: { limit: 50 }, signal }));
+      const raw = res.items ?? [];
+      if (scrollOnNextMessages) {
+        scrollOnNextMessages = false;
+        void scrollToBottom();
+      }
+      return {
+        items: toChronologicalPage(raw),
+        hasMore: raw.length >= 50,
+      };
+    },
+    { initialValue: { items: [] as ChatMessageDto[], hasMore: false } },
+  );
+
+  let messages = $derived(messagesRes.current.items);
+  let hasMore = $derived(messagesRes.current.hasMore);
+  let loadingMsgs = $derived(messagesRes.loading);
+
+  watch(
+    () => messagesRes.error,
+    (err) => {
+      if (err) {
+        toasts.error(err instanceof Error ? err.message : 'Failed to load messages');
+      }
+    },
+  );
 
   function isNearBottom(): boolean {
     if (!msgLogEl) return true;
@@ -90,29 +129,11 @@
     }
   }
 
-  async function openChannel(ch: ChannelRef): Promise<void> {
+  function openChannel(ch: ChannelRef): void {
+    scrollOnNextMessages = true;
     active = ch;
-    messages = [];
-    hasMore = false;
-    loadingMsgs = true;
+    messagesRes.mutate({ items: [], hasMore: false });
     router.navigate('chat', ch.kind === 'room' ? { room: ch.name } : { pm: ch.name }, true);
-    try {
-      const res =
-        ch.kind === 'room'
-          ? await unwrap(listRoomMessages({ path: { room: ch.name }, query: { limit: 50 } }))
-          : await unwrap(listPms({ path: { username: ch.name }, query: { limit: 50 } }));
-      if (active?.kind !== ch.kind || active?.name !== ch.name) return;
-      const items = res.items ?? [];
-      messages = toChronologicalPage(items);
-      hasMore = items.length >= 50;
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to load messages');
-    } finally {
-      if (active?.kind === ch.kind && active?.name === ch.name) {
-        loadingMsgs = false;
-        void scrollToBottom();
-      }
-    }
   }
 
   async function loadOlder(): Promise<void> {
@@ -140,8 +161,10 @@
             );
       if (active?.kind !== target.kind || active?.name !== target.name) return;
       const older = res.items ?? [];
-      hasMore = older.length >= 50;
-      messages = prependOlderPage(messages, older);
+      messagesRes.mutate({
+        items: prependOlderPage(messages, older),
+        hasMore: older.length >= 50,
+      });
       await tick();
       if (msgLogEl) {
         msgLogEl.scrollTop = prevTop + (msgLogEl.scrollHeight - prevHeight);
@@ -154,19 +177,20 @@
   }
 
   $effect(() => {
-    void loadRooms();
-
     const offRoom = sse.on('chat.message', (ev) => {
       if (active?.kind === 'room' && active.name === ev.room) {
         const stick = isNearBottom();
-        messages = appendLiveMessage(messages, {
-          id: ev.id,
-          kind: 'room',
-          channel: ev.room,
-          sender: ev.sender,
-          body: ev.body,
-          is_outgoing: ev.is_outgoing,
-          timestamp: new Date(ev.timestamp * 1000).toISOString(),
+        messagesRes.mutate({
+          items: appendLiveMessage(messages, {
+            id: ev.id,
+            kind: 'room',
+            channel: ev.room,
+            sender: ev.sender,
+            body: ev.body,
+            is_outgoing: ev.is_outgoing,
+            timestamp: new Date(ev.timestamp * 1000).toISOString(),
+          }),
+          hasMore,
         });
         if (stick) void scrollToBottom();
       }
@@ -178,14 +202,17 @@
       }
       if (active?.kind === 'pm' && active.name === ev.peer) {
         const stick = isNearBottom();
-        messages = appendLiveMessage(messages, {
-          id: ev.id,
-          kind: 'pm',
-          channel: ev.peer,
-          sender: ev.sender,
-          body: ev.body,
-          is_outgoing: ev.is_outgoing,
-          timestamp: new Date(ev.timestamp * 1000).toISOString(),
+        messagesRes.mutate({
+          items: appendLiveMessage(messages, {
+            id: ev.id,
+            kind: 'pm',
+            channel: ev.peer,
+            sender: ev.sender,
+            body: ev.body,
+            is_outgoing: ev.is_outgoing,
+            timestamp: new Date(ev.timestamp * 1000).toISOString(),
+          }),
+          hasMore,
         });
         if (stick) void scrollToBottom();
       }
@@ -204,8 +231,8 @@
     try {
       await unwrap(joinRoom({ path: { room } }));
       joinInput = '';
-      await loadRooms();
-      await openChannel({ kind: 'room', name: room });
+      await roomsRes.refetch();
+      openChannel({ kind: 'room', name: room });
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to join room');
     }
@@ -214,10 +241,13 @@
   async function handleLeaveRoom(room: string): Promise<void> {
     try {
       await unwrap(leaveRoom({ path: { room } }));
-      joinedRooms = joinedRooms.filter((r) => r !== room);
+      roomsRes.mutate({
+        joined: joinedRooms.filter((r) => r !== room),
+        available: availableRooms,
+      });
       if (active?.kind === 'room' && active.name === room) {
         active = null;
-        messages = [];
+        messagesRes.mutate({ items: [], hasMore: false });
       }
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to leave room');
@@ -232,7 +262,7 @@
       pmPeers = [user, ...pmPeers];
     }
     pmInput = '';
-    void openChannel({ kind: 'pm', name: user });
+    openChannel({ kind: 'pm', name: user });
   }
 
   async function handleSend(event: SubmitEvent): Promise<void> {
@@ -246,7 +276,10 @@
           ? await unwrap(sayRoom({ path: { room: active.name }, body: { body } }))
           : await unwrap(sendPm({ path: { username: active.name }, body: { body } }));
       composer = '';
-      messages = appendLiveMessage(messages, msg);
+      messagesRes.mutate({
+        items: appendLiveMessage(messages, msg),
+        hasMore,
+      });
       void scrollToBottom();
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to send message');
@@ -272,13 +305,13 @@
   <aside class="channels-pane">
     <form class="pane-form" onsubmit={handleJoinRoom}>
       <input
-        class="field grow"
+        class="field field-sm grow"
         type="text"
         bind:value={joinInput}
         placeholder="Join room..."
         aria-label="Room name"
       />
-      <button type="submit" class="btn btn-sm btn-primary" disabled={!joinInput.trim()}>
+      <button type="submit" class="btn btn-sm btn-icon btn-primary" disabled={!joinInput.trim()}>
         <Plus size={13} />
       </button>
     </form>
@@ -309,13 +342,13 @@
 
     <form class="pane-form" onsubmit={handleOpenPm}>
       <input
-        class="field grow"
+        class="field field-sm grow"
         type="text"
         bind:value={pmInput}
         placeholder="DM username..."
         aria-label="Direct message username"
       />
-      <button type="submit" class="btn btn-sm" disabled={!pmInput.trim()}>
+      <button type="submit" class="btn btn-sm btn-icon" disabled={!pmInput.trim()}>
         <MessageSquare size={13} />
       </button>
     </form>
@@ -346,8 +379,8 @@
               class="ch-btn muted"
               onclick={async () => {
                 await unwrap(joinRoom({ path: { room: r.name } }));
-                await loadRooms();
-                await openChannel({ kind: 'room', name: r.name });
+                await roomsRes.refetch();
+                openChannel({ kind: 'room', name: r.name });
               }}
             >
               <span>#{r.name}</span>

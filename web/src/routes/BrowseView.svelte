@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { resource } from 'runed';
-  import { untrack } from 'svelte';
+  import { Debounced, PersistedState, resource, watch } from 'runed';
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import {
     AlertCircle,
     ArrowUp,
@@ -22,7 +22,11 @@
     ancestorChain,
     breadcrumbsForPath,
     buildVisibleTreeRows,
+    DEFAULT_FOLDER_CHILD_LIMIT,
+    FOLDER_CHILD_STEP,
     folderLeafName,
+    limitIncludingChild,
+    treeRowKey,
   } from '$lib/stores/browseTree';
   import { router } from '$lib/stores/router.svelte';
   import { sse } from '$lib/stores/sse.svelte';
@@ -30,55 +34,76 @@
   import { transfersStore } from '$lib/stores/transfers.svelte';
   import { formatAudioQuality, formatBytes, formatDuration } from '$lib/utils/format';
 
-  const INITIAL_TREE_BATCH = 150;
-  const TREE_FRAME_BATCH = 600;
-
   let usernameInput = $state(router.current.params['user'] ?? '');
   let activeUser = $state(router.current.params['user'] ?? '');
   let currentPath = $state(router.current.params['path'] ?? '');
   let folderFilterInput = $state('');
-  let folderFilter = $state('');
-  let folderFilterTimer: ReturnType<typeof setTimeout> | undefined;
-  let renderedLimit = $state(INITIAL_TREE_BATCH);
+  const debouncedFilter = new Debounced(() => folderFilterInput, 120);
+  let folderFilter = $derived(folderFilterInput.trim() ? debouncedFilter.current : '');
+
   let refreshSeq = $state(0);
   let forceNextRefresh = false;
   let downloadingFolder = $state('');
 
-  let childrenByParent = $state<Record<string, string[]>>({});
-  let expandedDirs = $state<Record<string, boolean>>({});
-  let loadingDirs = $state<Record<string, boolean>>({});
+  const treeWidth = new PersistedState<number>('sovlseek.browse_tree_width', 360);
+  let resizingTree = $state(false);
+  let resizeStartX = 0;
+  let resizeStartWidth = 360;
+
+  function clampTreeWidth(px: number): number {
+    return Math.max(220, Math.min(640, Math.round(px)));
+  }
+
+  function startTreeResize(event: PointerEvent): void {
+    const target = event.currentTarget;
+    if (!(target instanceof HTMLElement)) return;
+    target.setPointerCapture(event.pointerId);
+    resizingTree = true;
+    resizeStartX = event.clientX;
+    resizeStartWidth = clampTreeWidth(treeWidth.current);
+  }
+
+  function moveTreeResize(event: PointerEvent): void {
+    if (!resizingTree) return;
+    treeWidth.current = clampTreeWidth(resizeStartWidth + (event.clientX - resizeStartX));
+  }
+
+  function stopTreeResize(event: PointerEvent): void {
+    if (!resizingTree) return;
+    resizingTree = false;
+    const target = event.currentTarget;
+    if (target instanceof HTMLElement && target.hasPointerCapture(event.pointerId)) {
+      target.releasePointerCapture(event.pointerId);
+    }
+  }
+
+  function keyTreeResize(event: KeyboardEvent): void {
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      treeWidth.current = clampTreeWidth(treeWidth.current - 24);
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      treeWidth.current = clampTreeWidth(treeWidth.current + 24);
+    }
+  }
+
+  const childrenByParent = new SvelteMap<string, string[]>();
+  const expandedDirs = new SvelteSet<string>();
+  const loadingDirs = new SvelteSet<string>();
+  const childLimits = new SvelteMap<string, number>();
 
   function resetTreeState(): void {
-    clearTimeout(folderFilterTimer);
-    childrenByParent = {};
-    expandedDirs = {};
-    loadingDirs = {};
+    childrenByParent.clear();
+    expandedDirs.clear();
+    loadingDirs.clear();
+    childLimits.clear();
     folderFilterInput = '';
-    folderFilter = '';
-    renderedLimit = INITIAL_TREE_BATCH;
+    debouncedFilter.setImmediately('');
   }
 
-  function handleFilterInput(): void {
-    clearTimeout(folderFilterTimer);
-    if (!folderFilterInput.trim()) {
-      folderFilter = '';
-      renderedLimit = INITIAL_TREE_BATCH;
-      return;
-    }
-    folderFilterTimer = setTimeout(() => {
-      folderFilter = folderFilterInput;
-      renderedLimit = INITIAL_TREE_BATCH;
-    }, 120);
-  }
-
-  $effect(() => {
-    return () => clearTimeout(folderFilterTimer);
-  });
-
-  $effect(() => {
-    const paramUser = router.current.params['user'] ?? '';
-    const paramPath = router.current.params['path'] ?? '';
-    untrack(() => {
+  watch(
+    () => [router.current.params['user'] ?? '', router.current.params['path'] ?? ''] as const,
+    ([paramUser, paramPath]) => {
       if (paramUser !== activeUser) {
         usernameInput = paramUser;
         activeUser = paramUser;
@@ -87,8 +112,9 @@
       } else if (paramPath !== currentPath) {
         currentPath = paramPath;
       }
-    });
-  });
+    },
+    { lazy: true },
+  );
 
   $effect(() => {
     return sse.on('browse.updated', (ev) => {
@@ -100,8 +126,8 @@
   });
 
   async function loadFolderChildren(user: string, path: string): Promise<void> {
-    if (!user || loadingDirs[path]) return;
-    loadingDirs = { ...loadingDirs, [path]: true };
+    if (!user || loadingDirs.has(path)) return;
+    loadingDirs.add(path);
     try {
       const res = await unwrap(
         browseUserChildren({
@@ -110,31 +136,44 @@
         }),
       );
       if (activeUser !== user) return;
-      childrenByParent = { ...childrenByParent, [path]: res.subfolders ?? [] };
+      childrenByParent.set(path, res.subfolders ?? []);
     } catch {
       // Non-fatal for background ancestor expansion; primary view handles errors.
     } finally {
       if (activeUser === user) {
-        const next = { ...loadingDirs };
-        delete next[path];
-        loadingDirs = next;
+        loadingDirs.delete(path);
+      }
+    }
+  }
+
+  function revealTargetChildren(targetPath: string): void {
+    const crumbs = breadcrumbsForPath(targetPath);
+    const ancestors = ancestorChain(targetPath);
+    for (let i = 0; i < ancestors.length && i < crumbs.length; i++) {
+      const parent = ancestors[i]!;
+      const child = crumbs[i]!.path;
+      const kids = childrenByParent.get(parent);
+      if (!kids) continue;
+      const curLimit = childLimits.get(parent) ?? DEFAULT_FOLDER_CHILD_LIMIT;
+      const needed = limitIncludingChild(kids, child, curLimit, FOLDER_CHILD_STEP);
+      if (needed > curLimit) {
+        childLimits.set(parent, needed);
       }
     }
   }
 
   async function syncTreeForPath(user: string, targetPath: string): Promise<void> {
     const ancestors = ancestorChain(targetPath);
-    if (ancestors.length > 0) {
-      const nextExp = { ...expandedDirs };
-      for (const anc of ancestors) {
-        if (anc) nextExp[anc] = true;
-      }
-      expandedDirs = nextExp;
+    for (const anc of ancestors) {
+      if (anc) expandedDirs.add(anc);
     }
     const parentsToLoad = ancestors.length > 0 ? ancestors : [''];
-    const missing = parentsToLoad.filter((p) => !(p in childrenByParent) && !loadingDirs[p]);
+    const missing = parentsToLoad.filter((p) => !childrenByParent.has(p) && !loadingDirs.has(p));
     if (missing.length > 0) {
       await Promise.all(missing.map((p) => loadFolderChildren(user, p)));
+    }
+    if (activeUser === user && targetPath) {
+      revealTargetChildren(targetPath);
     }
   }
 
@@ -157,7 +196,7 @@
         }),
       );
       if (activeUser === params.user) {
-        childrenByParent = { ...childrenByParent, [params.path]: res.subfolders ?? [] };
+        childrenByParent.set(params.path, res.subfolders ?? []);
         void syncTreeForPath(params.user, params.path);
       }
       return res;
@@ -184,15 +223,27 @@
   }
 
   async function toggleExpand(folderPath: string): Promise<void> {
-    const nextExpanded = !expandedDirs[folderPath];
-    expandedDirs = { ...expandedDirs, [folderPath]: nextExpanded };
-    if (nextExpanded && !(folderPath in childrenByParent)) {
+    if (expandedDirs.has(folderPath)) {
+      expandedDirs.delete(folderPath);
+      return;
+    }
+    expandedDirs.add(folderPath);
+    if (!childrenByParent.has(folderPath)) {
       await loadFolderChildren(activeUser, folderPath);
     }
   }
 
+  function showMoreChildren(parentPath: string, increment: number): void {
+    const current = childLimits.get(parentPath) ?? DEFAULT_FOLDER_CHILD_LIMIT;
+    childLimits.set(parentPath, current + increment);
+  }
+
+  function showAllChildren(parentPath: string, total: number): void {
+    childLimits.set(parentPath, total);
+  }
+
   function collapseTree(): void {
-    expandedDirs = {};
+    expandedDirs.clear();
   }
 
   function goUp(): void {
@@ -250,10 +301,21 @@
     if (!(target instanceof Element)) return;
     const btn = target.closest<HTMLElement>('button[data-action]');
     if (!btn) return;
+    const action = btn.dataset.action;
+    if (action === 'more') {
+      const parent = btn.dataset.parent ?? '';
+      showMoreChildren(parent, FOLDER_CHILD_STEP);
+      return;
+    }
+    if (action === 'more-all') {
+      const parent = btn.dataset.parent ?? '';
+      const total = Number(btn.dataset.total ?? '0');
+      if (total > 0) showAllChildren(parent, total);
+      return;
+    }
     const row = btn.closest<HTMLElement>('[data-path]');
     const path = row?.dataset.path;
     if (!path) return;
-    const action = btn.dataset.action;
     if (action === 'toggle') {
       void toggleExpand(path);
     } else if (action === 'select') {
@@ -264,61 +326,16 @@
   }
 
   let files = $derived(childrenRes.current?.files ?? []);
-  let rootFolders = $derived(childrenByParent[''] ?? []);
+  let rootFolders = $derived(childrenByParent.get('') ?? []);
   let treeRows = $derived(
-    buildVisibleTreeRows(childrenByParent, expandedDirs, loadingDirs, folderFilter),
-  );
-  let visibleTreeRows = $derived(
-    treeRows.length > renderedLimit ? treeRows.slice(0, renderedLimit) : treeRows,
+    buildVisibleTreeRows(childrenByParent, expandedDirs, loadingDirs, folderFilter, childLimits),
   );
   let breadcrumbs = $derived(breadcrumbsForPath(currentPath));
-  let hasExpanded = $derived(Object.values(expandedDirs).some(Boolean));
+  let hasExpanded = $derived(expandedDirs.size > 0);
   let currentFolderBytes = $derived(files.reduce((sum, f) => sum + f.size, 0));
   let isInitialLoad = $derived(childrenRes.loading && !childrenRes.current);
   let currentFolderName = $derived(folderLeafName(currentPath));
-
-  $effect(() => {
-    const total = treeRows.length;
-    const limit = renderedLimit;
-    if (total <= limit) return;
-    const id = requestAnimationFrame(() => {
-      renderedLimit = Math.min(total, limit + TREE_FRAME_BATCH);
-    });
-    return () => cancelAnimationFrame(id);
-  });
 </script>
-
-<!-- Reusable SVG icon symbols so large directory trees mount zero Svelte icon components per row -->
-<svg class="icon-sprite" aria-hidden="true" width="0" height="0">
-  <defs>
-    <symbol id="browse-chev-right" viewBox="0 0 24 24">
-      <path d="m9 18 6-6-6-6" />
-    </symbol>
-    <symbol id="browse-chev-down" viewBox="0 0 24 24">
-      <path d="m6 9 6 6 6-6" />
-    </symbol>
-    <symbol id="browse-folder" viewBox="0 0 24 24">
-      <path
-        d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
-      />
-    </symbol>
-    <symbol id="browse-folder-open" viewBox="0 0 24 24">
-      <path
-        d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"
-      />
-    </symbol>
-    <symbol id="browse-folder-down" viewBox="0 0 24 24">
-      <path
-        d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
-      />
-      <path d="M12 10v6" />
-      <path d="m15 13-3 3-3-3" />
-    </symbol>
-    <symbol id="browse-loader" viewBox="0 0 24 24">
-      <path d="M21 12a9 9 0 1 1-6.219-8.56" />
-    </symbol>
-  </defs>
-</svg>
 
 <section class="browse-page" aria-label="Browse peer shares">
   <form class="toolbar" onsubmit={openUser}>
@@ -415,219 +432,242 @@
       </div>
     </nav>
 
-    {#if childrenRes.loading && !isInitialLoad}
-      <div class="loading-bar" aria-hidden="true"></div>
-    {/if}
+    <div class="browse-stage">
+      {#if childrenRes.loading && !isInitialLoad}
+        <div class="loading-bar" aria-hidden="true"></div>
+      {/if}
 
-    {#if isInitialLoad}
-      <LoadingState
-        title="Fetching {activeUser}'s shared folders..."
-        hint="Contacting peer over Soulseek. Large libraries may take a few seconds."
-      />
-    {:else if childrenRes.error}
-      <div class="state-center" role="alert">
-        <span class="state-icon"><AlertCircle size={26} /></span>
-        <h3 class="state-title">Could not load shares for {activeUser}</h3>
-        <p class="state-hint">
-          {childrenRes.error instanceof Error ? childrenRes.error.message : 'Failed to load shares'}
-        </p>
-        <div class="retry-row">
-          <button type="button" class="btn btn-primary" onclick={() => childrenRes.refetch()}>
-            <RotateCcw size={13} />
-            Retry
-          </button>
-          <button type="button" class="btn" onclick={handleRefresh}>
-            <RefreshCw size={13} />
-            Refresh from peer
-          </button>
-        </div>
-      </div>
-    {:else}
-      <div class="browse-split">
-        <aside class="folders-pane" aria-label="Folder directory tree">
-          <div class="pane-head">
-            <div class="pane-title-row">
-              <span class="pane-title">
-                Folders
-                {#if treeRows.length > visibleTreeRows.length}
-                  <span class="muted tabular-nums">
-                    ({visibleTreeRows.length.toLocaleString()}/{treeRows.length.toLocaleString()})
-                  </span>
-                {/if}
-              </span>
-              <div class="pane-actions">
-                {#if currentPath}
-                  <button
-                    type="button"
-                    class="mini-link"
-                    onclick={() => enterFolder('')}
-                    title="Jump to root"
-                  >
-                    Root
-                  </button>
-                {/if}
-                {#if hasExpanded}
-                  <button
-                    type="button"
-                    class="mini-link"
-                    onclick={collapseTree}
-                    title="Collapse all folders"
-                  >
-                    Collapse
-                  </button>
-                {/if}
-              </div>
-            </div>
-            {#if rootFolders.length > 0 || Object.keys(childrenByParent).length > 1}
-              <input
-                class="field folder-filter"
-                type="search"
-                bind:value={folderFilterInput}
-                oninput={handleFilterInput}
-                placeholder="Filter loaded folders..."
-                aria-label="Filter loaded folders"
-              />
-            {/if}
+      {#if isInitialLoad}
+        <LoadingState
+          title="Fetching {activeUser}'s shared folders..."
+          hint="Contacting peer over Soulseek. Large libraries may take a few seconds."
+        />
+      {:else if childrenRes.error}
+        <div class="state-center" role="alert">
+          <span class="state-icon"><AlertCircle size={26} /></span>
+          <h3 class="state-title">Could not load shares for {activeUser}</h3>
+          <p class="state-hint">
+            {childrenRes.error instanceof Error
+              ? childrenRes.error.message
+              : 'Failed to load shares'}
+          </p>
+          <div class="retry-row">
+            <button type="button" class="btn btn-primary" onclick={() => childrenRes.refetch()}>
+              <RotateCcw size={13} />
+              Retry
+            </button>
+            <button type="button" class="btn" onclick={handleRefresh}>
+              <RefreshCw size={13} />
+              Refresh from peer
+            </button>
           </div>
-
-          {#if loadingDirs[''] && treeRows.length === 0}
-            <p class="muted pad">Loading directory tree...</p>
-          {:else if treeRows.length === 0}
-            <p class="muted pad">
-              {folderFilter.trim() ? 'No matching loaded folders' : 'No shared folders'}
-            </p>
-          {:else}
-            <!-- svelte-ignore a11y_click_events_have_key_events -->
-            <ul
-              class="folder-list"
-              role="tree"
-              aria-label="Shared directories"
-              onclick={handleTreeClick}
-            >
-              {#each visibleTreeRows as row (row.path)}
-                {@const selected = currentPath === row.path}
-                <li
-                  class="tree-row"
-                  class:selected
-                  data-path={row.path}
-                  role="treeitem"
-                  aria-expanded={row.hasChildren === false ? undefined : row.expanded}
-                  aria-selected={selected}
-                  style:padding-left="{0.35 + row.depth * 0.9}rem"
-                >
-                  {#if row.loading}
-                    <span class="tree-chevron spin" aria-hidden="true">
-                      <svg class="tree-ico" width="12" height="12">
-                        <use href="#browse-loader" />
-                      </svg>
-                    </span>
-                  {:else if row.hasChildren === false}
-                    <span class="tree-leaf-spacer" aria-hidden="true"></span>
-                  {:else}
+        </div>
+      {:else}
+        <div class="browse-split" style:--tree-width="{clampTreeWidth(treeWidth.current)}px">
+          <aside class="folders-pane" aria-label="Folder directory tree">
+            <div class="pane-head">
+              <div class="pane-title-row">
+                <span class="pane-title">Folders</span>
+                <div class="pane-actions">
+                  {#if currentPath}
                     <button
                       type="button"
-                      class="tree-chevron"
-                      data-action="toggle"
-                      aria-label={row.expanded ? `Collapse ${row.name}` : `Expand ${row.name}`}
+                      class="mini-link"
+                      onclick={() => enterFolder('')}
+                      title="Jump to root"
                     >
-                      <svg class="tree-ico" width="13" height="13" aria-hidden="true">
-                        <use href={row.expanded ? '#browse-chev-down' : '#browse-chev-right'} />
-                      </svg>
+                      Root
                     </button>
                   {/if}
-
-                  <button type="button" class="folder-btn" data-action="select" title={row.path}>
-                    <svg class="tree-ico tree-ico-folder" width="14" height="14" aria-hidden="true">
-                      <use
-                        href={row.expanded || selected ? '#browse-folder-open' : '#browse-folder'}
-                      />
-                    </svg>
-                    <span>{row.name}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    class="btn btn-sm tree-dl-btn"
-                    data-action="download"
-                    title="Download folder"
-                    disabled={downloadingFolder === row.path}
-                  >
-                    {#if downloadingFolder === row.path}
-                      <span class="spin" aria-hidden="true">
-                        <svg class="tree-ico" width="12" height="12">
-                          <use href="#browse-loader" />
-                        </svg>
-                      </span>
-                    {:else}
-                      <svg class="tree-ico" width="12" height="12" aria-hidden="true">
-                        <use href="#browse-folder-down" />
-                      </svg>
-                    {/if}
-                  </button>
-                </li>
-              {/each}
-            </ul>
-          {/if}
-        </aside>
-
-        <div class="files-pane">
-          <div class="files-head">
-            <span class="files-folder-name" title={currentPath}>{currentFolderName}</span>
-            <span class="muted tabular-nums">
-              {files.length} file{files.length === 1 ? '' : 's'}
-              {#if files.length > 0}
-                · {formatBytes(currentFolderBytes)}
+                  {#if hasExpanded}
+                    <button
+                      type="button"
+                      class="mini-link"
+                      onclick={collapseTree}
+                      title="Collapse all folders"
+                    >
+                      Collapse
+                    </button>
+                  {/if}
+                </div>
+              </div>
+              {#if rootFolders.length > 0 || childrenByParent.size > 1}
+                <input
+                  class="field field-sm"
+                  type="search"
+                  bind:value={folderFilterInput}
+                  placeholder="Filter loaded folders..."
+                  aria-label="Filter loaded folders"
+                />
               {/if}
-            </span>
+            </div>
+
+            {#if loadingDirs.has('') && treeRows.length === 0}
+              <p class="muted pad">Loading directory tree...</p>
+            {:else if treeRows.length === 0}
+              <p class="muted pad">
+                {folderFilter.trim() ? 'No matching loaded folders' : 'No shared folders'}
+              </p>
+            {:else}
+              <!-- svelte-ignore a11y_click_events_have_key_events -->
+              <ul
+                class="folder-list"
+                role="tree"
+                aria-label="Shared directories"
+                onclick={handleTreeClick}
+              >
+                {#each treeRows as row (treeRowKey(row))}
+                  {#if row.kind === 'more'}
+                    <li
+                      class="tree-row tree-more-row"
+                      style:padding-left="{0.5 + row.depth * 0.9}rem"
+                    >
+                      <button
+                        type="button"
+                        class="more-btn"
+                        data-action="more"
+                        data-parent={row.parentPath}
+                      >
+                        +{Math.min(FOLDER_CHILD_STEP, row.remaining).toLocaleString()} more ({row.remaining.toLocaleString()}
+                        left)
+                      </button>
+                      {#if row.remaining > FOLDER_CHILD_STEP}
+                        <button
+                          type="button"
+                          class="mini-link"
+                          data-action="more-all"
+                          data-parent={row.parentPath}
+                          data-total={row.total}
+                        >
+                          Show all
+                        </button>
+                      {/if}
+                    </li>
+                  {:else}
+                    {@const selected = currentPath === row.path}
+                    <li
+                      class="tree-row"
+                      class:selected
+                      class:leaf={row.hasChildren === false}
+                      data-path={row.path}
+                      role="treeitem"
+                      aria-expanded={row.hasChildren === false ? undefined : row.expanded}
+                      aria-selected={selected}
+                      style:padding-left="{0.35 +
+                        row.depth * 0.9 +
+                        (row.hasChildren === false ? 1.25 : 0)}rem"
+                    >
+                      {#if row.loading}
+                        <span class="tree-chevron ico ico-loader spin" aria-hidden="true"></span>
+                      {:else if row.hasChildren !== false}
+                        <button
+                          type="button"
+                          class="tree-chevron ico ico-chev"
+                          class:expanded={row.expanded}
+                          data-action="toggle"
+                          aria-label={row.expanded ? `Collapse ${row.name}` : `Expand ${row.name}`}
+                        ></button>
+                      {/if}
+
+                      <button
+                        type="button"
+                        class="folder-btn"
+                        class:open={row.expanded || selected}
+                        data-action="select"
+                        title={row.path}
+                      >
+                        {row.name}
+                      </button>
+
+                      <button
+                        type="button"
+                        class="tree-dl-btn ico ico-dl"
+                        class:busy={downloadingFolder === row.path}
+                        class:spin={downloadingFolder === row.path}
+                        data-action="download"
+                        title="Download folder"
+                        aria-label="Download {row.name}"
+                        disabled={downloadingFolder === row.path}
+                      ></button>
+                    </li>
+                  {/if}
+                {/each}
+              </ul>
+            {/if}
+          </aside>
+
+          <button
+            type="button"
+            class="split-resizer"
+            class:dragging={resizingTree}
+            aria-label="Resize folder pane"
+            onpointerdown={startTreeResize}
+            onpointermove={moveTreeResize}
+            onpointerup={stopTreeResize}
+            onpointercancel={stopTreeResize}
+            onkeydown={keyTreeResize}
+          ></button>
+
+          <div class="files-pane">
+            <div class="files-head">
+              <span class="files-folder-name" title={currentPath}>{currentFolderName}</span>
+              <span class="muted tabular-nums">
+                {files.length} file{files.length === 1 ? '' : 's'}
+                {#if files.length > 0}
+                  · {formatBytes(currentFolderBytes)}
+                {/if}
+              </span>
+            </div>
+
+            {#snippet nameCell(f: RemoteFileDto)}
+              <span title={f.name}>{f.name}</span>
+            {/snippet}
+
+            {#snippet qualCell(f: RemoteFileDto)}
+              <span class="tabular-nums">{formatAudioQuality(f)}</span>
+            {/snippet}
+
+            {#snippet sizeCell(f: RemoteFileDto)}
+              <span class="tabular-nums">{formatBytes(f.size)}</span>
+            {/snippet}
+
+            {#snippet lenCell(f: RemoteFileDto)}
+              <span class="tabular-nums">{formatDuration(f.duration)}</span>
+            {/snippet}
+
+            {#snippet dlCell(f: RemoteFileDto)}
+              <button
+                type="button"
+                class="btn btn-sm btn-ghost btn-icon row-dl-btn"
+                title="Download file"
+                aria-label="Download {f.name}"
+                onclick={() => downloadFile(f)}
+              >
+                <Download size={13} />
+              </button>
+            {/snippet}
+
+            <DataTable
+              rows={files}
+              rowKey={(f) => f.name}
+              loading={childrenRes.loading}
+              loadingText="Loading folder contents..."
+              columns={[
+                { key: 'name', label: 'File', width: '48%', cell: nameCell },
+                { key: 'quality', label: 'Quality', width: '22%', cell: qualCell },
+                { key: 'size', label: 'Size', align: 'right', width: '14%', cell: sizeCell },
+                { key: 'len', label: 'Length', align: 'right', width: '10%', cell: lenCell },
+                { key: 'dl', label: '', align: 'right', width: '44px', cell: dlCell },
+              ] satisfies Array<TableColumn<RemoteFileDto>>}
+              onRowDoubleClick={downloadFile}
+              emptyText={treeRows.length > 0
+                ? 'Select a folder in the tree to view its files'
+                : 'No files in this directory'}
+            />
           </div>
-
-          {#snippet nameCell(f: RemoteFileDto)}
-            <span title={f.name}>{f.name}</span>
-          {/snippet}
-
-          {#snippet qualCell(f: RemoteFileDto)}
-            <span class="tabular-nums">{formatAudioQuality(f)}</span>
-          {/snippet}
-
-          {#snippet sizeCell(f: RemoteFileDto)}
-            <span class="tabular-nums">{formatBytes(f.size)}</span>
-          {/snippet}
-
-          {#snippet lenCell(f: RemoteFileDto)}
-            <span class="tabular-nums">{formatDuration(f.duration)}</span>
-          {/snippet}
-
-          {#snippet dlCell(f: RemoteFileDto)}
-            <button
-              type="button"
-              class="btn btn-sm btn-primary"
-              title="Download file"
-              onclick={() => downloadFile(f)}
-            >
-              <Download size={12} />
-            </button>
-          {/snippet}
-
-          <DataTable
-            rows={files}
-            rowKey={(f) => f.name}
-            loading={childrenRes.loading}
-            loadingText="Loading folder contents..."
-            columns={[
-              { key: 'name', label: 'File', width: '48%', cell: nameCell },
-              { key: 'quality', label: 'Quality', width: '22%', cell: qualCell },
-              { key: 'size', label: 'Size', align: 'right', width: '14%', cell: sizeCell },
-              { key: 'len', label: 'Length', align: 'right', width: '10%', cell: lenCell },
-              { key: 'dl', label: '', align: 'right', width: '50px', cell: dlCell },
-            ] satisfies Array<TableColumn<RemoteFileDto>>}
-            onRowDoubleClick={downloadFile}
-            emptyText={treeRows.length > 0
-              ? 'Select a folder in the tree to view its files'
-              : 'No files in this directory'}
-          />
         </div>
-      </div>
-    {/if}
+      {/if}
+    </div>
   {:else}
     <div class="state-center">
       <span class="state-icon"><FolderOpen size={30} /></span>
@@ -659,7 +699,7 @@
     display: flex;
     align-items: center;
     gap: 0.55rem;
-    padding: 0.45rem 0.875rem;
+    padding: 0.4rem 0.875rem;
     border-bottom: 1px solid var(--color-border);
     background-color: var(--color-bg);
     font-size: 12.5px;
@@ -669,7 +709,8 @@
   .crumbs {
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    overflow-x: auto;
     gap: 0.2rem;
     min-width: 0;
   }
@@ -681,7 +722,8 @@
     border-radius: 4px;
     color: var(--color-accent);
     font-size: 12.5px;
-    max-width: 24rem;
+    max-width: 22rem;
+    flex-shrink: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -707,9 +749,17 @@
     margin-top: 0.25rem;
   }
 
+  .browse-stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
   .browse-split {
     display: grid;
-    grid-template-columns: 20rem 1fr;
+    grid-template-columns: var(--tree-width, 360px) 5px 1fr;
     flex: 1;
     min-height: 0;
   }
@@ -717,9 +767,26 @@
   .folders-pane {
     display: flex;
     flex-direction: column;
-    border-right: 1px solid var(--color-border);
     background-color: var(--color-surface);
+    min-width: 0;
     min-height: 0;
+  }
+
+  .split-resizer {
+    border: none;
+    padding: 0;
+    margin: 0;
+    width: 5px;
+    cursor: col-resize;
+    background-color: var(--color-border);
+    transition: background-color 120ms ease;
+  }
+
+  .split-resizer:hover,
+  .split-resizer.dragging,
+  .split-resizer:focus-visible {
+    background-color: var(--color-accent);
+    outline: none;
   }
 
   .pane-head {
@@ -755,43 +822,20 @@
     padding: 0;
     font-size: 11.5px;
     color: var(--color-accent);
+    flex-shrink: 0;
   }
 
   .mini-link:hover {
     text-decoration: underline;
   }
 
-  .folder-filter {
-    padding: 0.25rem 0.5rem;
-    font-size: 12px;
-  }
-
   .folder-list {
+    display: block;
     list-style: none;
     margin: 0;
     padding: 0.3rem;
-    display: flex;
-    flex-direction: column;
-    gap: 0.1rem;
     overflow-y: auto;
     flex: 1;
-  }
-
-  .icon-sprite {
-    position: absolute;
-    width: 0;
-    height: 0;
-    overflow: hidden;
-    pointer-events: none;
-  }
-
-  .tree-ico {
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 2;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-    flex-shrink: 0;
   }
 
   .tree-row {
@@ -799,12 +843,11 @@
     align-items: center;
     gap: 0.15rem;
     height: 26px;
+    margin-bottom: 1px;
     border-radius: 5px;
     padding-right: 0.2rem;
     min-width: 0;
-    content-visibility: auto;
-    contain-intrinsic-size: auto 26px;
-    contain: layout style;
+    contain: strict;
   }
 
   .tree-row:hover {
@@ -818,6 +861,75 @@
   .tree-row.selected .folder-btn {
     color: var(--color-text);
     font-weight: 600;
+  }
+
+  .tree-more-row {
+    justify-content: space-between;
+    padding-right: 0.4rem;
+  }
+
+  .tree-more-row:hover {
+    background-color: transparent;
+  }
+
+  .more-btn {
+    border: none;
+    background: transparent;
+    padding: 0.15rem 0.3rem;
+    font-size: 12px;
+    color: var(--color-accent);
+    text-align: left;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .more-btn:hover {
+    text-decoration: underline;
+  }
+
+  /* CSS mask icons render zero <svg> or <use> DOM nodes per tree row */
+  .ico::before,
+  .folder-btn::before {
+    content: '';
+    display: block;
+    width: 13px;
+    height: 13px;
+    background-color: currentColor;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+    -webkit-mask-position: center;
+    mask-position: center;
+    -webkit-mask-size: contain;
+    mask-size: contain;
+  }
+
+  .ico-chev::before {
+    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E");
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E");
+  }
+
+  .ico-chev.expanded::before {
+    transform: rotate(90deg);
+  }
+
+  .ico-loader::before {
+    width: 12px;
+    height: 12px;
+    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 12a9 9 0 1 1-6.219-8.56'/%3E%3C/svg%3E");
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 12a9 9 0 1 1-6.219-8.56'/%3E%3C/svg%3E");
+  }
+
+  .ico-dl::before {
+    width: 12px;
+    height: 12px;
+    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'/%3E%3Cpath d='M12 10v6'/%3E%3Cpath d='m15 13-3 3-3-3'/%3E%3C/svg%3E");
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'/%3E%3Cpath d='M12 10v6'/%3E%3Cpath d='m15 13-3 3-3-3'/%3E%3C/svg%3E");
+  }
+
+  .ico-dl.busy::before {
+    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 12a9 9 0 1 1-6.219-8.56'/%3E%3C/svg%3E");
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 12a9 9 0 1 1-6.219-8.56'/%3E%3C/svg%3E");
   }
 
   .tree-chevron {
@@ -839,38 +951,74 @@
     background-color: var(--color-surface-elevated);
   }
 
-  .tree-leaf-spacer {
-    width: 1.25rem;
-    flex-shrink: 0;
-  }
-
   .folder-btn {
+    position: relative;
     flex: 1;
-    display: flex;
-    align-items: center;
-    gap: 0.4rem;
-    padding: 0.3rem 0.3rem;
+    display: block;
+    padding: 0 0.3rem 0 1.45rem;
+    height: 24px;
+    line-height: 24px;
     border: none;
     background: transparent;
     text-align: left;
     min-width: 0;
     font-size: 12.5px;
-  }
-
-  .folder-btn span {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
+  .folder-btn::before {
+    position: absolute;
+    left: 0.25rem;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 14px;
+    height: 14px;
+    color: var(--color-accent);
+    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'/%3E%3C/svg%3E");
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'/%3E%3C/svg%3E");
+  }
+
+  .folder-btn.open::before {
+    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2'/%3E%3C/svg%3E");
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2'/%3E%3C/svg%3E");
+  }
+
   .tree-dl-btn {
-    opacity: 0.55;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.35rem;
+    height: 1.25rem;
+    padding: 0;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--color-text-muted);
+    opacity: 0.22;
     flex-shrink: 0;
   }
 
+  .tree-dl-btn:hover:not(:disabled) {
+    background-color: var(--color-surface-elevated);
+    color: var(--color-accent);
+  }
+
   .tree-row:hover .tree-dl-btn,
+  .tree-row:focus-within .tree-dl-btn,
   .tree-dl-btn:focus-visible {
     opacity: 1;
+  }
+
+  .row-dl-btn {
+    color: var(--color-accent);
+  }
+
+  .row-dl-btn:hover {
+    background-color: var(--color-accent-soft);
+    border-color: rgb(91 140 255 / 0.35);
+    color: var(--color-accent);
   }
 
   .files-pane {
@@ -913,8 +1061,11 @@
       grid-template-rows: 13rem 1fr;
     }
 
+    .split-resizer {
+      display: none;
+    }
+
     .folders-pane {
-      border-right: none;
       border-bottom: 1px solid var(--color-border);
     }
   }

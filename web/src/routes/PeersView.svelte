@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { resource, watch } from 'runed';
   import { FolderOpen, Info, LoaderCircle, MessageSquare, Trash2, UserPlus } from '@lucide/svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import { unwrap } from '$lib/api/client';
@@ -12,33 +13,43 @@
   type PeerFilter = '' | 'buddy' | 'banned' | 'ignored';
 
   let filter = $state<PeerFilter>('');
-  let peers = $state<PeerDto[]>([]);
-  let loading = $state(true);
   let fetchingInfoUser = $state('');
   let usernameInput = $state('');
   let editingNoteUser = $state('');
   let noteDraft = $state('');
 
-  async function loadPeers(): Promise<void> {
-    loading = true;
-    try {
-      const res = await unwrap(listPeers(filter ? { query: { filter } } : undefined));
-      peers = res.items ?? [];
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to load peers');
-    } finally {
-      loading = false;
-    }
-  }
+  const peersRes = resource(
+    () => filter,
+    async (activeFilter, _prev, { signal }) => {
+      const res = await unwrap(
+        listPeers({
+          ...(activeFilter ? { query: { filter: activeFilter } } : {}),
+          signal,
+        }),
+      );
+      return res.items ?? [];
+    },
+    { initialValue: [] as PeerDto[] },
+  );
+
+  watch(
+    () => peersRes.error,
+    (err) => {
+      if (err) {
+        toasts.error(err instanceof Error ? err.message : 'Failed to load peers');
+      }
+    },
+  );
 
   $effect(() => {
-    void loadPeers();
     return sse.on('peer.updated', (updated) => {
-      const idx = peers.findIndex((p) => p.username === updated.username);
+      const idx = peersRes.current.findIndex((p) => p.username === updated.username);
       if (idx >= 0) {
-        peers[idx] = updated;
+        const next = peersRes.current.slice();
+        next[idx] = updated;
+        peersRes.mutate(next);
       } else {
-        void loadPeers();
+        void peersRes.refetch();
       }
     });
   });
@@ -50,7 +61,7 @@
     try {
       await unwrap(updatePeer({ path: { username: u }, body: { is_buddy: true } }));
       usernameInput = '';
-      await loadPeers();
+      await peersRes.refetch();
       toasts.success(`Added ${u} as buddy`);
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to add peer');
@@ -69,7 +80,7 @@
             ? { is_banned: !peer.is_banned }
             : { is_ignored: !peer.is_ignored };
       const updated = await unwrap(updatePeer({ path: { username: peer.username }, body }));
-      peers = peers.map((p) => (p.username === updated.username ? updated : p));
+      peersRes.mutate(peersRes.current.map((p) => (p.username === updated.username ? updated : p)));
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to update peer');
     }
@@ -78,7 +89,7 @@
   async function saveNote(username: string): Promise<void> {
     try {
       const updated = await unwrap(updatePeer({ path: { username }, body: { note: noteDraft } }));
-      peers = peers.map((p) => (p.username === updated.username ? updated : p));
+      peersRes.mutate(peersRes.current.map((p) => (p.username === updated.username ? updated : p)));
       editingNoteUser = '';
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to save note');
@@ -90,7 +101,7 @@
     fetchingInfoUser = username;
     try {
       const updated = await unwrap(requestPeerInfo({ path: { username } }));
-      peers = peers.map((p) => (p.username === updated.username ? updated : p));
+      peersRes.mutate(peersRes.current.map((p) => (p.username === updated.username ? updated : p)));
       toasts.success(`Updated info for ${username}`);
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to fetch peer info');
@@ -102,7 +113,7 @@
   async function removePeer(username: string): Promise<void> {
     try {
       await unwrap(deletePeer({ path: { username } }));
-      peers = peers.filter((p) => p.username !== username);
+      peersRes.mutate(peersRes.current.filter((p) => p.username !== username));
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to delete peer');
     }
@@ -119,7 +130,6 @@
           class:active={filter === val}
           onclick={() => {
             filter = val;
-            void loadPeers();
           }}
         >
           {label}
@@ -265,9 +275,9 @@
   {/snippet}
 
   <DataTable
-    rows={peers}
+    rows={peersRes.current}
     rowKey={(p) => p.username}
-    {loading}
+    loading={peersRes.loading}
     loadingText="Loading peers..."
     columns={[
       { key: 'user', label: 'Peer', width: '20%', cell: userCell },

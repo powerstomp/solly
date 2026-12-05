@@ -1,32 +1,23 @@
+import { PersistedState } from 'runed';
+
 const TOKEN_KEY = 'sovlseek.auth_token';
 
-function readStoredToken(): string {
-  try {
-    return typeof localStorage !== 'undefined' ? (localStorage.getItem(TOKEN_KEY) ?? '') : '';
-  } catch {
-    return '';
-  }
-}
-
 class AuthStore {
-  token = $state<string>(readStoredToken());
+  private stored = new PersistedState<string>(TOKEN_KEY, '', {
+    serializer: {
+      serialize: (v) => v,
+      deserialize: (v) => v,
+    },
+  });
   required = $state<boolean>(false);
 
+  get token(): string {
+    return this.stored.current;
+  }
+
   setToken(next: string): void {
-    const trimmed = next.trim();
-    this.token = trimmed;
+    this.stored.current = next.trim();
     this.required = false;
-    try {
-      if (typeof localStorage !== 'undefined') {
-        if (trimmed) {
-          localStorage.setItem(TOKEN_KEY, trimmed);
-        } else {
-          localStorage.removeItem(TOKEN_KEY);
-        }
-      }
-    } catch {
-      // Ignore storage quota / privacy mode errors.
-    }
   }
 
   clearToken(): void {

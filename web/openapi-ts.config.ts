@@ -6,5 +6,5 @@ export default defineConfig({
     path: './src/lib/api/generated',
     postProcess: ['oxlint'],
   },
-  plugins: ['@hey-api/typescript', '@hey-api/sdk', '@hey-api/client-fetch', 'zod'],
+  plugins: ['@hey-api/typescript', '@hey-api/sdk', '@hey-api/client-fetch'],
 });

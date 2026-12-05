@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { resource, watch } from 'runed';
   import { LoaderCircle, RefreshCw, Settings } from '@lucide/svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
@@ -10,29 +11,36 @@
   import { toasts } from '$lib/stores/toast.svelte';
   import { formatBytes, formatTimestamp } from '$lib/utils/format';
 
-  let summary = $state<SharesSummary>({
+  const EMPTY_SUMMARY: SharesSummary = {
     roots: [],
     file_count: 0,
     total_size: 0,
     scanning: false,
-  });
-  let loading = $state(true);
+  };
+
   let triggerBusy = $state(false);
 
-  async function loadShares(): Promise<void> {
-    try {
-      summary = await unwrap(listShares());
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to load shares');
-    } finally {
-      loading = false;
-    }
-  }
+  const sharesRes = resource(
+    () => null,
+    async (_v, _prev, { signal }) => unwrap(listShares({ signal })),
+    { once: true },
+  );
+
+  let summary = $derived(sharesRes.current ?? EMPTY_SUMMARY);
+  let loading = $derived(sharesRes.loading && !sharesRes.current);
+
+  watch(
+    () => sharesRes.error,
+    (err) => {
+      if (err) {
+        toasts.error(err instanceof Error ? err.message : 'Failed to load shares');
+      }
+    },
+  );
 
   $effect(() => {
-    void loadShares();
     return sse.on('shares.updated', (ev) => {
-      summary = ev;
+      sharesRes.mutate(ev);
     });
   });
 
@@ -41,7 +49,7 @@
     try {
       await unwrap(rescanShares({ body: { force } }));
       toasts.success(force ? 'Forced share rescan started' : 'Share rescan started');
-      await loadShares();
+      await sharesRes.refetch();
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to trigger rescan');
     } finally {

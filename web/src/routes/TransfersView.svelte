@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { SvelteSet } from 'svelte/reactivity';
   import {
     ArrowDownUp,
     ChevronDown,
@@ -25,8 +26,8 @@
   let direction = $state<'download' | 'upload'>('download');
   let stateFilter = $state<string>('all');
   let viewMode = $state<'grouped' | 'flat'>('grouped');
-  let collapsedUsers = $state<Record<string, boolean>>({});
-  let collapsedFolders = $state<Record<string, boolean>>({});
+  const collapsedUsers = new SvelteSet<string>();
+  const collapsedFolders = new SvelteSet<string>();
 
   const STATES = ['all', 'transferring', 'queued', 'paused', 'completed', 'errored'] as const;
 
@@ -81,24 +82,31 @@
   }
 
   function toggleUser(username: string): void {
-    collapsedUsers = { ...collapsedUsers, [username]: !collapsedUsers[username] };
+    if (collapsedUsers.has(username)) {
+      collapsedUsers.delete(username);
+    } else {
+      collapsedUsers.add(username);
+    }
   }
 
   function toggleFolder(key: string): void {
-    collapsedFolders = { ...collapsedFolders, [key]: !collapsedFolders[key] };
+    if (collapsedFolders.has(key)) {
+      collapsedFolders.delete(key);
+    } else {
+      collapsedFolders.add(key);
+    }
   }
 
   function expandAll(): void {
-    collapsedUsers = {};
-    collapsedFolders = {};
+    collapsedUsers.clear();
+    collapsedFolders.clear();
   }
 
   function collapseAll(): void {
-    const nextUsers: Record<string, boolean> = {};
+    collapsedUsers.clear();
     for (const ug of userGroups) {
-      nextUsers[ug.username] = true;
+      collapsedUsers.add(ug.username);
     }
-    collapsedUsers = nextUsers;
   }
 
   function formatCountSummary(c: TransferStateCounts): string {
@@ -178,20 +186,20 @@
     <div class="spacer"></div>
 
     {#if viewMode === 'grouped' && userGroups.length > 0}
-      <button type="button" class="btn btn-sm" onclick={expandAll}>Expand All</button>
-      <button type="button" class="btn btn-sm" onclick={collapseAll}>Collapse All</button>
+      <button type="button" class="btn btn-sm btn-ghost" onclick={expandAll}>Expand All</button>
+      <button type="button" class="btn btn-sm btn-ghost" onclick={collapseAll}>Collapse All</button>
     {/if}
 
     <button
       type="button"
-      class="btn btn-sm"
+      class="btn btn-sm btn-ghost"
       onclick={() => transfersStore.clear(direction, ['completed'])}
     >
       Clear Completed
     </button>
     <button
       type="button"
-      class="btn btn-sm"
+      class="btn btn-sm btn-ghost"
       onclick={() => transfersStore.clear(direction, ['errored'])}
     >
       Clear Errored
@@ -319,7 +327,7 @@
         </div>
       {:else}
         {#each userGroups as ug (ug.username)}
-          {@const userCollapsed = Boolean(collapsedUsers[ug.username])}
+          {@const userCollapsed = collapsedUsers.has(ug.username)}
           {@const userPct = formatPercent(ug.bytesDone, ug.totalSize)}
           {@const userTone = progressTone(ug.counts, userPct)}
           {@const userItems = ug.folders.flatMap((f) => f.items)}
@@ -444,7 +452,7 @@
             {#if !userCollapsed}
               <div class="folders-list">
                 {#each ug.folders as fg (fg.key)}
-                  {@const folderCollapsed = Boolean(collapsedFolders[fg.key])}
+                  {@const folderCollapsed = collapsedFolders.has(fg.key)}
                   {@const folderPct = formatPercent(fg.bytesDone, fg.totalSize)}
                   {@const folderTone = progressTone(fg.counts, folderPct)}
                   {@const parts = folderParts(fg.folder)}

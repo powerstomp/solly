@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { resource } from 'runed';
+  import { Debounced, resource, watch } from 'runed';
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import {
     ArrowDown,
     ArrowUp,
@@ -32,7 +33,6 @@
     SearchFolderGroupDto,
     SearchGroupedResultsPage,
     SearchHitDto,
-    SearchHistoryDto,
     SearchResultsPage,
     SearchSessionDto,
     SearchUserGroupDto,
@@ -59,8 +59,6 @@
     | 'speed'
     | 'queue';
 
-  let sessions = $state<SearchSessionDto[]>([]);
-  let sessionsLoading = $state(true);
   let activeId = $state<string>(router.current.params['id'] ?? '');
   let viewMode = $state<'grouped' | 'flat'>('grouped');
 
@@ -71,76 +69,85 @@
   let downloadingFolderKey = $state('');
 
   let showHistory = $state(false);
-  let historyItems = $state<SearchHistoryDto[]>([]);
 
   let filterQInput = $state('');
-  let filterExtInput = $state('');
-  let filterMinBitrateInput = $state('');
-  let filterQ = $state('');
-  let filterExt = $state('');
+  let filterFormat = $state('');
   let filterMinBitrate = $state('');
-  let filterSlot = $state<'' | 'true' | 'false'>('');
-  let filterTimer: ReturnType<typeof setTimeout> | undefined;
+  let freeSlotOnly = $state(false);
+
+  const debouncedFilterQ = new Debounced(() => filterQInput.trim(), 150);
+  let filterQ = $derived(filterQInput.trim() ? debouncedFilterQ.current : '');
+  let filterMinBitrateNum = $derived(filterMinBitrate ? Number(filterMinBitrate) : undefined);
+  let filterSlot = $derived<'' | 'true'>(freeSlotOnly ? 'true' : '');
 
   let sortBy = $state<SortCol>('quality');
   let sortDir = $state<'asc' | 'desc'>('desc');
   let offset = $state(0);
 
-  let collapsedUsers = $state<Record<string, boolean>>({});
-  let folderOverrides = $state<Record<string, boolean>>({});
+  const collapsedUsers = new SvelteSet<string>();
+  const folderOverrides = new SvelteMap<string, boolean>();
 
   let pageLimit = $derived(viewMode === 'grouped' ? 30 : 100);
 
-  function scheduleFilterApply(): void {
-    clearTimeout(filterTimer);
-    filterTimer = setTimeout(() => {
-      filterQ = filterQInput;
-      filterExt = filterExtInput;
-      filterMinBitrate = filterMinBitrateInput;
+  watch(
+    () => [filterQ, filterFormat, filterMinBitrateNum, filterSlot] as const,
+    () => {
       offset = 0;
-    }, 150);
-  }
+    },
+    { lazy: true },
+  );
 
-  $effect(() => {
-    return () => clearTimeout(filterTimer);
-  });
-
-  async function loadSessions(): Promise<void> {
-    try {
-      const res = await unwrap(listSearches());
-      sessions = res.items ?? [];
-      if (!activeId || !sessions.some((s) => s.id === activeId)) {
-        activeId = sessions[0]?.id ?? '';
+  const sessionsRes = resource(
+    () => null,
+    async (_v, _prev, { signal }) => {
+      const res = await unwrap(listSearches({ signal }));
+      const items = res.items ?? [];
+      if (!activeId || !items.some((s) => s.id === activeId)) {
+        activeId = items[0]?.id ?? '';
       }
-    } catch {
-      // Handled by global 401/toast if needed.
-    } finally {
-      sessionsLoading = false;
-    }
-  }
+      return items;
+    },
+    { once: true },
+  );
+
+  let sessions = $derived(sessionsRes.current ?? []);
+  let sessionsLoading = $derived(sessionsRes.loading && !sessionsRes.current);
+
+  const historyRes = resource(
+    () => showHistory,
+    async (open, _prev, { signal }) => {
+      if (!open) return [];
+      const res = await unwrap(listSearchHistory({ query: { limit: 30 }, signal }));
+      return res.items ?? [];
+    },
+  );
+
+  let historyItems = $derived(historyRes.current ?? []);
 
   $effect(() => {
-    void loadSessions();
-    const off = sse.on('search.updated', (ev) => {
+    return sse.on('search.updated', (ev) => {
       const idx = sessions.findIndex((s) => s.id === ev.search_id);
       if (idx >= 0) {
-        const current = sessions[idx]!;
-        sessions[idx] = {
-          ...current,
+        const next = sessions.slice();
+        next[idx] = {
+          ...next[idx]!,
           hit_count: ev.hit_count,
           peer_count: ev.peer_count,
           revision: ev.revision,
           idle: ev.idle,
         };
+        sessionsRes.mutate(next);
       } else {
-        void loadSessions();
+        void sessionsRes.refetch();
       }
       if (ev.search_id === activeId) {
-        void groupedRes.refetch();
-        void flatRes.refetch();
+        if (viewMode === 'grouped') {
+          void groupedRes.refetch();
+        } else {
+          void flatRes.refetch();
+        }
       }
     });
-    return off;
   });
 
   function buildQueryParams(params: {
@@ -174,9 +181,9 @@
       limit: 30,
       sort: sortBy,
       dir: sortDir,
-      q: filterQ.trim(),
-      ext: filterExt.trim().replace(/^\./, ''),
-      min_bitrate: Number(filterMinBitrate) > 0 ? Number(filterMinBitrate) : undefined,
+      q: filterQ,
+      ext: filterFormat,
+      min_bitrate: filterMinBitrateNum,
       slot_available: filterSlot,
     }),
     async (params, _prev, { signal }): Promise<SearchGroupedResultsPage> => {
@@ -210,9 +217,9 @@
       limit: 100,
       sort: sortBy,
       dir: sortDir,
-      q: filterQ.trim(),
-      ext: filterExt.trim().replace(/^\./, ''),
-      min_bitrate: Number(filterMinBitrate) > 0 ? Number(filterMinBitrate) : undefined,
+      q: filterQ,
+      ext: filterFormat,
+      min_bitrate: filterMinBitrateNum,
       slot_available: filterSlot,
     }),
     async (params, _prev, { signal }): Promise<SearchResultsPage> => {
@@ -247,7 +254,7 @@
       if (modeInput === 'user' && targetInput.trim()) body.username = targetInput.trim();
 
       const sess = await unwrap(startSearch({ body }));
-      sessions = [sess, ...sessions.filter((s) => s.id !== sess.id)];
+      sessionsRes.mutate([sess, ...sessions.filter((s) => s.id !== sess.id)]);
       selectTab(sess.id);
       queryInput = '';
       showHistory = false;
@@ -261,9 +268,10 @@
   async function handleCloseTab(id: string): Promise<void> {
     try {
       await unwrap(stopSearch({ path: { id } }));
-      sessions = sessions.filter((s) => s.id !== id);
+      const next = sessions.filter((s) => s.id !== id);
+      sessionsRes.mutate(next);
       if (activeId === id) {
-        selectTab(sessions[0]?.id ?? '');
+        selectTab(next[0]?.id ?? '');
       }
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to stop search');
@@ -273,8 +281,8 @@
   function selectTab(id: string): void {
     activeId = id;
     offset = 0;
-    collapsedUsers = {};
-    folderOverrides = {};
+    collapsedUsers.clear();
+    folderOverrides.clear();
     router.navigate('search', id ? { id } : undefined, true);
   }
 
@@ -292,18 +300,6 @@
       toasts.success(`Saved "${active.query}" to wishlists`);
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to save wishlist');
-    }
-  }
-
-  async function toggleHistory(): Promise<void> {
-    showHistory = !showHistory;
-    if (showHistory) {
-      try {
-        const res = await unwrap(listSearchHistory({ query: { limit: 30 } }));
-        historyItems = res.items ?? [];
-      } catch {
-        historyItems = [];
-      }
     }
   }
 
@@ -344,14 +340,11 @@
   }
 
   function clearFilters(): void {
-    clearTimeout(filterTimer);
     filterQInput = '';
-    filterExtInput = '';
-    filterMinBitrateInput = '';
-    filterQ = '';
-    filterExt = '';
+    debouncedFilterQ.setImmediately('');
+    filterFormat = '';
     filterMinBitrate = '';
-    filterSlot = '';
+    freeSlotOnly = false;
     offset = 0;
   }
 
@@ -365,19 +358,22 @@
   }
 
   function toggleUser(username: string): void {
-    collapsedUsers = { ...collapsedUsers, [username]: !collapsedUsers[username] };
+    if (collapsedUsers.has(username)) {
+      collapsedUsers.delete(username);
+    } else {
+      collapsedUsers.add(username);
+    }
   }
 
   function isFolderCollapsed(ug: SearchUserGroupDto, key: string): boolean {
-    if (key in folderOverrides) {
-      return !folderOverrides[key];
+    if (folderOverrides.has(key)) {
+      return !folderOverrides.get(key);
     }
     return ug.folder_count > 3 || ug.file_count > 30;
   }
 
   function toggleFolder(ug: SearchUserGroupDto, key: string): void {
-    const collapsedNow = isFolderCollapsed(ug, key);
-    folderOverrides = { ...folderOverrides, [key]: collapsedNow };
+    folderOverrides.set(key, isFolderCollapsed(ug, key));
   }
 
   function folderGroupKey(username: string, dir: string): string {
@@ -385,23 +381,21 @@
   }
 
   function expandAllGroups(): void {
-    collapsedUsers = {};
-    const nextFolders: Record<string, boolean> = {};
+    collapsedUsers.clear();
+    folderOverrides.clear();
     for (const u of userGroups) {
       for (const fg of u.folders ?? []) {
-        nextFolders[folderGroupKey(u.username, fg.dir)] = true;
+        folderOverrides.set(folderGroupKey(u.username, fg.dir), true);
       }
     }
-    folderOverrides = nextFolders;
   }
 
   function collapseAllGroups(): void {
-    const nextUsers: Record<string, boolean> = {};
+    collapsedUsers.clear();
     for (const u of userGroups) {
-      nextUsers[u.username] = true;
+      collapsedUsers.add(u.username);
     }
-    collapsedUsers = nextUsers;
-    folderOverrides = {};
+    folderOverrides.clear();
   }
 
   let flatRows = $derived(flatRes.current?.items ?? []);
@@ -413,7 +407,7 @@
   let activeSession = $derived(sessions.find((s) => s.id === activeId));
   let activeTotal = $derived(viewMode === 'grouped' ? totalUsers : flatTotalHits);
   let hasActiveFilters = $derived(
-    Boolean(filterQ.trim() || filterExt.trim() || Number(filterMinBitrate) > 0 || filterSlot),
+    Boolean(filterQ || filterFormat || filterMinBitrate || freeSlotOnly),
   );
 </script>
 
@@ -455,7 +449,7 @@
       {/if}
     </button>
 
-    <button type="button" class="btn" onclick={toggleHistory}>
+    <button type="button" class="btn" onclick={() => (showHistory = !showHistory)}>
       <History size={14} />
       History
     </button>
@@ -484,33 +478,46 @@
   {/if}
 
   {#if sessions.length > 0}
-    <div class="tab-strip" role="tablist" aria-label="Search sessions">
-      {#each sessions as sess (sess.id)}
-        {@const selected = sess.id === activeId}
-        <div class="tab-item" class:selected>
-          <button
-            type="button"
-            role="tab"
-            class="tab-btn"
-            aria-selected={selected}
-            onclick={() => selectTab(sess.id)}
-          >
-            {#if !sess.idle}
-              <span class="pulse-dot tab-live-dot" title="Receiving peer results"></span>
-            {/if}
-            <span class="tab-query">{sess.query}</span>
-            <span class="badge tabular-nums">{sess.hit_count.toLocaleString()}</span>
-          </button>
-          <button
-            type="button"
-            class="tab-close"
-            aria-label="Close search {sess.query}"
-            onclick={() => handleCloseTab(sess.id)}
-          >
-            <X size={12} />
-          </button>
-        </div>
-      {/each}
+    <div class="tab-bar">
+      <div class="tab-strip" role="tablist" aria-label="Search sessions">
+        {#each sessions as sess (sess.id)}
+          {@const selected = sess.id === activeId}
+          <div class="tab-item" class:selected>
+            <button
+              type="button"
+              role="tab"
+              class="tab-btn"
+              aria-selected={selected}
+              onclick={() => selectTab(sess.id)}
+            >
+              {#if !sess.idle}
+                <span class="pulse-dot tab-live-dot" title="Receiving peer results"></span>
+              {/if}
+              <span class="tab-query">{sess.query}</span>
+              <span class="badge tabular-nums">{sess.hit_count.toLocaleString()}</span>
+            </button>
+            <button
+              type="button"
+              class="tab-close"
+              aria-label="Close search {sess.query}"
+              onclick={() => handleCloseTab(sess.id)}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        {/each}
+      </div>
+      {#if activeSession}
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost tab-wishlist-btn"
+          onclick={handleSaveWishlist}
+          title="Save active query as an auto-searching wishlist"
+        >
+          <Heart size={12} />
+          Save Wishlist
+        </button>
+      {/if}
     </div>
   {/if}
 
@@ -536,45 +543,58 @@
       </div>
 
       <input
-        class="field"
+        class="field field-sm filter-text-input"
         type="search"
         bind:value={filterQInput}
-        oninput={scheduleFilterApply}
         placeholder="Filter file, folder, or user..."
         aria-label="Filter results"
       />
-      <input
-        class="field ext-input"
-        type="text"
-        bind:value={filterExtInput}
-        oninput={scheduleFilterApply}
-        placeholder="ext (flac, mp3)"
-        aria-label="Filter by extension"
-      />
-      <input
-        class="field bitrate-input"
-        type="number"
-        min="0"
-        bind:value={filterMinBitrateInput}
-        oninput={scheduleFilterApply}
-        placeholder="Min kbps"
-        aria-label="Minimum bitrate"
-      />
+
       <select
-        class="field"
-        bind:value={filterSlot}
+        class="field field-sm filter-select"
+        bind:value={filterFormat}
         onchange={() => (offset = 0)}
-        aria-label="Slot availability"
+        aria-label="Audio format"
       >
-        <option value="">Any slot</option>
-        <option value="true">Free slot only</option>
-        <option value="false">Queued only</option>
+        <option value="">All formats</option>
+        <option value="flac,wav,alac,aiff,ape,wv,dsf,dff">Lossless</option>
+        <option value="flac">FLAC</option>
+        <option value="mp3">MP3</option>
+        <option value="opus,ogg,aac,m4a">OGG / AAC / Opus</option>
       </select>
+
+      <select
+        class="field field-sm filter-select"
+        bind:value={filterMinBitrate}
+        onchange={() => (offset = 0)}
+        aria-label="Minimum quality"
+      >
+        <option value="">Any quality</option>
+        <option value="128">128+ kbps</option>
+        <option value="192">192+ kbps</option>
+        <option value="256">256+ kbps</option>
+        <option value="320">320+ kbps</option>
+        <option value="700">CD+ (Lossless)</option>
+      </select>
+
+      <button
+        type="button"
+        class="btn btn-sm filter-chip"
+        class:active={freeSlotOnly}
+        aria-pressed={freeSlotOnly}
+        onclick={() => {
+          freeSlotOnly = !freeSlotOnly;
+          offset = 0;
+        }}
+        title="Show only peers with an open upload slot"
+      >
+        Free slot
+      </button>
 
       {#if hasActiveFilters}
         <button
           type="button"
-          class="btn btn-sm"
+          class="btn btn-sm btn-ghost"
           onclick={clearFilters}
           title="Clear active filters"
         >
@@ -583,48 +603,52 @@
         </button>
       {/if}
 
-      {#if viewMode === 'grouped'}
-        <select
-          class="field"
-          bind:value={sortBy}
-          onchange={() => (offset = 0)}
-          aria-label="Sort user groups"
-        >
-          <option value="quality">Sort: Quality</option>
-          <option value="speed">Sort: Speed</option>
-          <option value="queue">Sort: Queue</option>
-          <option value="user">Sort: User</option>
-          <option value="size">Sort: Size</option>
-          <option value="dir">Sort: Folder</option>
-          <option value="country">Sort: Country</option>
-        </select>
-        <button
-          type="button"
-          class="btn btn-sm"
-          title="Toggle sort direction"
-          onclick={() => {
-            sortDir = sortDir === 'asc' ? 'desc' : 'asc';
-            offset = 0;
-          }}
-        >
-          {#if sortDir === 'asc'}
-            <ArrowUp size={13} />
-          {:else}
-            <ArrowDown size={13} />
-          {/if}
-        </button>
-        {#if userGroups.length > 0}
-          <button type="button" class="btn btn-sm" onclick={expandAllGroups}>Expand</button>
-          <button type="button" class="btn btn-sm" onclick={collapseAllGroups}>Collapse</button>
-        {/if}
-      {/if}
-
       <div class="filter-spacer"></div>
 
-      <button type="button" class="btn btn-sm" onclick={handleSaveWishlist}>
-        <Heart size={13} />
-        Save Wishlist
-      </button>
+      {#if viewMode === 'grouped'}
+        <div class="sort-pair">
+          <select
+            class="field field-sm filter-select"
+            bind:value={sortBy}
+            onchange={() => (offset = 0)}
+            aria-label="Sort user groups"
+          >
+            <option value="quality">Sort: Quality</option>
+            <option value="speed">Sort: Speed</option>
+            <option value="queue">Sort: Queue</option>
+            <option value="user">Sort: User</option>
+            <option value="size">Sort: Size</option>
+            <option value="dir">Sort: Folder</option>
+            <option value="country">Sort: Country</option>
+          </select>
+          <button
+            type="button"
+            class="btn btn-sm btn-icon"
+            title="Toggle sort direction"
+            aria-label="Toggle sort direction"
+            onclick={() => {
+              sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+              offset = 0;
+            }}
+          >
+            {#if sortDir === 'asc'}
+              <ArrowUp size={13} />
+            {:else}
+              <ArrowDown size={13} />
+            {/if}
+          </button>
+        </div>
+        {#if userGroups.length > 0}
+          <div class="group-toggle-pair">
+            <button type="button" class="btn btn-sm btn-ghost" onclick={expandAllGroups}>
+              Expand
+            </button>
+            <button type="button" class="btn btn-sm btn-ghost" onclick={collapseAllGroups}>
+              Collapse
+            </button>
+          </div>
+        {/if}
+      {/if}
     </div>
 
     {#snippet filenameCell(hit: SearchHitDto)}
@@ -672,230 +696,239 @@
       <span class="row-actions">
         <button
           type="button"
-          class="btn btn-sm btn-primary"
+          class="btn btn-sm btn-ghost btn-icon row-dl-btn"
           title="Download file"
+          aria-label="Download {hit.filename}"
           onclick={() => downloadHit(hit)}
         >
-          <Download size={12} />
+          <Download size={13} />
         </button>
         <button
           type="button"
-          class="btn btn-sm"
+          class="btn btn-sm btn-ghost btn-icon"
           title="Browse user shares"
+          aria-label="Browse {hit.username}'s shares"
           onclick={() => router.navigate('browse', { user: hit.username, path: hit.dir })}
         >
-          <FolderSearch size={12} />
+          <FolderSearch size={13} />
         </button>
       </span>
     {/snippet}
 
     {#if viewMode === 'grouped'}
-      {#if groupedRes.loading && userGroups.length > 0}
-        <div class="loading-bar" aria-hidden="true"></div>
-      {/if}
-      <div class="grouped-wrap">
-        {#if userGroups.length === 0}
-          {#if groupedRes.loading}
-            <LoadingState
-              title="Loading results..."
-              hint="Querying local index & Soulseek peers for matching files."
-            />
-          {:else if !activeSession.idle}
-            <LoadingState
-              title="Searching peers for “{activeSession.query}”..."
-              hint="Waiting for peers on the Soulseek network to respond."
-            />
-          {:else if hasActiveFilters}
-            <div class="state-center">
-              <span class="state-icon"><SearchIcon size={26} /></span>
-              <h3 class="state-title">No matching results</h3>
-              <p class="state-hint">Try loosening or clearing your active filters.</p>
-              <button type="button" class="btn btn-sm" onclick={clearFilters}>
-                <RotateCcw size={12} />
-                Clear filters
-              </button>
-            </div>
-          {:else}
-            <div class="state-center">
-              <span class="state-icon"><SearchIcon size={26} /></span>
-              <h3 class="state-title">No results found</h3>
-              <p class="state-hint">No peers returned files matching “{activeSession.query}”.</p>
-            </div>
-          {/if}
-        {:else}
-          {#each userGroups as ug (ug.username)}
-            {@const userCollapsed = Boolean(collapsedUsers[ug.username])}
-            <section class="user-card">
-              <div
-                class="user-header clickable"
-                role="button"
-                tabindex="0"
-                aria-expanded={!userCollapsed}
-                onclick={() => toggleUser(ug.username)}
-                onkeydown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    toggleUser(ug.username);
-                  }
-                }}
-              >
-                <span class="toggle-btn" aria-hidden="true">
-                  {#if userCollapsed}
-                    <ChevronRight size={14} />
-                  {:else}
-                    <ChevronDown size={14} />
-                  {/if}
-                </span>
-
-                <button
-                  type="button"
-                  class="user-link user-title"
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    router.navigate('browse', { user: ug.username });
-                  }}
-                >
-                  {ug.username}
-                </button>
-                {#if ug.country}
-                  <span class="badge">{ug.country}</span>
-                {/if}
-                {#if ug.slot_available}
-                  <span class="badge badge-ok">Free</span>
-                {:else}
-                  <span class="badge badge-warn tabular-nums">Q:{ug.queue_len}</span>
-                {/if}
-                <span class="badge tabular-nums">{formatSpeed(ug.upload_speed)}</span>
-                <span class="badge tabular-nums">{formatAudioQuality(ug)}</span>
-
-                <div class="filter-spacer"></div>
-
-                <span class="muted tabular-nums">
-                  {ug.folder_count} folder{ug.folder_count === 1 ? '' : 's'} · {ug.file_count}
-                  file{ug.file_count === 1 ? '' : 's'} · {formatBytes(ug.total_size)}
-                </span>
-
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  title="Browse user shares"
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    router.navigate('browse', { user: ug.username });
-                  }}
-                >
-                  <FolderSearch size={12} />
-                  Browse
+      <div class="results-stage">
+        {#if groupedRes.loading && userGroups.length > 0}
+          <div class="loading-bar" aria-hidden="true"></div>
+        {/if}
+        <div class="grouped-wrap">
+          {#if userGroups.length === 0}
+            {#if groupedRes.loading}
+              <LoadingState
+                title="Loading results..."
+                hint="Querying local index & Soulseek peers for matching files."
+              />
+            {:else if !activeSession.idle}
+              <LoadingState
+                title="Searching peers for “{activeSession.query}”..."
+                hint="Waiting for peers on the Soulseek network to respond."
+              />
+            {:else if hasActiveFilters}
+              <div class="state-center">
+                <span class="state-icon"><SearchIcon size={26} /></span>
+                <h3 class="state-title">No matching results</h3>
+                <p class="state-hint">Try loosening or clearing your active filters.</p>
+                <button type="button" class="btn btn-sm" onclick={clearFilters}>
+                  <RotateCcw size={12} />
+                  Clear filters
                 </button>
               </div>
+            {:else}
+              <div class="state-center">
+                <span class="state-icon"><SearchIcon size={26} /></span>
+                <h3 class="state-title">No results found</h3>
+                <p class="state-hint">No peers returned files matching “{activeSession.query}”.</p>
+              </div>
+            {/if}
+          {:else}
+            {#each userGroups as ug (ug.username)}
+              {@const userCollapsed = collapsedUsers.has(ug.username)}
+              <section class="user-card">
+                <div
+                  class="user-header clickable"
+                  role="button"
+                  tabindex="0"
+                  aria-expanded={!userCollapsed}
+                  onclick={() => toggleUser(ug.username)}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      toggleUser(ug.username);
+                    }
+                  }}
+                >
+                  <span class="toggle-btn" aria-hidden="true">
+                    {#if userCollapsed}
+                      <ChevronRight size={14} />
+                    {:else}
+                      <ChevronDown size={14} />
+                    {/if}
+                  </span>
 
-              {#if !userCollapsed}
-                <div class="folders-list">
-                  {#each ug.folders ?? [] as fg (fg.dir)}
-                    {@const fKey = folderGroupKey(ug.username, fg.dir)}
-                    {@const folderCollapsed = isFolderCollapsed(ug, fKey)}
-                    {@const parts = folderParts(fg.dir)}
-                    <div class="folder-block">
-                      <div
-                        class="folder-header clickable"
-                        role="button"
-                        tabindex="0"
-                        aria-expanded={!folderCollapsed}
-                        onclick={() => toggleFolder(ug, fKey)}
-                        onkeydown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            toggleFolder(ug, fKey);
-                          }
-                        }}
-                      >
-                        <span class="toggle-btn" aria-hidden="true">
-                          {#if folderCollapsed}
-                            <ChevronRight size={13} />
-                          {:else}
-                            <ChevronDown size={13} />
-                          {/if}
-                        </span>
-                        <Folder size={13} />
-                        <span class="folder-label" title={fg.dir || '(root)'}>
-                          <strong class="folder-name">{parts.name}</strong>
-                          {#if parts.parent}
-                            <span class="folder-parent">{parts.parent}</span>
-                          {/if}
-                        </span>
-                        <span class="badge tabular-nums">{formatAudioQuality(fg)}</span>
-                        <span class="muted tabular-nums">
-                          {fg.file_count} file{fg.file_count === 1 ? '' : 's'} ·{' '}
-                          {formatBytes(fg.total_size)}
-                        </span>
+                  <button
+                    type="button"
+                    class="user-link user-title"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      router.navigate('browse', { user: ug.username });
+                    }}
+                  >
+                    {ug.username}
+                  </button>
+                  {#if ug.country}
+                    <span class="badge">{ug.country}</span>
+                  {/if}
+                  {#if ug.slot_available}
+                    <span class="badge badge-ok">Free</span>
+                  {:else}
+                    <span class="badge badge-warn tabular-nums">Q:{ug.queue_len}</span>
+                  {/if}
+                  <span class="badge tabular-nums">{formatSpeed(ug.upload_speed)}</span>
+                  <span class="badge tabular-nums">{formatAudioQuality(ug)}</span>
 
-                        <div class="filter-spacer"></div>
+                  <div class="filter-spacer"></div>
 
-                        <span class="row-actions">
-                          <button
-                            type="button"
-                            class="btn btn-sm btn-primary"
-                            title="Download all matching files in folder"
-                            disabled={downloadingFolderKey === fKey}
-                            onclick={(e) => {
-                              e.stopPropagation();
-                              void downloadSearchFolder(fg, fKey);
-                            }}
-                          >
-                            {#if downloadingFolderKey === fKey}
-                              <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span
-                              >
-                              Queueing...
-                            {:else}
-                              <FolderDown size={12} />
-                              Download Folder
-                            {/if}
-                          </button>
-                          <button
-                            type="button"
-                            class="btn btn-sm"
-                            title="Browse folder"
-                            onclick={(e) => {
-                              e.stopPropagation();
-                              router.navigate('browse', { user: ug.username, path: fg.dir });
-                            }}
-                          >
-                            <FolderSearch size={12} />
-                          </button>
-                        </span>
-                      </div>
+                  <span class="muted tabular-nums">
+                    {ug.folder_count} folder{ug.folder_count === 1 ? '' : 's'} · {ug.file_count}
+                    file{ug.file_count === 1 ? '' : 's'} · {formatBytes(ug.total_size)}
+                  </span>
 
-                      {#if !folderCollapsed}
-                        <table class="nested-table">
-                          <tbody>
-                            {#each fg.files ?? [] as hit (hit.virt_path)}
-                              <tr ondblclick={() => downloadHit(hit)}>
-                                <td class="col-file" title={hit.virt_path}>{hit.filename}</td>
-                                <td class="col-qual tabular-nums">{formatAudioQuality(hit)}</td>
-                                <td class="col-size tabular-nums">{formatBytes(hit.size)}</td>
-                                <td class="col-dur tabular-nums">{formatDuration(hit.duration)}</td>
-                                <td class="col-act">
-                                  <button
-                                    type="button"
-                                    class="btn btn-sm btn-primary"
-                                    title="Download file"
-                                    onclick={() => downloadHit(hit)}
-                                  >
-                                    <Download size={12} />
-                                  </button>
-                                </td>
-                              </tr>
-                            {/each}
-                          </tbody>
-                        </table>
-                      {/if}
-                    </div>
-                  {/each}
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    title="Browse user shares"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      router.navigate('browse', { user: ug.username });
+                    }}
+                  >
+                    <FolderSearch size={12} />
+                    Browse
+                  </button>
                 </div>
-              {/if}
-            </section>
-          {/each}
-        {/if}
+
+                {#if !userCollapsed}
+                  <div class="folders-list">
+                    {#each ug.folders ?? [] as fg (fg.dir)}
+                      {@const fKey = folderGroupKey(ug.username, fg.dir)}
+                      {@const folderCollapsed = isFolderCollapsed(ug, fKey)}
+                      {@const parts = folderParts(fg.dir)}
+                      <div class="folder-block">
+                        <div
+                          class="folder-header clickable"
+                          role="button"
+                          tabindex="0"
+                          aria-expanded={!folderCollapsed}
+                          onclick={() => toggleFolder(ug, fKey)}
+                          onkeydown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              toggleFolder(ug, fKey);
+                            }
+                          }}
+                        >
+                          <span class="toggle-btn" aria-hidden="true">
+                            {#if folderCollapsed}
+                              <ChevronRight size={13} />
+                            {:else}
+                              <ChevronDown size={13} />
+                            {/if}
+                          </span>
+                          <Folder size={13} />
+                          <span class="folder-label" title={fg.dir || '(root)'}>
+                            <strong class="folder-name">{parts.name}</strong>
+                            {#if parts.parent}
+                              <span class="folder-parent">{parts.parent}</span>
+                            {/if}
+                          </span>
+                          <span class="badge tabular-nums">{formatAudioQuality(fg)}</span>
+                          <span class="muted tabular-nums">
+                            {fg.file_count} file{fg.file_count === 1 ? '' : 's'} ·{' '}
+                            {formatBytes(fg.total_size)}
+                          </span>
+
+                          <div class="filter-spacer"></div>
+
+                          <span class="row-actions">
+                            <button
+                              type="button"
+                              class="btn btn-sm btn-primary"
+                              title="Download all matching files in folder"
+                              disabled={downloadingFolderKey === fKey}
+                              onclick={(e) => {
+                                e.stopPropagation();
+                                void downloadSearchFolder(fg, fKey);
+                              }}
+                            >
+                              {#if downloadingFolderKey === fKey}
+                                <span class="spin" aria-hidden="true"
+                                  ><LoaderCircle size={12} /></span
+                                >
+                                Queueing...
+                              {:else}
+                                <FolderDown size={12} />
+                                Download Folder
+                              {/if}
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-sm btn-ghost btn-icon"
+                              title="Browse folder"
+                              aria-label="Browse folder"
+                              onclick={(e) => {
+                                e.stopPropagation();
+                                router.navigate('browse', { user: ug.username, path: fg.dir });
+                              }}
+                            >
+                              <FolderSearch size={13} />
+                            </button>
+                          </span>
+                        </div>
+
+                        {#if !folderCollapsed}
+                          <table class="nested-table">
+                            <tbody>
+                              {#each fg.files ?? [] as hit (hit.virt_path)}
+                                <tr ondblclick={() => downloadHit(hit)}>
+                                  <td class="col-file" title={hit.virt_path}>{hit.filename}</td>
+                                  <td class="col-qual tabular-nums">{formatAudioQuality(hit)}</td>
+                                  <td class="col-size tabular-nums">{formatBytes(hit.size)}</td>
+                                  <td class="col-dur tabular-nums"
+                                    >{formatDuration(hit.duration)}</td
+                                  >
+                                  <td class="col-act">
+                                    <button
+                                      type="button"
+                                      class="btn btn-sm btn-ghost btn-icon row-dl-btn"
+                                      title="Download file"
+                                      aria-label="Download {hit.filename}"
+                                      onclick={() => downloadHit(hit)}
+                                    >
+                                      <Download size={13} />
+                                    </button>
+                                  </td>
+                                </tr>
+                              {/each}
+                            </tbody>
+                          </table>
+                        {/if}
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+              </section>
+            {/each}
+          {/if}
+        </div>
       </div>
     {:else}
       {@const columns: Array<TableColumn<SearchHitDto>> = [
@@ -1007,14 +1040,27 @@
     font-size: 12px;
   }
 
+  .tab-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.32rem 0.875rem 0 0.75rem;
+    border-bottom: 1px solid var(--color-border);
+    background-color: var(--color-bg);
+  }
+
   .tab-strip {
+    flex: 1;
+    min-width: 0;
     display: flex;
     align-items: center;
     gap: 0.25rem;
     overflow-x: auto;
-    padding: 0.375rem 0.75rem 0;
-    border-bottom: 1px solid var(--color-border);
-    background-color: var(--color-bg);
+  }
+
+  .tab-wishlist-btn {
+    flex-shrink: 0;
+    margin-bottom: 0.25rem;
   }
 
   .tab-item {
@@ -1035,7 +1081,7 @@
     display: inline-flex;
     align-items: center;
     gap: 0.4rem;
-    padding: 0.375rem 0.55rem;
+    padding: 0.32rem 0.55rem;
     border: none;
     background: transparent;
     font-size: 12.5px;
@@ -1062,24 +1108,66 @@
 
   .filter-bar {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
-    gap: 0.45rem;
-    padding: 0.5rem 0.875rem;
+    gap: 0.4rem;
+    padding: 0.42rem 0.875rem;
     background-color: var(--color-surface);
     border-bottom: 1px solid var(--color-border);
+    overflow-x: auto;
   }
 
-  .ext-input {
-    width: 7.5rem;
+  .filter-text-input {
+    flex: 1 1 11rem;
+    min-width: 9rem;
+    max-width: 19rem;
   }
 
-  .bitrate-input {
-    width: 6.5rem;
+  .filter-select {
+    flex-shrink: 0;
+  }
+
+  .filter-chip {
+    background-color: var(--color-bg);
+    color: var(--color-text-muted);
+    flex-shrink: 0;
+  }
+
+  .filter-chip.active {
+    background-color: var(--color-accent-soft);
+    border-color: var(--color-accent);
+    color: var(--color-accent);
+  }
+
+  .sort-pair,
+  .group-toggle-pair {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    flex-shrink: 0;
   }
 
   .filter-spacer {
     flex: 1;
+  }
+
+  .results-stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .row-dl-btn {
+    color: var(--color-accent);
+  }
+
+  tr:hover .row-dl-btn,
+  .row-dl-btn:hover {
+    background-color: var(--color-accent-soft);
+    border-color: rgb(91 140 255 / 0.35);
+    color: var(--color-accent);
   }
 
   .user-cell,
