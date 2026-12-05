@@ -1,0 +1,154 @@
+<script module lang="ts">
+  import type { Snippet } from 'svelte';
+
+  export interface TableColumn<Row> {
+    key: string;
+    label: string;
+    sortKey?: string;
+    align?: 'left' | 'right';
+    width?: string;
+    cell: Snippet<[Row]>;
+  }
+</script>
+
+<script lang="ts" generics="T">
+  import { ArrowDown, ArrowUp } from '@lucide/svelte';
+
+  interface Props {
+    rows: T[];
+    rowKey: (row: T) => string;
+    columns: Array<TableColumn<T>>;
+    sortBy?: string;
+    sortDir?: 'asc' | 'desc';
+    onSort?: (sortKey: string) => void;
+    onRowDoubleClick?: (row: T) => void;
+    emptyText?: string;
+  }
+
+  let {
+    rows,
+    rowKey,
+    columns,
+    sortBy = '',
+    sortDir = 'asc',
+    onSort,
+    onRowDoubleClick,
+    emptyText = 'No items',
+  }: Props = $props();
+</script>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        {#each columns as col (col.key)}
+          {@const sorted = Boolean(col.sortKey && sortBy === col.sortKey)}
+          <th
+            scope="col"
+            class:align-right={col.align === 'right'}
+            style:width={col.width}
+            aria-sort={sorted ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}
+          >
+            {#if col.sortKey && onSort}
+              <button type="button" class="sort-btn" onclick={() => onSort(col.sortKey!)}>
+                <span>{col.label}</span>
+                {#if sorted}
+                  {#if sortDir === 'asc'}
+                    <ArrowUp size={12} />
+                  {:else}
+                    <ArrowDown size={12} />
+                  {/if}
+                {/if}
+              </button>
+            {:else}
+              <span>{col.label}</span>
+            {/if}
+          </th>
+        {/each}
+      </tr>
+    </thead>
+    <tbody>
+      {#if rows.length === 0}
+        <tr>
+          <td class="empty-cell" colspan={columns.length}>{emptyText}</td>
+        </tr>
+      {:else}
+        {#each rows as row (rowKey(row))}
+          <tr ondblclick={() => onRowDoubleClick?.(row)}>
+            {#each columns as col (col.key)}
+              <td class:align-right={col.align === 'right'}>
+                {@render col.cell(row)}
+              </td>
+            {/each}
+          </tr>
+        {/each}
+      {/if}
+    </tbody>
+  </table>
+</div>
+
+<style>
+  .table-wrap {
+    width: 100%;
+    overflow: auto;
+    flex: 1;
+  }
+
+  .data-table {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    font-size: 12.5px;
+  }
+
+  th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background-color: var(--color-surface);
+    border-bottom: 1px solid var(--color-border-strong);
+    padding: 0.45rem 0.625rem;
+    text-align: left;
+    font-weight: 600;
+    color: var(--color-text-muted);
+    white-space: nowrap;
+  }
+
+  td {
+    border-bottom: 1px solid var(--color-border);
+    padding: 0.4rem 0.625rem;
+    vertical-align: middle;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  tbody tr:hover {
+    background-color: var(--color-surface-hover);
+  }
+
+  .align-right {
+    text-align: right;
+  }
+
+  .sort-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: inherit;
+    font-weight: inherit;
+  }
+
+  .sort-btn:hover {
+    color: var(--color-text);
+  }
+
+  .empty-cell {
+    text-align: center;
+    padding: 2rem 1rem;
+    color: var(--color-text-dim);
+  }
+</style>

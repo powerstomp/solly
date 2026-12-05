@@ -1,0 +1,471 @@
+<script lang="ts">
+  import { Plus, Save, Trash2 } from '@lucide/svelte';
+  import { unwrap } from '$lib/api/client';
+  import { getConfig, patchConfig } from '$lib/api/generated/sdk.gen';
+  import type { ConfigPatchRequest, ConfigView, ShareDir } from '$lib/api/generated/types.gen';
+  import { daemonStatus } from '$lib/stores/status.svelte';
+  import { toasts } from '$lib/stores/toast.svelte';
+
+  let initial = $state<ConfigView | null>(null);
+  let draft = $state<ConfigView | null>(null);
+  let passwordDraft = $state('');
+  let clearPassword = $state(false);
+  let autoJoinText = $state('');
+  let filtersText = $state('');
+  let originsText = $state('');
+  let saving = $state(false);
+
+  function hydrate(cfg: ConfigView): void {
+    initial = structuredClone(cfg);
+    draft = structuredClone(cfg);
+    passwordDraft = '';
+    clearPassword = false;
+    autoJoinText = (cfg.auto_join_rooms ?? []).join(', ');
+    filtersText = (cfg.share_filters ?? []).join(', ');
+    originsText = (cfg.allowed_origins ?? []).join(', ');
+  }
+
+  async function loadConfig(): Promise<void> {
+    try {
+      const cfg = await unwrap(getConfig());
+      hydrate(cfg);
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to load config');
+    }
+  }
+
+  $effect(() => {
+    void loadConfig();
+  });
+
+  function splitCommaList(raw: string): string[] {
+    return raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function addShareRow(): void {
+    if (!draft) return;
+    draft.shares = [
+      ...(draft.shares ?? []),
+      { virtual_name: 'music', path: '', buddy_only: false },
+    ];
+  }
+
+  function removeShareRow(index: number): void {
+    if (!draft) return;
+    draft.shares = (draft.shares ?? []).filter((_, i) => i !== index);
+  }
+
+  async function handleSave(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    if (!draft || !initial) return;
+    saving = true;
+    try {
+      const patch: ConfigPatchRequest = {
+        server_addr: draft.server_addr,
+        username: draft.username,
+        listen_port: Number(draft.listen_port),
+        http_listen_addr: draft.http_listen_addr,
+        http_auth_token: draft.http_auth_token ?? '',
+        allowed_origins: splitCommaList(originsText),
+        data_dir: draft.data_dir,
+        download_dir: draft.download_dir,
+        incomplete_dir: draft.incomplete_dir,
+        max_search_results: Number(draft.max_search_results),
+        min_search_chars: Number(draft.min_search_chars),
+        search_enabled: draft.search_enabled,
+        reveal_buddy_shares: draft.reveal_buddy_shares,
+        upload_slots: Number(draft.upload_slots),
+        max_download_speed_kbps: Number(draft.max_download_speed_kbps),
+        max_upload_speed_kbps: Number(draft.max_upload_speed_kbps),
+        max_queue_size: Number(draft.max_queue_size),
+        max_user_queue_files: Number(draft.max_user_queue_files),
+        max_peers: Number(draft.max_peers),
+        max_browse_frame_mb: Number(draft.max_browse_frame_mb),
+        max_browse_decompressed_mb: Number(draft.max_browse_decompressed_mb),
+        transfer_idle_timeout_sec: Number(draft.transfer_idle_timeout_sec),
+        prefer_buddies: draft.prefer_buddies,
+        buddies_no_limits: draft.buddies_no_limits,
+        username_subfolders: draft.username_subfolders,
+        rescan_on_startup: draft.rescan_on_startup,
+        auto_connect: draft.auto_connect,
+        auto_join_rooms: splitCommaList(autoJoinText),
+        user_info_description: draft.user_info_description ?? '',
+        user_info_picture: draft.user_info_picture ?? '',
+        share_filters: splitCommaList(filtersText),
+        shares: (draft.shares ?? []).map((s): ShareDir => ({
+          virtual_name: s.virtual_name.trim(),
+          path: s.path.trim(),
+          buddy_only: Boolean(s.buddy_only),
+        })),
+      };
+
+      if (clearPassword) {
+        patch.clear_password = true;
+      } else if (passwordDraft) {
+        patch.password = passwordDraft;
+      }
+
+      const updated = await unwrap(patchConfig({ body: patch }));
+      hydrate(updated);
+      await daemonStatus.refresh();
+      toasts.success('Configuration saved & applied');
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to save config');
+    } finally {
+      saving = false;
+    }
+  }
+</script>
+
+<section class="settings-page" aria-label="Settings">
+  {#if draft}
+    <form class="settings-form" onsubmit={handleSave}>
+      <div class="toolbar sticky-bar">
+        <strong>Daemon Configuration</strong>
+        <div class="spacer"></div>
+        <button type="button" class="btn btn-sm" onclick={loadConfig}>Reset</button>
+        <button type="submit" class="btn btn-sm btn-primary" disabled={saving}>
+          <Save size={13} />
+          {saving ? 'Saving...' : 'Save & Apply'}
+        </button>
+      </div>
+
+      <div class="sections">
+        <fieldset class="panel sec">
+          <legend>Soulseek Account & Network</legend>
+          <div class="grid-2">
+            <label class="fg">
+              <span>Username</span>
+              <input class="field" type="text" bind:value={draft.username} />
+            </label>
+            <label class="fg">
+              <span>
+                Password
+                {#if draft.password_set}
+                  <em class="hint">(configured)</em>
+                {/if}
+              </span>
+              <input
+                class="field"
+                type="password"
+                bind:value={passwordDraft}
+                disabled={clearPassword}
+                placeholder={draft.password_set ? 'Leave blank to keep existing' : 'Enter password'}
+              />
+            </label>
+            <label class="fg">
+              <span>Server Address</span>
+              <input class="field" type="text" bind:value={draft.server_addr} />
+            </label>
+            <label class="fg">
+              <span>Peer Listen Port</span>
+              <input
+                class="field"
+                type="number"
+                min="1"
+                max="65535"
+                bind:value={draft.listen_port}
+              />
+            </label>
+          </div>
+          <div class="checks">
+            <label class="chk">
+              <input type="checkbox" bind:checked={draft.auto_connect} />
+              Auto-connect on startup
+            </label>
+            <label class="chk">
+              <input type="checkbox" bind:checked={clearPassword} />
+              Clear stored password
+            </label>
+          </div>
+          <label class="fg">
+            <span>Auto-join Rooms (comma-separated)</span>
+            <input class="field" type="text" bind:value={autoJoinText} />
+          </label>
+        </fieldset>
+
+        <fieldset class="panel sec">
+          <legend>Directories</legend>
+          <div class="grid-2">
+            <label class="fg">
+              <span>Download Directory</span>
+              <input class="field" type="text" bind:value={draft.download_dir} />
+            </label>
+            <label class="fg">
+              <span>Incomplete Directory</span>
+              <input class="field" type="text" bind:value={draft.incomplete_dir} />
+            </label>
+            <label class="fg">
+              <span>Data Directory (SQLite)</span>
+              <input class="field" type="text" bind:value={draft.data_dir} />
+            </label>
+            <label class="fg">
+              <span>Share Ignore Filters (comma-separated)</span>
+              <input class="field" type="text" bind:value={filtersText} />
+            </label>
+          </div>
+          <div class="checks">
+            <label class="chk">
+              <input type="checkbox" bind:checked={draft.username_subfolders} />
+              Group downloads in username subfolders
+            </label>
+            <label class="chk">
+              <input type="checkbox" bind:checked={draft.rescan_on_startup} />
+              Rescan shares on startup
+            </label>
+          </div>
+        </fieldset>
+
+        <fieldset class="panel sec">
+          <legend>
+            Shared Directories
+            <button type="button" class="btn btn-sm" onclick={addShareRow}>
+              <Plus size={12} />
+              Add Share
+            </button>
+          </legend>
+          {#if (draft.shares ?? []).length === 0}
+            <p class="hint">No shared directories configured.</p>
+          {:else}
+            <div class="shares-list">
+              {#each draft.shares ?? [] as share, idx (idx)}
+                <div class="share-row">
+                  <input
+                    class="field"
+                    type="text"
+                    bind:value={share.virtual_name}
+                    placeholder="Virtual name"
+                    aria-label="Virtual share name"
+                  />
+                  <input
+                    class="field grow"
+                    type="text"
+                    bind:value={share.path}
+                    placeholder="Filesystem path"
+                    aria-label="Share disk path"
+                  />
+                  <label class="chk">
+                    <input type="checkbox" bind:checked={share.buddy_only} />
+                    Buddy only
+                  </label>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-danger"
+                    onclick={() => removeShareRow(idx)}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </fieldset>
+
+        <fieldset class="panel sec">
+          <legend>Transfers, Search & Limits</legend>
+          <div class="grid-3">
+            <label class="fg">
+              <span>Upload Slots</span>
+              <input class="field" type="number" min="0" bind:value={draft.upload_slots} />
+            </label>
+            <label class="fg">
+              <span>Max Download (KB/s, 0=unlim)</span>
+              <input
+                class="field"
+                type="number"
+                min="0"
+                bind:value={draft.max_download_speed_kbps}
+              />
+            </label>
+            <label class="fg">
+              <span>Max Upload (KB/s, 0=unlim)</span>
+              <input class="field" type="number" min="0" bind:value={draft.max_upload_speed_kbps} />
+            </label>
+            <label class="fg">
+              <span>Max Queue Size</span>
+              <input class="field" type="number" min="0" bind:value={draft.max_queue_size} />
+            </label>
+            <label class="fg">
+              <span>Max User Queue Files</span>
+              <input class="field" type="number" min="0" bind:value={draft.max_user_queue_files} />
+            </label>
+            <label class="fg">
+              <span>Max Search Results</span>
+              <input class="field" type="number" min="1" bind:value={draft.max_search_results} />
+            </label>
+            <label class="fg">
+              <span>Min Search Chars</span>
+              <input class="field" type="number" min="1" bind:value={draft.min_search_chars} />
+            </label>
+            <label class="fg">
+              <span>Max Peers</span>
+              <input class="field" type="number" min="1" bind:value={draft.max_peers} />
+            </label>
+            <label class="fg">
+              <span>Transfer Idle Timeout (s)</span>
+              <input
+                class="field"
+                type="number"
+                min="1"
+                bind:value={draft.transfer_idle_timeout_sec}
+              />
+            </label>
+          </div>
+          <div class="checks">
+            <label class="chk">
+              <input type="checkbox" bind:checked={draft.search_enabled} />
+              Respond to inbound searches
+            </label>
+            <label class="chk">
+              <input type="checkbox" bind:checked={draft.reveal_buddy_shares} />
+              Reveal buddy shares as locked to public
+            </label>
+            <label class="chk">
+              <input type="checkbox" bind:checked={draft.prefer_buddies} />
+              Prioritize buddies in upload queue
+            </label>
+            <label class="chk">
+              <input type="checkbox" bind:checked={draft.buddies_no_limits} />
+              Bypass upload speed/queue limits for buddies
+            </label>
+          </div>
+        </fieldset>
+
+        <fieldset class="panel sec">
+          <legend>HTTP Control Plane & Profile</legend>
+          <div class="grid-2">
+            <label class="fg">
+              <span>HTTP Listen Address</span>
+              <input class="field" type="text" bind:value={draft.http_listen_addr} />
+            </label>
+            <label class="fg">
+              <span>HTTP Auth Token</span>
+              <input class="field" type="password" bind:value={draft.http_auth_token} />
+            </label>
+          </div>
+          <label class="fg">
+            <span>Allowed Origins (comma-separated)</span>
+            <input class="field" type="text" bind:value={originsText} />
+          </label>
+          <label class="fg">
+            <span>User Info Description</span>
+            <textarea class="field" rows="3" bind:value={draft.user_info_description}></textarea>
+          </label>
+        </fieldset>
+      </div>
+    </form>
+  {:else}
+    <p class="loading">Loading configuration...</p>
+  {/if}
+</section>
+
+<style>
+  .settings-page {
+    height: 100%;
+    overflow-y: auto;
+  }
+
+  .sticky-bar {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+  }
+
+  .spacer {
+    flex: 1;
+  }
+
+  .sections {
+    display: flex;
+    flex-direction: column;
+    gap: 0.875rem;
+    padding: 0.875rem;
+    max-width: 64rem;
+  }
+
+  .sec {
+    padding: 0.875rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  legend {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.625rem;
+    padding: 0 0.35rem;
+    font-weight: 600;
+    font-size: 13px;
+  }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.75rem;
+  }
+
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.75rem;
+  }
+
+  .fg {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    font-size: 12px;
+    color: var(--color-text-muted);
+  }
+
+  .checks {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
+  }
+
+  .chk {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 12.5px;
+  }
+
+  .shares-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .share-row {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .grow {
+    flex: 1;
+  }
+
+  .hint,
+  .loading {
+    color: var(--color-text-dim);
+    font-size: 12px;
+    margin: 0;
+  }
+
+  .loading {
+    padding: 1.5rem;
+  }
+
+  @media (max-width: 760px) {
+    .grid-2,
+    .grid-3 {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

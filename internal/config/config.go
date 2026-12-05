@@ -66,8 +66,8 @@ type Config struct {
 func Default() Config {
 	return Config{
 		ServerAddr:              "server.slsknet.org:2242",
-		ListenPort:              2234,
-		HTTPListenAddr:          "127.0.0.1:8080",
+		ListenPort:              12234,
+		HTTPListenAddr:          "127.0.0.1:12235",
 		DataDir:                 "./data",
 		DownloadDir:             "./downloads",
 		IncompleteDir:           "./data/incomplete",

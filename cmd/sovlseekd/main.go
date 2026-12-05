@@ -24,7 +24,7 @@ func main() {
 func run(args []string) error {
 	fs := flag.NewFlagSet("sovlseekd", flag.ContinueOnError)
 	configPath := fs.String("config", "config.json", "path to JSON config file")
-	httpAddr := fs.String("http", "", "override HTTP listen address (e.g. 127.0.0.1:8080 or unix:/tmp/sovlseek.sock)")
+	httpAddr := fs.String("http", "", "override HTTP listen address (e.g. 127.0.0.1:12235 or unix:/tmp/sovlseek.sock)")
 	listenPort := fs.Uint("port", 0, "override Soulseek peer listen port")
 	dataDir := fs.String("data-dir", "", "override SQLite/state data directory")
 	noConnect := fs.Bool("no-connect", false, "do not auto-connect to Soulseek on startup")

@@ -552,11 +552,16 @@ func TestSecurityValidationAndMiddleware(t *testing.T) {
 		t.Fatalf("/healthz status = %d, want 200", resp.StatusCode)
 	}
 
-	// Missing bearer token -> 401.
+	// Missing bearer token on /api/* -> 401; /openapi.json -> 401.
 	resp = doJSON(t, http.MethodGet, srv.URL+"/api/v1/status", "", nil)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated status = %d, want 401", resp.StatusCode)
+	}
+	resp = doJSON(t, http.MethodGet, srv.URL+"/openapi.json", "", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /openapi.json status = %d, want 401", resp.StatusCode)
 	}
 
 	// Disallowed Origin -> 403.
@@ -807,5 +812,36 @@ func TestPatchConfigAndBrowseChildren(t *testing.T) {
 	}
 	if children.Username != "alice" || len(children.Subfolders) != 1 || len(children.Files) != 1 {
 		t.Fatalf("unexpected children response: %+v", children)
+	}
+}
+
+func TestUIHandlerAndStaticAuthBypass(t *testing.T) {
+	ui := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html>" + r.URL.Path + "</html>"))
+	})
+	h := NewHandler(
+		WithUIHandler(ui),
+		WithSecurity(SecurityConfig{
+			ListenAddr: "0.0.0.0:8080",
+			AuthToken:  "ui-secret",
+		}),
+	)
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+
+	// Embedded UI route loads without auth so the login/token modal can render.
+	resp := doJSON(t, http.MethodGet, srv.URL+"/", "", nil)
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "<html>/</html>") {
+		t.Fatalf("GET / failed: status=%d body=%q", resp.StatusCode, string(body))
+	}
+
+	// API routes remain protected.
+	resp = doJSON(t, http.MethodGet, srv.URL+"/api/v1/status", "", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("GET /api/v1/status without token = %d, want 401", resp.StatusCode)
 	}
 }

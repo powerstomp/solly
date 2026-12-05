@@ -1,0 +1,86 @@
+const BYTE_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB'] as const;
+
+export function formatBytes(bytes: number | undefined | null): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes <= 0) {
+    return '0 B';
+  }
+  let idx = 0;
+  let value = bytes;
+  while (value >= 1024 && idx < BYTE_UNITS.length - 1) {
+    value /= 1024;
+    idx++;
+  }
+  const decimals = idx === 0 ? 0 : value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return `${value.toFixed(decimals)} ${BYTE_UNITS[idx] ?? 'B'}`;
+}
+
+export function formatSpeed(bps: number | undefined | null): string {
+  if (bps == null || !Number.isFinite(bps) || bps <= 0) {
+    return '0 B/s';
+  }
+  return `${formatBytes(bps)}/s`;
+}
+
+export function formatDuration(seconds: number | undefined | null): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) {
+    return '-';
+  }
+  const s = Math.floor(seconds);
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+export function formatAudioQuality(hit: {
+  ext?: string | undefined;
+  bitrate?: number | undefined;
+  sample_rate?: number | undefined;
+  bit_depth?: number | undefined;
+  is_vbr?: boolean | undefined;
+}): string {
+  const parts: string[] = [];
+  if (hit.ext) {
+    parts.push(hit.ext.toUpperCase());
+  }
+  if (hit.sample_rate && hit.bit_depth) {
+    const khz = (hit.sample_rate / 1000).toFixed(hit.sample_rate % 1000 === 0 ? 0 : 1);
+    parts.push(`${hit.bit_depth}b/${khz}kHz`);
+  } else if (hit.bitrate) {
+    parts.push(`${hit.bitrate} kbps${hit.is_vbr ? ' VBR' : ''}`);
+  }
+  return parts.join(' · ') || '-';
+}
+
+export function formatPercent(done: number, total: number): number {
+  if (!total || total <= 0) {
+    return 0;
+  }
+  return Math.min(100, Math.max(0, (done / total) * 100));
+}
+
+export function formatTimestamp(ts: string | number | undefined | null): string {
+  if (ts == null || ts === '') {
+    return '-';
+  }
+  const date = typeof ts === 'number' ? new Date(ts > 1e12 ? ts : ts * 1000) : new Date(ts);
+  if (Number.isNaN(date.getTime())) {
+    return '-';
+  }
+  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+export function basenameVirtPath(virtPath: string): string {
+  const normalized = virtPath.replaceAll('\\', '/');
+  const idx = normalized.lastIndexOf('/');
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}
+
+export function dirnameVirtPath(virtPath: string): string {
+  const sep = virtPath.includes('\\') ? '\\' : '/';
+  const idx = virtPath.lastIndexOf(sep);
+  return idx >= 0 ? virtPath.slice(0, idx) : '';
+}

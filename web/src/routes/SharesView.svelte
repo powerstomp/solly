@@ -1,0 +1,154 @@
+<script lang="ts">
+  import { RefreshCw } from '@lucide/svelte';
+  import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
+  import { unwrap } from '$lib/api/client';
+  import { listShares, rescanShares } from '$lib/api/generated/sdk.gen';
+  import type { ShareDir, SharesSummary } from '$lib/api/generated/types.gen';
+  import { sse } from '$lib/stores/sse.svelte';
+  import { toasts } from '$lib/stores/toast.svelte';
+  import { formatBytes, formatTimestamp } from '$lib/utils/format';
+
+  let summary = $state<SharesSummary>({
+    roots: [],
+    file_count: 0,
+    total_size: 0,
+    scanning: false,
+  });
+  let triggerBusy = $state(false);
+
+  async function loadShares(): Promise<void> {
+    try {
+      summary = await unwrap(listShares());
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to load shares');
+    }
+  }
+
+  $effect(() => {
+    void loadShares();
+    return sse.on('shares.updated', (ev) => {
+      summary = ev;
+    });
+  });
+
+  async function triggerRescan(force: boolean): Promise<void> {
+    triggerBusy = true;
+    try {
+      await unwrap(rescanShares({ body: { force } }));
+      toasts.success(force ? 'Forced share rescan started' : 'Share rescan started');
+      await loadShares();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to trigger rescan');
+    } finally {
+      triggerBusy = false;
+    }
+  }
+</script>
+
+<section class="shares-page" aria-label="Shared folders">
+  <div class="toolbar">
+    <strong>Local Shares</strong>
+    {#if summary.scanning}
+      <span class="badge badge-accent">Scanning...</span>
+    {/if}
+    <div class="spacer"></div>
+    <button
+      type="button"
+      class="btn btn-sm"
+      disabled={triggerBusy}
+      onclick={() => triggerRescan(false)}
+    >
+      <RefreshCw size={13} />
+      Rescan
+    </button>
+    <button
+      type="button"
+      class="btn btn-sm btn-primary"
+      disabled={triggerBusy}
+      onclick={() => triggerRescan(true)}
+    >
+      Force Rescan
+    </button>
+  </div>
+
+  <div class="stats-row">
+    <div class="panel stat-card">
+      <span class="stat-label">Shared Files</span>
+      <strong class="stat-val tabular-nums">{summary.file_count.toLocaleString()}</strong>
+    </div>
+    <div class="panel stat-card">
+      <span class="stat-label">Total Size</span>
+      <strong class="stat-val tabular-nums">{formatBytes(summary.total_size)}</strong>
+    </div>
+    <div class="panel stat-card">
+      <span class="stat-label">Last Scan</span>
+      <strong class="stat-val tabular-nums">{formatTimestamp(summary.last_scan_at)}</strong>
+    </div>
+  </div>
+
+  {#snippet virtCell(r: ShareDir)}
+    <code>{r.virtual_name}</code>
+  {/snippet}
+
+  {#snippet pathCell(r: ShareDir)}
+    <span class="mono">{r.path}</span>
+  {/snippet}
+
+  {#snippet tierCell(r: ShareDir)}
+    <span class="badge {r.buddy_only ? 'badge-accent' : ''}">
+      {r.buddy_only ? 'buddy only' : 'public'}
+    </span>
+  {/snippet}
+
+  <DataTable
+    rows={summary.roots ?? []}
+    rowKey={(r) => `${r.virtual_name}:${r.path}`}
+    columns={[
+      { key: 'virt', label: 'Virtual Name', width: '22%', cell: virtCell },
+      { key: 'path', label: 'Disk Path', width: '63%', cell: pathCell },
+      { key: 'tier', label: 'Access Tier', width: '15%', cell: tierCell },
+    ] satisfies Array<TableColumn<ShareDir>>}
+    emptyText="No share directories configured yet. Add roots in Settings."
+  />
+</section>
+
+<style>
+  .shares-page {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+  }
+
+  .spacer {
+    flex: 1;
+  }
+
+  .stats-row {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.75rem;
+    padding: 0.875rem;
+  }
+
+  .stat-card {
+    padding: 0.75rem 0.875rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+
+  .stat-label {
+    font-size: 11.5px;
+    color: var(--color-text-muted);
+  }
+
+  .stat-val {
+    font-size: 16px;
+  }
+
+  .mono {
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+</style>

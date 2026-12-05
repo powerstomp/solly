@@ -16,3 +16,6 @@ config.json
 .DS_Store
 Thumbs.db
 
+# Web UI dependencies
+web/node_modules/
+

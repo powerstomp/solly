@@ -1,0 +1,594 @@
+<script lang="ts">
+  import { LogOut, MessageSquare, Plus, Search, Send } from '@lucide/svelte';
+  import { unwrap } from '$lib/api/client';
+  import {
+    joinRoom,
+    leaveRoom,
+    listPms,
+    listRoomMessages,
+    listRooms,
+    sayRoom,
+    searchChat,
+    sendPm,
+  } from '$lib/api/generated/sdk.gen';
+  import type { ChatMessageDto, RoomInfo } from '$lib/api/generated/types.gen';
+  import { router } from '$lib/stores/router.svelte';
+  import { sse } from '$lib/stores/sse.svelte';
+  import { toasts } from '$lib/stores/toast.svelte';
+  import { formatTimestamp } from '$lib/utils/format';
+
+  type ChannelRef = { kind: 'room' | 'pm'; name: string };
+
+  let joinedRooms = $state<string[]>([]);
+  let availableRooms = $state<RoomInfo[]>([]);
+  let pmPeers = $state<string[]>([]);
+  let active = $state<ChannelRef | null>(null);
+  let messages = $state<ChatMessageDto[]>([]);
+  let loadingMsgs = $state(false);
+  let hasMore = $state(false);
+
+  let joinInput = $state('');
+  let pmInput = $state('');
+  let composer = $state('');
+  let sending = $state(false);
+
+  let searchOpen = $state(false);
+  let searchQuery = $state('');
+  let searchResults = $state<ChatMessageDto[]>([]);
+
+  async function loadRooms(): Promise<void> {
+    try {
+      const res = await unwrap(listRooms());
+      joinedRooms = res.joined ?? [];
+      availableRooms = res.available ?? [];
+      if (!active) {
+        const paramRoom = router.current.params['room'];
+        const paramPm = router.current.params['pm'];
+        if (paramPm) {
+          if (!pmPeers.includes(paramPm)) pmPeers = [paramPm, ...pmPeers];
+          await openChannel({ kind: 'pm', name: paramPm });
+        } else if (paramRoom) {
+          await openChannel({ kind: 'room', name: paramRoom });
+        } else if (joinedRooms[0]) {
+          await openChannel({ kind: 'room', name: joinedRooms[0] });
+        }
+      }
+    } catch {
+      // Handled globally if unauthorized.
+    }
+  }
+
+  async function openChannel(ch: ChannelRef): Promise<void> {
+    active = ch;
+    messages = [];
+    hasMore = false;
+    loadingMsgs = true;
+    router.navigate('chat', ch.kind === 'room' ? { room: ch.name } : { pm: ch.name }, true);
+    try {
+      const res =
+        ch.kind === 'room'
+          ? await unwrap(listRoomMessages({ path: { room: ch.name }, query: { limit: 50 } }))
+          : await unwrap(listPms({ path: { username: ch.name }, query: { limit: 50 } }));
+      const items = res.items ?? [];
+      messages = items;
+      hasMore = items.length >= 50;
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to load messages');
+    } finally {
+      loadingMsgs = false;
+    }
+  }
+
+  async function loadOlder(): Promise<void> {
+    if (!active || messages.length === 0) return;
+    const oldestId = messages[0]?.id ?? 0;
+    if (!oldestId) return;
+    try {
+      const res =
+        active.kind === 'room'
+          ? await unwrap(
+              listRoomMessages({
+                path: { room: active.name },
+                query: { before_id: oldestId, limit: 50 },
+              }),
+            )
+          : await unwrap(
+              listPms({
+                path: { username: active.name },
+                query: { before_id: oldestId, limit: 50 },
+              }),
+            );
+      const older = res.items ?? [];
+      hasMore = older.length >= 50;
+      const seen = new Set(messages.map((m) => m.id));
+      messages = [...older.filter((m) => !seen.has(m.id)), ...messages];
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to load older messages');
+    }
+  }
+
+  $effect(() => {
+    void loadRooms();
+
+    const offRoom = sse.on('chat.message', (ev) => {
+      if (active?.kind === 'room' && active.name === ev.room) {
+        if (!messages.some((m) => m.id === ev.id)) {
+          messages = [
+            ...messages,
+            {
+              id: ev.id,
+              kind: 'room',
+              channel: ev.room,
+              sender: ev.sender,
+              body: ev.body,
+              is_outgoing: ev.is_outgoing,
+              timestamp: new Date(ev.timestamp * 1000).toISOString(),
+            },
+          ];
+        }
+      }
+    });
+
+    const offPm = sse.on('pm.message', (ev) => {
+      if (!pmPeers.includes(ev.peer)) {
+        pmPeers = [ev.peer, ...pmPeers];
+      }
+      if (active?.kind === 'pm' && active.name === ev.peer) {
+        if (!messages.some((m) => m.id === ev.id)) {
+          messages = [
+            ...messages,
+            {
+              id: ev.id,
+              kind: 'pm',
+              channel: ev.peer,
+              sender: ev.sender,
+              body: ev.body,
+              is_outgoing: ev.is_outgoing,
+              timestamp: new Date(ev.timestamp * 1000).toISOString(),
+            },
+          ];
+        }
+      }
+    });
+
+    return () => {
+      offRoom();
+      offPm();
+    };
+  });
+
+  async function handleJoinRoom(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    const room = joinInput.trim();
+    if (!room) return;
+    try {
+      await unwrap(joinRoom({ path: { room } }));
+      joinInput = '';
+      await loadRooms();
+      await openChannel({ kind: 'room', name: room });
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to join room');
+    }
+  }
+
+  async function handleLeaveRoom(room: string): Promise<void> {
+    try {
+      await unwrap(leaveRoom({ path: { room } }));
+      joinedRooms = joinedRooms.filter((r) => r !== room);
+      if (active?.kind === 'room' && active.name === room) {
+        active = null;
+        messages = [];
+      }
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to leave room');
+    }
+  }
+
+  function handleOpenPm(event: SubmitEvent): void {
+    event.preventDefault();
+    const user = pmInput.trim();
+    if (!user) return;
+    if (!pmPeers.includes(user)) {
+      pmPeers = [user, ...pmPeers];
+    }
+    pmInput = '';
+    void openChannel({ kind: 'pm', name: user });
+  }
+
+  async function handleSend(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    const body = composer.trim();
+    if (!active || !body) return;
+    sending = true;
+    try {
+      const msg =
+        active.kind === 'room'
+          ? await unwrap(sayRoom({ path: { room: active.name }, body: { body } }))
+          : await unwrap(sendPm({ path: { username: active.name }, body: { body } }));
+      composer = '';
+      if (!messages.some((m) => m.id === msg.id)) {
+        messages = [...messages, msg];
+      }
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to send message');
+    } finally {
+      sending = false;
+    }
+  }
+
+  async function handleChatSearch(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    const q = searchQuery.trim();
+    if (!q) return;
+    try {
+      const res = await unwrap(searchChat({ query: { q, limit: 50 } }));
+      searchResults = res.items ?? [];
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Chat search failed');
+    }
+  }
+</script>
+
+<section class="chat-page" aria-label="Chat">
+  <aside class="channels-pane">
+    <form class="pane-form" onsubmit={handleJoinRoom}>
+      <input
+        class="field grow"
+        type="text"
+        bind:value={joinInput}
+        placeholder="Join room..."
+        aria-label="Room name"
+      />
+      <button type="submit" class="btn btn-sm btn-primary" disabled={!joinInput.trim()}>
+        <Plus size={13} />
+      </button>
+    </form>
+
+    <div class="group-title">Joined Rooms</div>
+    <ul class="ch-list">
+      {#each joinedRooms as room (room)}
+        <li class="ch-item">
+          <button
+            type="button"
+            class="ch-btn"
+            class:active={active?.kind === 'room' && active.name === room}
+            onclick={() => openChannel({ kind: 'room', name: room })}
+          >
+            #{room}
+          </button>
+          <button
+            type="button"
+            class="icon-btn"
+            title="Leave room"
+            onclick={() => handleLeaveRoom(room)}
+          >
+            <LogOut size={12} />
+          </button>
+        </li>
+      {/each}
+    </ul>
+
+    <form class="pane-form" onsubmit={handleOpenPm}>
+      <input
+        class="field grow"
+        type="text"
+        bind:value={pmInput}
+        placeholder="DM username..."
+        aria-label="Direct message username"
+      />
+      <button type="submit" class="btn btn-sm" disabled={!pmInput.trim()}>
+        <MessageSquare size={13} />
+      </button>
+    </form>
+
+    <div class="group-title">Private Messages</div>
+    <ul class="ch-list">
+      {#each pmPeers as peer (peer)}
+        <li class="ch-item">
+          <button
+            type="button"
+            class="ch-btn"
+            class:active={active?.kind === 'pm' && active.name === peer}
+            onclick={() => openChannel({ kind: 'pm', name: peer })}
+          >
+            @{peer}
+          </button>
+        </li>
+      {/each}
+    </ul>
+
+    {#if availableRooms.length > 0}
+      <div class="group-title">Popular Rooms</div>
+      <ul class="ch-list">
+        {#each availableRooms.slice(0, 15) as r (r.name)}
+          <li class="ch-item">
+            <button
+              type="button"
+              class="ch-btn muted"
+              onclick={async () => {
+                await unwrap(joinRoom({ path: { room: r.name } }));
+                await loadRooms();
+                await openChannel({ kind: 'room', name: r.name });
+              }}
+            >
+              <span>#{r.name}</span>
+              <span class="badge tabular-nums">{r.users}</span>
+            </button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </aside>
+
+  <div class="thread-pane">
+    <div class="toolbar">
+      <strong>
+        {#if active}
+          {active.kind === 'room' ? `#${active.name}` : `@${active.name}`}
+        {:else}
+          Select a room or PM
+        {/if}
+      </strong>
+      <div class="spacer"></div>
+      <button type="button" class="btn btn-sm" onclick={() => (searchOpen = !searchOpen)}>
+        <Search size={13} />
+        Search History
+      </button>
+    </div>
+
+    {#if searchOpen}
+      <div class="search-drawer">
+        <form class="search-form" onsubmit={handleChatSearch}>
+          <input
+            class="field grow"
+            type="search"
+            bind:value={searchQuery}
+            placeholder="Full-text search across chat logs..."
+            aria-label="Search chat messages"
+          />
+          <button type="submit" class="btn btn-sm btn-primary">Search</button>
+        </form>
+        {#if searchResults.length > 0}
+          <ul class="search-results">
+            {#each searchResults as hit (hit.id)}
+              <li>
+                <span class="muted">[{hit.channel}]</span>
+                <strong>{hit.sender}:</strong>
+                <span>{hit.body}</span>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </div>
+    {/if}
+
+    <div class="msg-log">
+      {#if hasMore}
+        <button type="button" class="btn btn-sm load-older" onclick={loadOlder}>
+          Load older messages
+        </button>
+      {/if}
+
+      {#if loadingMsgs}
+        <p class="muted pad">Loading messages...</p>
+      {:else if messages.length === 0}
+        <p class="muted pad">No messages yet.</p>
+      {:else}
+        {#each messages as msg (msg.id)}
+          <article class="msg-row" class:outgoing={msg.is_outgoing}>
+            <span class="msg-ts tabular-nums">{formatTimestamp(msg.timestamp)}</span>
+            <strong class="msg-sender">{msg.sender}</strong>
+            <span class="msg-body">{msg.body}</span>
+          </article>
+        {/each}
+      {/if}
+    </div>
+
+    {#if active}
+      <form class="composer" onsubmit={handleSend}>
+        <input
+          class="field grow"
+          type="text"
+          bind:value={composer}
+          placeholder="Message {active.kind === 'room' ? `#${active.name}` : `@${active.name}`}..."
+          aria-label="Message body"
+        />
+        <button type="submit" class="btn btn-primary" disabled={sending || !composer.trim()}>
+          <Send size={13} />
+          Send
+        </button>
+      </form>
+    {/if}
+  </div>
+</section>
+
+<style>
+  .chat-page {
+    display: grid;
+    grid-template-columns: 16rem 1fr;
+    height: 100%;
+    min-height: 0;
+  }
+
+  .channels-pane {
+    border-right: 1px solid var(--color-border);
+    background-color: var(--color-surface);
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    padding: 0.5rem;
+  }
+
+  .pane-form {
+    display: flex;
+    gap: 0.3rem;
+  }
+
+  .grow {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .spacer {
+    flex: 1;
+  }
+
+  .group-title {
+    margin-top: 0.4rem;
+    padding: 0.15rem 0.35rem;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--color-text-dim);
+  }
+
+  .ch-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+  }
+
+  .ch-item {
+    display: flex;
+    align-items: center;
+    gap: 0.2rem;
+  }
+
+  .ch-btn {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.35rem 0.5rem;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    text-align: left;
+    font-size: 12.5px;
+  }
+
+  .ch-btn:hover {
+    background-color: var(--color-surface-hover);
+  }
+
+  .ch-btn.active {
+    background-color: var(--color-accent-soft);
+    font-weight: 600;
+  }
+
+  .icon-btn {
+    border: none;
+    background: transparent;
+    color: var(--color-text-dim);
+    padding: 0.25rem;
+  }
+
+  .icon-btn:hover {
+    color: var(--color-danger);
+  }
+
+  .thread-pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .search-drawer {
+    padding: 0.625rem 0.875rem;
+    background-color: var(--color-surface-elevated);
+    border-bottom: 1px solid var(--color-border);
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    max-height: 14rem;
+    overflow-y: auto;
+  }
+
+  .search-form {
+    display: flex;
+    gap: 0.4rem;
+  }
+
+  .search-results {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    font-size: 12px;
+  }
+
+  .msg-log {
+    flex: 1;
+    overflow-y: auto;
+    padding: 0.75rem 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+
+  .load-older {
+    align-self: center;
+    margin-bottom: 0.5rem;
+  }
+
+  .msg-row {
+    display: flex;
+    align-items: baseline;
+    gap: 0.5rem;
+    line-height: 1.45;
+    word-break: break-word;
+  }
+
+  .msg-ts {
+    color: var(--color-text-dim);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+
+  .msg-sender {
+    color: var(--color-accent);
+    flex-shrink: 0;
+  }
+
+  .msg-row.outgoing .msg-sender {
+    color: var(--color-ok);
+  }
+
+  .composer {
+    display: flex;
+    gap: 0.5rem;
+    padding: 0.625rem 0.875rem;
+    border-top: 1px solid var(--color-border);
+    background-color: var(--color-surface);
+  }
+
+  .muted {
+    color: var(--color-text-dim);
+    font-size: 12px;
+  }
+
+  .pad {
+    padding: 0.5rem 0;
+  }
+
+  @media (max-width: 760px) {
+    .chat-page {
+      grid-template-columns: 1fr;
+      grid-template-rows: 13rem 1fr;
+    }
+
+    .channels-pane {
+      border-right: none;
+      border-bottom: 1px solid var(--color-border);
+    }
+  }
+</style>

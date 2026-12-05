@@ -14,8 +14,9 @@ import (
 type Option func(*options)
 
 type options struct {
-	deps     Dependencies
-	security SecurityConfig
+	deps      Dependencies
+	security  SecurityConfig
+	uiHandler http.Handler
 }
 
 // WithDependencies attaches backend services to the HTTP API.
@@ -32,6 +33,13 @@ func WithSecurity(sec SecurityConfig) Option {
 	}
 }
 
+// WithUIHandler mounts an HTTP handler for embedded static Web UI assets under /.
+func WithUIHandler(h http.Handler) Option {
+	return func(o *options) {
+		o.uiHandler = h
+	}
+}
+
 // NewHandler constructs the HTTP handler with OpenAPI 3.1 routes and security middleware.
 func NewHandler(opts ...Option) http.Handler {
 	handler, _ := NewAPI(opts...)
@@ -42,7 +50,7 @@ func NewHandler(opts ...Option) http.Handler {
 func NewAPI(opts ...Option) (http.Handler, huma.API) {
 	cfg := options{
 		security: SecurityConfig{
-			ListenAddr: "127.0.0.1:8080",
+			ListenAddr: defaultHTTPListenAddr,
 		},
 	}
 	for _, opt := range opts {
@@ -75,6 +83,10 @@ func NewAPI(opts ...Option) (http.Handler, huma.API) {
 	registerChatRoutes(api, cfg.deps)
 	registerPeerRoutes(api, cfg.deps)
 	registerSSERoute(api, cfg.deps)
+
+	if cfg.uiHandler != nil {
+		mux.Handle("/", cfg.uiHandler)
+	}
 
 	return securityMiddleware(cfg.security, mux), api
 }

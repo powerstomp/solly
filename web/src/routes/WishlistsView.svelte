@@ -1,0 +1,302 @@
+<script lang="ts">
+  import { Play, Plus, Trash2 } from '@lucide/svelte';
+  import { unwrap } from '$lib/api/client';
+  import {
+    deleteSearchHistory,
+    deleteWishlist,
+    listSearchHistory,
+    listWishlists,
+    startSearch,
+    upsertWishlist,
+  } from '$lib/api/generated/sdk.gen';
+  import type { SearchHistoryDto, WishlistDto } from '$lib/api/generated/types.gen';
+  import { router } from '$lib/stores/router.svelte';
+  import { sse } from '$lib/stores/sse.svelte';
+  import { toasts } from '$lib/stores/toast.svelte';
+  import { formatTimestamp } from '$lib/utils/format';
+
+  let wishlists = $state<WishlistDto[]>([]);
+  let history = $state<SearchHistoryDto[]>([]);
+  let newQuery = $state('');
+  let autoSearch = $state(true);
+
+  async function loadAll(): Promise<void> {
+    try {
+      const [wRes, hRes] = await Promise.all([
+        unwrap(listWishlists()),
+        unwrap(listSearchHistory({ query: { limit: 100 } })),
+      ]);
+      wishlists = wRes.items ?? [];
+      history = hRes.items ?? [];
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to load wishlists');
+    }
+  }
+
+  $effect(() => {
+    void loadAll();
+    return sse.on('wishlist.updated', () => {
+      void loadAll();
+    });
+  });
+
+  async function addWishlist(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    const q = newQuery.trim();
+    if (!q) return;
+    try {
+      await unwrap(upsertWishlist({ body: { query: q, auto_search: autoSearch } }));
+      newQuery = '';
+      await loadAll();
+      toasts.success(`Added wishlist "${q}"`);
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to add wishlist');
+    }
+  }
+
+  async function toggleAuto(w: WishlistDto): Promise<void> {
+    try {
+      await unwrap(
+        upsertWishlist({
+          body: {
+            id: w.id,
+            query: w.query,
+            auto_search: !w.auto_search,
+            filter_json: w.filter_json,
+          },
+        }),
+      );
+      await loadAll();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to update wishlist');
+    }
+  }
+
+  async function removeWishlist(id: string): Promise<void> {
+    try {
+      await unwrap(deleteWishlist({ path: { id } }));
+      wishlists = wishlists.filter((w) => w.id !== id);
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to delete wishlist');
+    }
+  }
+
+  async function runQuery(query: string): Promise<void> {
+    try {
+      const sess = await unwrap(startSearch({ body: { query, mode: 'global' } }));
+      router.navigate('search', { id: sess.id });
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to start search');
+    }
+  }
+
+  async function removeHistory(query?: string): Promise<void> {
+    try {
+      await unwrap(deleteSearchHistory(query ? { query: { query } } : undefined));
+      await loadAll();
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to delete history');
+    }
+  }
+</script>
+
+<section class="wishlists-page" aria-label="Wishlists and search history">
+  <form class="toolbar" onsubmit={addWishlist}>
+    <input
+      class="field grow"
+      type="text"
+      bind:value={newQuery}
+      placeholder="Add wishlist search query..."
+      aria-label="New wishlist query"
+    />
+    <label class="checkbox-label">
+      <input type="checkbox" bind:checked={autoSearch} />
+      Auto-search
+    </label>
+    <button type="submit" class="btn btn-primary" disabled={!newQuery.trim()}>
+      <Plus size={14} />
+      Add Wishlist
+    </button>
+  </form>
+
+  <div class="split-grid">
+    <section class="panel list-panel" aria-label="Saved wishlists">
+      <header class="panel-header">
+        <h2>Wishlists ({wishlists.length})</h2>
+      </header>
+      <ul class="item-list">
+        {#if wishlists.length === 0}
+          <li class="empty">No saved wishlists</li>
+        {:else}
+          {#each wishlists as w (w.id)}
+            <li class="item-row">
+              <div class="item-main">
+                <strong>{w.query}</strong>
+                <span class="muted">Created {formatTimestamp(w.created_at)}</span>
+              </div>
+              <div class="item-actions">
+                <button type="button" class="btn btn-sm" onclick={() => toggleAuto(w)}>
+                  {w.auto_search ? 'Auto: On' : 'Auto: Off'}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  title="Search now"
+                  onclick={() => runQuery(w.query)}
+                >
+                  <Play size={12} />
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-danger"
+                  title="Delete wishlist"
+                  onclick={() => removeWishlist(w.id)}
+                >
+                  <Trash2 size={12} />
+                </button>
+              </div>
+            </li>
+          {/each}
+        {/if}
+      </ul>
+    </section>
+
+    <section class="panel list-panel" aria-label="Search history">
+      <header class="panel-header">
+        <h2>Search History ({history.length})</h2>
+        {#if history.length > 0}
+          <button type="button" class="btn btn-sm btn-danger" onclick={() => removeHistory()}>
+            Clear All
+          </button>
+        {/if}
+      </header>
+      <ul class="item-list">
+        {#if history.length === 0}
+          <li class="empty">No search history</li>
+        {:else}
+          {#each history as h (h.query)}
+            <li class="item-row">
+              <div class="item-main">
+                <span>{h.query}</span>
+                <span class="muted">{formatTimestamp(h.last_used_at)}</span>
+              </div>
+              <div class="item-actions">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  title="Run search"
+                  onclick={() => runQuery(h.query)}
+                >
+                  <Play size={12} />
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  title="Remove entry"
+                  onclick={() => removeHistory(h.query)}
+                >
+                  <Trash2 size={12} />
+                </button>
+              </div>
+            </li>
+          {/each}
+        {/if}
+      </ul>
+    </section>
+  </div>
+</section>
+
+<style>
+  .wishlists-page {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+  }
+
+  .grow {
+    flex: 1;
+  }
+
+  .checkbox-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    color: var(--color-text-muted);
+    font-size: 12.5px;
+  }
+
+  .split-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.875rem;
+    padding: 0.875rem;
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+  }
+
+  .list-panel {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.625rem 0.875rem;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .panel-header h2 {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+
+  .item-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    overflow-y: auto;
+  }
+
+  .item-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.55rem 0.875rem;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .item-main {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .item-actions {
+    display: inline-flex;
+    gap: 0.35rem;
+  }
+
+  .muted,
+  .empty {
+    color: var(--color-text-dim);
+    font-size: 12px;
+  }
+
+  .empty {
+    padding: 1.5rem;
+    text-align: center;
+  }
+
+  @media (max-width: 820px) {
+    .split-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

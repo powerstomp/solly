@@ -96,7 +96,7 @@ type Config struct {
 	ServerAddr            string
 	Username              string
 	Password              string
-	ListenAddr            string // e.g. ":2234" or "127.0.0.1:0"
+	ListenAddr            string // e.g. ":12234" or "127.0.0.1:0"
 	MajorVersion          uint32
 	MinorVersion          uint32
 	DialTimeout           time.Duration
@@ -121,7 +121,7 @@ func (c *Config) setDefaults() {
 		c.ServerAddr = "server.slsknet.org:2242"
 	}
 	if c.ListenAddr == "" {
-		c.ListenAddr = ":2234"
+		c.ListenAddr = ":12234"
 	}
 	if c.MajorVersion == 0 {
 		c.MajorVersion = 160

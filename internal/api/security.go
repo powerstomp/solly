@@ -21,11 +21,13 @@ type SecurityConfig struct {
 	AllowedOrigins []string
 }
 
+const defaultHTTPListenAddr = "127.0.0.1:12235"
+
 // ValidateSecurity verifies that non-loopback HTTP bindings configure an AuthToken.
 func ValidateSecurity(cfg SecurityConfig) error {
 	addr := strings.TrimSpace(cfg.ListenAddr)
 	if addr == "" {
-		addr = "127.0.0.1:8080"
+		addr = defaultHTTPListenAddr
 	}
 	if !config.IsLoopbackHTTPAddr(addr) && strings.TrimSpace(cfg.AuthToken) == "" {
 		return errors.New("http auth token is required when listening on non-loopback address")
@@ -36,7 +38,7 @@ func ValidateSecurity(cfg SecurityConfig) error {
 func securityMiddleware(cfg SecurityConfig, next http.Handler) http.Handler {
 	listenAddr := strings.TrimSpace(cfg.ListenAddr)
 	if listenAddr == "" {
-		listenAddr = "127.0.0.1:8080"
+		listenAddr = defaultHTTPListenAddr
 	}
 	isLoopback := config.IsLoopbackHTTPAddr(listenAddr)
 	token := strings.TrimSpace(cfg.AuthToken)
@@ -73,7 +75,8 @@ func securityMiddleware(cfg SecurityConfig, next http.Handler) http.Handler {
 		}
 
 		// Bearer token guard when AuthToken is configured (mandatory for non-loopback).
-		if token != "" {
+		// Static Web UI assets and SPA routes remain readable so the browser can render the token prompt.
+		if token != "" && !isPublicStaticRequest(r) {
 			if !checkBearerToken(r, token) {
 				w.Header().Set("WWW-Authenticate", `Bearer realm="sovlseek"`)
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -83,6 +86,20 @@ func securityMiddleware(cfg SecurityConfig, next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isPublicStaticRequest(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	p := r.URL.Path
+	if p == "/api" || strings.HasPrefix(p, "/api/") ||
+		strings.HasPrefix(p, "/openapi") ||
+		p == "/docs" || strings.HasPrefix(p, "/docs/") ||
+		p == "/schemas" || strings.HasPrefix(p, "/schemas/") {
+		return false
+	}
+	return true
 }
 
 func checkBearerToken(r *http.Request, expected string) bool {
@@ -148,7 +165,7 @@ func ListenAndServe(ctx context.Context, cfg SecurityConfig, handler http.Handle
 	}
 	addr := strings.TrimSpace(cfg.ListenAddr)
 	if addr == "" {
-		addr = "127.0.0.1:8080"
+		addr = defaultHTTPListenAddr
 	}
 
 	var ln net.Listener

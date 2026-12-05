@@ -25,6 +25,7 @@ import (
 	"github.com/powerstomp/sovlseek/internal/slsk"
 	"github.com/powerstomp/sovlseek/internal/store"
 	"github.com/powerstomp/sovlseek/internal/transfers"
+	webui "github.com/powerstomp/sovlseek/web"
 )
 
 const (
@@ -259,6 +260,7 @@ func (d *daemon) httpHandler() http.Handler {
 	}
 	return api.NewHandler(
 		api.WithDependencies(deps),
+		api.WithUIHandler(webui.Handler()),
 		api.WithSecurity(api.SecurityConfig{
 			ListenAddr:     cfg.HTTPListenAddr,
 			AuthToken:      cfg.HTTPAuthToken,
