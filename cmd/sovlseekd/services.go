@@ -648,7 +648,7 @@ func (s browseService) ensureTree(ctx context.Context, username string, refresh 
 					return nil, err
 				}
 			} else {
-				waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				waitCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 				defer cancel()
 				select {
 				case t := <-ch:
@@ -656,6 +656,9 @@ func (s browseService) ensureTree(ctx context.Context, username string, refresh 
 					ok = true
 				case <-waitCtx.Done():
 					if !ok {
+						if errors.Is(waitCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+							return nil, fmt.Errorf("%w: timed out waiting for %s's share list", api.ErrUnavailable, username)
+						}
 						return nil, waitCtx.Err()
 					}
 				}

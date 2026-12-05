@@ -1,6 +1,15 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { LogOut, MessageSquare, Plus, Search, Send } from '@lucide/svelte';
+  import {
+    FolderOpen,
+    LoaderCircle,
+    LogOut,
+    MessageSquare,
+    Plus,
+    Search,
+    Send,
+  } from '@lucide/svelte';
+  import LoadingState from '$lib/components/LoadingState.svelte';
   import { unwrap } from '$lib/api/client';
   import {
     joinRoom,
@@ -30,7 +39,9 @@
   let pmPeers = $state<string[]>([]);
   let active = $state<ChannelRef | null>(null);
   let messages = $state<ChatMessageDto[]>([]);
+  let loadingRooms = $state(true);
   let loadingMsgs = $state(false);
+  let loadingOlder = $state(false);
   let hasMore = $state(false);
   let msgLogEl = $state<HTMLDivElement | null>(null);
 
@@ -62,6 +73,8 @@
       }
     } catch {
       // Handled globally if unauthorized.
+    } finally {
+      loadingRooms = false;
     }
   }
 
@@ -104,9 +117,10 @@
 
   async function loadOlder(): Promise<void> {
     const target = active;
-    if (!target || messages.length === 0) return;
+    if (!target || messages.length === 0 || loadingOlder) return;
     const oldestId = messages[0]?.id ?? 0;
     if (!oldestId) return;
+    loadingOlder = true;
     const prevHeight = msgLogEl?.scrollHeight ?? 0;
     const prevTop = msgLogEl?.scrollTop ?? 0;
     try {
@@ -134,6 +148,8 @@
       }
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to load older messages');
+    } finally {
+      loadingOlder = false;
     }
   }
 
@@ -353,6 +369,17 @@
         {/if}
       </strong>
       <div class="spacer"></div>
+      {#if active?.kind === 'pm'}
+        <button
+          type="button"
+          class="btn btn-sm"
+          title="Browse user shares"
+          onclick={() => router.navigate('browse', { user: active!.name })}
+        >
+          <FolderOpen size={13} />
+          Browse Shares
+        </button>
+      {/if}
       <button type="button" class="btn btn-sm" onclick={() => (searchOpen = !searchOpen)}>
         <Search size={13} />
         Search History
@@ -387,13 +414,31 @@
 
     <div class="msg-log" bind:this={msgLogEl}>
       {#if hasMore}
-        <button type="button" class="btn btn-sm load-older" onclick={loadOlder}>
-          Load older messages
+        <button
+          type="button"
+          class="btn btn-sm load-older"
+          disabled={loadingOlder}
+          onclick={loadOlder}
+        >
+          {#if loadingOlder}
+            <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+            Loading older...
+          {:else}
+            Load older messages
+          {/if}
         </button>
       {/if}
 
-      {#if loadingMsgs}
-        <p class="muted pad">Loading messages...</p>
+      {#if !active && loadingRooms}
+        <LoadingState title="Loading chat rooms..." />
+      {:else if !active}
+        <div class="state-center">
+          <span class="state-icon"><MessageSquare size={28} /></span>
+          <h3 class="state-title">Rooms & Private Messages</h3>
+          <p class="state-hint">Join a room or start a direct message on the left.</p>
+        </div>
+      {:else if loadingMsgs}
+        <LoadingState title="Loading messages..." compact />
       {:else if messages.length === 0}
         <p class="muted pad">No messages yet.</p>
       {:else}

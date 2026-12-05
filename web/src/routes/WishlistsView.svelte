@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Play, Plus, Trash2 } from '@lucide/svelte';
+  import { LoaderCircle, Play, Plus, Trash2 } from '@lucide/svelte';
+  import LoadingState from '$lib/components/LoadingState.svelte';
   import { unwrap } from '$lib/api/client';
   import {
     deleteSearchHistory,
@@ -17,6 +18,8 @@
 
   let wishlists = $state<WishlistDto[]>([]);
   let history = $state<SearchHistoryDto[]>([]);
+  let loading = $state(true);
+  let runningQuery = $state('');
   let newQuery = $state('');
   let autoSearch = $state(true);
 
@@ -30,6 +33,8 @@
       history = hRes.items ?? [];
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to load wishlists');
+    } finally {
+      loading = false;
     }
   }
 
@@ -82,11 +87,15 @@
   }
 
   async function runQuery(query: string): Promise<void> {
+    if (runningQuery) return;
+    runningQuery = query;
     try {
       const sess = await unwrap(startSearch({ body: { query, mode: 'global' } }));
       router.navigate('search', { id: sess.id });
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to start search');
+    } finally {
+      runningQuery = '';
     }
   }
 
@@ -124,41 +133,57 @@
       <header class="panel-header">
         <h2>Wishlists ({wishlists.length})</h2>
       </header>
-      <ul class="item-list">
-        {#if wishlists.length === 0}
-          <li class="empty">No saved wishlists</li>
-        {:else}
-          {#each wishlists as w (w.id)}
-            <li class="item-row">
-              <div class="item-main">
-                <strong>{w.query}</strong>
-                <span class="muted">Created {formatTimestamp(w.created_at)}</span>
-              </div>
-              <div class="item-actions">
-                <button type="button" class="btn btn-sm" onclick={() => toggleAuto(w)}>
-                  {w.auto_search ? 'Auto: On' : 'Auto: Off'}
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm btn-primary"
-                  title="Search now"
-                  onclick={() => runQuery(w.query)}
-                >
-                  <Play size={12} />
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm btn-danger"
-                  title="Delete wishlist"
-                  onclick={() => removeWishlist(w.id)}
-                >
-                  <Trash2 size={12} />
-                </button>
-              </div>
+      {#if loading}
+        <LoadingState title="Loading wishlists..." compact />
+      {:else}
+        <ul class="item-list">
+          {#if wishlists.length === 0}
+            <li class="empty">
+              No saved wishlists yet. Add a query above or save one from Search.
             </li>
-          {/each}
-        {/if}
-      </ul>
+          {:else}
+            {#each wishlists as w (w.id)}
+              <li class="item-row">
+                <div class="item-main">
+                  <strong>{w.query}</strong>
+                  <span class="muted">Created {formatTimestamp(w.created_at)}</span>
+                </div>
+                <div class="item-actions">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    class:btn-primary={w.auto_search}
+                    onclick={() => toggleAuto(w)}
+                  >
+                    {w.auto_search ? 'Auto: On' : 'Auto: Off'}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-primary"
+                    title="Search now"
+                    disabled={runningQuery === w.query}
+                    onclick={() => runQuery(w.query)}
+                  >
+                    {#if runningQuery === w.query}
+                      <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+                    {:else}
+                      <Play size={12} />
+                    {/if}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-danger"
+                    title="Delete wishlist"
+                    onclick={() => removeWishlist(w.id)}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              </li>
+            {/each}
+          {/if}
+        </ul>
+      {/if}
     </section>
 
     <section class="panel list-panel" aria-label="Search history">
@@ -170,38 +195,47 @@
           </button>
         {/if}
       </header>
-      <ul class="item-list">
-        {#if history.length === 0}
-          <li class="empty">No search history</li>
-        {:else}
-          {#each history as h (h.query)}
-            <li class="item-row">
-              <div class="item-main">
-                <span>{h.query}</span>
-                <span class="muted">{formatTimestamp(h.last_used_at)}</span>
-              </div>
-              <div class="item-actions">
-                <button
-                  type="button"
-                  class="btn btn-sm btn-primary"
-                  title="Run search"
-                  onclick={() => runQuery(h.query)}
-                >
-                  <Play size={12} />
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  title="Remove entry"
-                  onclick={() => removeHistory(h.query)}
-                >
-                  <Trash2 size={12} />
-                </button>
-              </div>
-            </li>
-          {/each}
-        {/if}
-      </ul>
+      {#if loading}
+        <LoadingState title="Loading search history..." compact />
+      {:else}
+        <ul class="item-list">
+          {#if history.length === 0}
+            <li class="empty">No search history yet</li>
+          {:else}
+            {#each history as h (h.query)}
+              <li class="item-row">
+                <div class="item-main">
+                  <span>{h.query}</span>
+                  <span class="muted">{formatTimestamp(h.last_used_at)}</span>
+                </div>
+                <div class="item-actions">
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-primary"
+                    title="Run search"
+                    disabled={runningQuery === h.query}
+                    onclick={() => runQuery(h.query)}
+                  >
+                    {#if runningQuery === h.query}
+                      <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+                    {:else}
+                      <Play size={12} />
+                    {/if}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    title="Remove entry"
+                    onclick={() => removeHistory(h.query)}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              </li>
+            {/each}
+          {/if}
+        </ul>
+      {/if}
     </section>
   </div>
 </section>

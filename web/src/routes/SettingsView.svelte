@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Plus, Save, Trash2 } from '@lucide/svelte';
+  import { LoaderCircle, Plus, Save, Trash2 } from '@lucide/svelte';
+  import LoadingState from '$lib/components/LoadingState.svelte';
   import { unwrap } from '$lib/api/client';
   import { getConfig, patchConfig } from '$lib/api/generated/sdk.gen';
   import type { ConfigPatchRequest, ConfigView, ShareDir } from '$lib/api/generated/types.gen';
@@ -128,8 +129,13 @@
         <div class="spacer"></div>
         <button type="button" class="btn btn-sm" onclick={loadConfig}>Reset</button>
         <button type="submit" class="btn btn-sm btn-primary" disabled={saving}>
-          <Save size={13} />
-          {saving ? 'Saving...' : 'Save & Apply'}
+          {#if saving}
+            <span class="spin" aria-hidden="true"><LoaderCircle size={13} /></span>
+            Saving...
+          {:else}
+            <Save size={13} />
+            Save & Apply
+          {/if}
         </button>
       </div>
 
@@ -358,7 +364,7 @@
       </div>
     </form>
   {:else}
-    <p class="loading">Loading configuration...</p>
+    <LoadingState title="Loading daemon configuration..." />
   {/if}
 </section>
 
@@ -451,15 +457,10 @@
     flex: 1;
   }
 
-  .hint,
-  .loading {
+  .hint {
     color: var(--color-text-dim);
     font-size: 12px;
     margin: 0;
-  }
-
-  .loading {
-    padding: 1.5rem;
   }
 
   @media (max-width: 760px) {

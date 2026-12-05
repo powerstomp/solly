@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { FolderOpen, Info, MessageSquare, Trash2, UserPlus } from '@lucide/svelte';
+  import { FolderOpen, Info, LoaderCircle, MessageSquare, Trash2, UserPlus } from '@lucide/svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import { unwrap } from '$lib/api/client';
   import { deletePeer, listPeers, requestPeerInfo, updatePeer } from '$lib/api/generated/sdk.gen';
@@ -7,21 +7,27 @@
   import { router } from '$lib/stores/router.svelte';
   import { sse } from '$lib/stores/sse.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
+  import { formatSpeed } from '$lib/utils/format';
 
   type PeerFilter = '' | 'buddy' | 'banned' | 'ignored';
 
   let filter = $state<PeerFilter>('');
   let peers = $state<PeerDto[]>([]);
+  let loading = $state(true);
+  let fetchingInfoUser = $state('');
   let usernameInput = $state('');
   let editingNoteUser = $state('');
   let noteDraft = $state('');
 
   async function loadPeers(): Promise<void> {
+    loading = true;
     try {
       const res = await unwrap(listPeers(filter ? { query: { filter } } : undefined));
       peers = res.items ?? [];
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to load peers');
+    } finally {
+      loading = false;
     }
   }
 
@@ -80,12 +86,16 @@
   }
 
   async function fetchInfo(username: string): Promise<void> {
+    if (fetchingInfoUser) return;
+    fetchingInfoUser = username;
     try {
       const updated = await unwrap(requestPeerInfo({ path: { username } }));
       peers = peers.map((p) => (p.username === updated.username ? updated : p));
       toasts.success(`Updated info for ${username}`);
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to fetch peer info');
+    } finally {
+      fetchingInfoUser = '';
     }
   }
 
@@ -101,12 +111,12 @@
 
 <section class="peers-page" aria-label="Peers">
   <div class="toolbar">
-    <div class="filter-pills">
+    <div class="seg-group" role="group" aria-label="Filter peers">
       {#each [['', 'All'], ['buddy', 'Buddies'], ['banned', 'Banned'], ['ignored', 'Ignored']] as const as [val, label] (val)}
         <button
           type="button"
-          class="btn btn-sm"
-          class:btn-primary={filter === val}
+          class="seg-btn"
+          class:active={filter === val}
           onclick={() => {
             filter = val;
             void loadPeers();
@@ -172,6 +182,20 @@
     </div>
   {/snippet}
 
+  {#snippet statsCell(p: PeerDto)}
+    <span class="peer-stats tabular-nums">
+      {#if (p.files_count ?? 0) > 0}
+        <span>{p.files_count?.toLocaleString()} files</span>
+      {/if}
+      {#if (p.upload_speed ?? 0) > 0}
+        <span class="muted">{formatSpeed(p.upload_speed ?? 0)}</span>
+      {/if}
+      {#if !(p.files_count ?? 0) && !(p.upload_speed ?? 0)}
+        <span class="muted">—</span>
+      {/if}
+    </span>
+  {/snippet}
+
   {#snippet noteCell(p: PeerDto)}
     {#if editingNoteUser === p.username}
       <form
@@ -220,9 +244,14 @@
         type="button"
         class="btn btn-sm"
         title="Request peer info"
+        disabled={fetchingInfoUser === p.username}
         onclick={() => fetchInfo(p.username)}
       >
-        <Info size={12} />
+        {#if fetchingInfoUser === p.username}
+          <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+        {:else}
+          <Info size={12} />
+        {/if}
       </button>
       <button
         type="button"
@@ -238,10 +267,13 @@
   <DataTable
     rows={peers}
     rowKey={(p) => p.username}
+    {loading}
+    loadingText="Loading peers..."
     columns={[
-      { key: 'user', label: 'Peer', width: '22%', cell: userCell },
-      { key: 'flags', label: 'Relationship', width: '28%', cell: flagsCell },
-      { key: 'note', label: 'Note', width: '32%', cell: noteCell },
+      { key: 'user', label: 'Peer', width: '20%', cell: userCell },
+      { key: 'flags', label: 'Relationship', width: '24%', cell: flagsCell },
+      { key: 'stats', label: 'Stats', width: '16%', cell: statsCell },
+      { key: 'note', label: 'Note', width: '26%', cell: noteCell },
       { key: 'actions', label: '', align: 'right', width: '140px', cell: actionsCell },
     ] satisfies Array<TableColumn<PeerDto>>}
     emptyText="No peers found"
@@ -256,15 +288,20 @@
     min-height: 0;
   }
 
-  .filter-pills,
   .add-form,
   .flag-btns,
   .row-actions,
   .user-cell,
-  .note-form {
+  .note-form,
+  .peer-stats {
     display: inline-flex;
     align-items: center;
     gap: 0.35rem;
+  }
+
+  .muted {
+    color: var(--color-text-dim);
+    font-size: 12px;
   }
 
   .spacer {

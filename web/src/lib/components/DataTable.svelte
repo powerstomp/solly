@@ -12,7 +12,7 @@
 </script>
 
 <script lang="ts" generics="T">
-  import { ArrowDown, ArrowUp } from '@lucide/svelte';
+  import { ArrowDown, ArrowUp, LoaderCircle } from '@lucide/svelte';
 
   interface Props {
     rows: T[];
@@ -23,6 +23,8 @@
     onSort?: (sortKey: string) => void;
     onRowDoubleClick?: (row: T) => void;
     emptyText?: string;
+    loading?: boolean;
+    loadingText?: string;
   }
 
   let {
@@ -34,10 +36,15 @@
     onSort,
     onRowDoubleClick,
     emptyText = 'No items',
+    loading = false,
+    loadingText = 'Loading...',
   }: Props = $props();
 </script>
 
 <div class="table-wrap">
+  {#if loading && rows.length > 0}
+    <div class="loading-bar" aria-hidden="true"></div>
+  {/if}
   <table class="data-table">
     <thead>
       <tr>
@@ -70,7 +77,16 @@
     <tbody>
       {#if rows.length === 0}
         <tr>
-          <td class="empty-cell" colspan={columns.length}>{emptyText}</td>
+          <td class="empty-cell" colspan={columns.length}>
+            {#if loading}
+              <span class="empty-loading">
+                <span class="spin" aria-hidden="true"><LoaderCircle size={15} /></span>
+                <span>{loadingText}</span>
+              </span>
+            {:else}
+              {emptyText}
+            {/if}
+          </td>
         </tr>
       {:else}
         {#each rows as row (rowKey(row))}
@@ -148,7 +164,14 @@
 
   .empty-cell {
     text-align: center;
-    padding: 2rem 1rem;
+    padding: 2.5rem 1rem;
     color: var(--color-text-dim);
+  }
+
+  .empty-loading {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    color: var(--color-text-muted);
   }
 </style>

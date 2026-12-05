@@ -10,6 +10,7 @@
     Users,
   } from '@lucide/svelte';
   import { buildHref, router, type RouteId } from '$lib/stores/router.svelte';
+  import { daemonStatus } from '$lib/stores/status.svelte';
   import { transfersStore } from '$lib/stores/transfers.svelte';
 
   const NAV_ITEMS: Array<{ id: RouteId; label: string }> = [
@@ -78,6 +79,8 @@
           <span class="nav-label">{item.label}</span>
           {#if item.id === 'transfers' && activeTransferCount > 0}
             <span class="badge badge-accent tabular-nums">{activeTransferCount}</span>
+          {:else if item.id === 'shares' && daemonStatus.data.shares_scanning}
+            <span class="pulse-dot scan-dot" title="Scanning shares"></span>
           {/if}
         </a>
       </li>
@@ -164,6 +167,10 @@
 
   .nav-label {
     flex: 1;
+  }
+
+  .scan-dot {
+    color: var(--color-accent);
   }
 
   @media (max-width: 760px) {

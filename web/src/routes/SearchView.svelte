@@ -11,10 +11,13 @@
     FolderSearch,
     Heart,
     History,
+    LoaderCircle,
+    RotateCcw,
     Search as SearchIcon,
     X,
   } from '@lucide/svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
+  import LoadingState from '$lib/components/LoadingState.svelte';
   import { unwrap } from '$lib/api/client';
   import {
     listSearchGroupedResults,
@@ -57,6 +60,7 @@
     | 'queue';
 
   let sessions = $state<SearchSessionDto[]>([]);
+  let sessionsLoading = $state(true);
   let activeId = $state<string>(router.current.params['id'] ?? '');
   let viewMode = $state<'grouped' | 'flat'>('grouped');
 
@@ -64,6 +68,7 @@
   let modeInput = $state<NonNullable<StartSearchRequest['mode']>>('global');
   let targetInput = $state('');
   let starting = $state(false);
+  let downloadingFolderKey = $state('');
 
   let showHistory = $state(false);
   let historyItems = $state<SearchHistoryDto[]>([]);
@@ -109,6 +114,8 @@
       }
     } catch {
       // Handled by global 401/toast if needed.
+    } finally {
+      sessionsLoading = false;
     }
   }
 
@@ -319,16 +326,42 @@
     });
   }
 
-  async function downloadSearchFolder(folder: SearchFolderGroupDto): Promise<void> {
+  async function downloadSearchFolder(folder: SearchFolderGroupDto, key: string): Promise<void> {
     const files = folder.files ?? [];
-    if (files.length === 0) return;
-    const reqs = files.map((f) => ({
-      username: f.username,
-      virt_path: f.virt_path,
-      size: f.size,
-    }));
-    const label = folder.dir.split(/[\\/]/).filter(Boolean).pop() ?? (folder.dir || 'folder');
-    await transfersStore.enqueueBatch(reqs, label);
+    if (files.length === 0 || downloadingFolderKey) return;
+    downloadingFolderKey = key;
+    try {
+      const reqs = files.map((f) => ({
+        username: f.username,
+        virt_path: f.virt_path,
+        size: f.size,
+      }));
+      const label = folder.dir.split(/[\\/]/).filter(Boolean).pop() ?? (folder.dir || 'folder');
+      await transfersStore.enqueueBatch(reqs, label);
+    } finally {
+      downloadingFolderKey = '';
+    }
+  }
+
+  function clearFilters(): void {
+    clearTimeout(filterTimer);
+    filterQInput = '';
+    filterExtInput = '';
+    filterMinBitrateInput = '';
+    filterQ = '';
+    filterExt = '';
+    filterMinBitrate = '';
+    filterSlot = '';
+    offset = 0;
+  }
+
+  function folderParts(dir: string): { name: string; parent: string } {
+    if (!dir) return { name: '(root)', parent: '' };
+    const parts = dir.split(/[\\/]/).filter(Boolean);
+    if (parts.length === 0) return { name: dir, parent: '' };
+    const name = parts[parts.length - 1]!;
+    const parent = parts.slice(0, -1).join('/');
+    return { name, parent };
   }
 
   function toggleUser(username: string): void {
@@ -379,6 +412,9 @@
   let groupedTotalHits = $derived(groupedRes.current?.total_hits ?? 0);
   let activeSession = $derived(sessions.find((s) => s.id === activeId));
   let activeTotal = $derived(viewMode === 'grouped' ? totalUsers : flatTotalHits);
+  let hasActiveFilters = $derived(
+    Boolean(filterQ.trim() || filterExt.trim() || Number(filterMinBitrate) > 0 || filterSlot),
+  );
 </script>
 
 <section class="search-page" aria-label="Search">
@@ -410,8 +446,13 @@
     {/if}
 
     <button type="submit" class="btn btn-primary" disabled={starting || !queryInput.trim()}>
-      <SearchIcon size={14} />
-      {starting ? 'Searching...' : 'Search'}
+      {#if starting}
+        <span class="spin" aria-hidden="true"><LoaderCircle size={14} /></span>
+        Starting...
+      {:else}
+        <SearchIcon size={14} />
+        Search
+      {/if}
     </button>
 
     <button type="button" class="btn" onclick={toggleHistory}>
@@ -454,8 +495,11 @@
             aria-selected={selected}
             onclick={() => selectTab(sess.id)}
           >
+            {#if !sess.idle}
+              <span class="pulse-dot tab-live-dot" title="Receiving peer results"></span>
+            {/if}
             <span class="tab-query">{sess.query}</span>
-            <span class="badge tabular-nums">{sess.hit_count}</span>
+            <span class="badge tabular-nums">{sess.hit_count.toLocaleString()}</span>
           </button>
           <button
             type="button"
@@ -472,19 +516,19 @@
 
   {#if activeSession}
     <div class="filter-bar">
-      <div class="segmented" role="group" aria-label="Result layout">
+      <div class="seg-group" role="group" aria-label="Result layout">
         <button
           type="button"
-          class="btn btn-sm"
-          class:btn-primary={viewMode === 'grouped'}
+          class="seg-btn"
+          class:active={viewMode === 'grouped'}
           onclick={() => setViewMode('grouped')}
         >
           Grouped
         </button>
         <button
           type="button"
-          class="btn btn-sm"
-          class:btn-primary={viewMode === 'flat'}
+          class="seg-btn"
+          class:active={viewMode === 'flat'}
           onclick={() => setViewMode('flat')}
         >
           Flat
@@ -496,7 +540,7 @@
         type="search"
         bind:value={filterQInput}
         oninput={scheduleFilterApply}
-        placeholder="Filter hits..."
+        placeholder="Filter file, folder, or user..."
         aria-label="Filter results"
       />
       <input
@@ -526,6 +570,18 @@
         <option value="true">Free slot only</option>
         <option value="false">Queued only</option>
       </select>
+
+      {#if hasActiveFilters}
+        <button
+          type="button"
+          class="btn btn-sm"
+          onclick={clearFilters}
+          title="Clear active filters"
+        >
+          <RotateCcw size={12} />
+          Clear
+        </button>
+      {/if}
 
       {#if viewMode === 'grouped'}
         <select
@@ -634,33 +690,70 @@
     {/snippet}
 
     {#if viewMode === 'grouped'}
+      {#if groupedRes.loading && userGroups.length > 0}
+        <div class="loading-bar" aria-hidden="true"></div>
+      {/if}
       <div class="grouped-wrap">
         {#if userGroups.length === 0}
-          <div class="empty-state">
-            {groupedRes.loading ? 'Searching peers...' : 'No results yet'}
-          </div>
+          {#if groupedRes.loading}
+            <LoadingState
+              title="Loading results..."
+              hint="Querying local index & Soulseek peers for matching files."
+            />
+          {:else if !activeSession.idle}
+            <LoadingState
+              title="Searching peers for “{activeSession.query}”..."
+              hint="Waiting for peers on the Soulseek network to respond."
+            />
+          {:else if hasActiveFilters}
+            <div class="state-center">
+              <span class="state-icon"><SearchIcon size={26} /></span>
+              <h3 class="state-title">No matching results</h3>
+              <p class="state-hint">Try loosening or clearing your active filters.</p>
+              <button type="button" class="btn btn-sm" onclick={clearFilters}>
+                <RotateCcw size={12} />
+                Clear filters
+              </button>
+            </div>
+          {:else}
+            <div class="state-center">
+              <span class="state-icon"><SearchIcon size={26} /></span>
+              <h3 class="state-title">No results found</h3>
+              <p class="state-hint">No peers returned files matching “{activeSession.query}”.</p>
+            </div>
+          {/if}
         {:else}
           {#each userGroups as ug (ug.username)}
             {@const userCollapsed = Boolean(collapsedUsers[ug.username])}
             <section class="user-card">
-              <header class="user-header">
-                <button
-                  type="button"
-                  class="toggle-btn"
-                  aria-expanded={!userCollapsed}
-                  onclick={() => toggleUser(ug.username)}
-                >
+              <div
+                class="user-header clickable"
+                role="button"
+                tabindex="0"
+                aria-expanded={!userCollapsed}
+                onclick={() => toggleUser(ug.username)}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    toggleUser(ug.username);
+                  }
+                }}
+              >
+                <span class="toggle-btn" aria-hidden="true">
                   {#if userCollapsed}
                     <ChevronRight size={14} />
                   {:else}
                     <ChevronDown size={14} />
                   {/if}
-                </button>
+                </span>
 
                 <button
                   type="button"
                   class="user-link user-title"
-                  onclick={() => router.navigate('browse', { user: ug.username })}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    router.navigate('browse', { user: ug.username });
+                  }}
                 >
                   {ug.username}
                 </button>
@@ -686,34 +779,50 @@
                   type="button"
                   class="btn btn-sm"
                   title="Browse user shares"
-                  onclick={() => router.navigate('browse', { user: ug.username })}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    router.navigate('browse', { user: ug.username });
+                  }}
                 >
                   <FolderSearch size={12} />
                   Browse
                 </button>
-              </header>
+              </div>
 
               {#if !userCollapsed}
                 <div class="folders-list">
                   {#each ug.folders ?? [] as fg (fg.dir)}
                     {@const fKey = folderGroupKey(ug.username, fg.dir)}
                     {@const folderCollapsed = isFolderCollapsed(ug, fKey)}
+                    {@const parts = folderParts(fg.dir)}
                     <div class="folder-block">
-                      <div class="folder-header">
-                        <button
-                          type="button"
-                          class="toggle-btn"
-                          aria-expanded={!folderCollapsed}
-                          onclick={() => toggleFolder(ug, fKey)}
-                        >
+                      <div
+                        class="folder-header clickable"
+                        role="button"
+                        tabindex="0"
+                        aria-expanded={!folderCollapsed}
+                        onclick={() => toggleFolder(ug, fKey)}
+                        onkeydown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            toggleFolder(ug, fKey);
+                          }
+                        }}
+                      >
+                        <span class="toggle-btn" aria-hidden="true">
                           {#if folderCollapsed}
                             <ChevronRight size={13} />
                           {:else}
                             <ChevronDown size={13} />
                           {/if}
-                        </button>
+                        </span>
                         <Folder size={13} />
-                        <span class="folder-path" title={fg.dir}>{fg.dir || '(root)'}</span>
+                        <span class="folder-label" title={fg.dir || '(root)'}>
+                          <strong class="folder-name">{parts.name}</strong>
+                          {#if parts.parent}
+                            <span class="folder-parent">{parts.parent}</span>
+                          {/if}
+                        </span>
                         <span class="badge tabular-nums">{formatAudioQuality(fg)}</span>
                         <span class="muted tabular-nums">
                           {fg.file_count} file{fg.file_count === 1 ? '' : 's'} ·{' '}
@@ -727,17 +836,29 @@
                             type="button"
                             class="btn btn-sm btn-primary"
                             title="Download all matching files in folder"
-                            onclick={() => downloadSearchFolder(fg)}
+                            disabled={downloadingFolderKey === fKey}
+                            onclick={(e) => {
+                              e.stopPropagation();
+                              void downloadSearchFolder(fg, fKey);
+                            }}
                           >
-                            <FolderDown size={12} />
-                            Download Folder
+                            {#if downloadingFolderKey === fKey}
+                              <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span
+                              >
+                              Queueing...
+                            {:else}
+                              <FolderDown size={12} />
+                              Download Folder
+                            {/if}
                           </button>
                           <button
                             type="button"
                             class="btn btn-sm"
                             title="Browse folder"
-                            onclick={() =>
-                              router.navigate('browse', { user: ug.username, path: fg.dir })}
+                            onclick={(e) => {
+                              e.stopPropagation();
+                              router.navigate('browse', { user: ug.username, path: fg.dir });
+                            }}
                           >
                             <FolderSearch size={12} />
                           </button>
@@ -795,9 +916,13 @@
         {columns}
         {sortBy}
         {sortDir}
+        loading={flatRes.loading}
+        loadingText="Loading search results..."
         onSort={handleSort}
         onRowDoubleClick={downloadHit}
-        emptyText={flatRes.loading ? 'Searching peers...' : 'No results yet'}
+        emptyText={activeSession.idle
+          ? 'No results matching filters'
+          : 'Waiting for peers to reply...'}
       />
     {/if}
 
@@ -835,9 +960,16 @@
         </button>
       </div>
     </footer>
+  {:else if sessionsLoading}
+    <LoadingState title="Loading search sessions..." />
   {:else}
-    <div class="empty-state">
-      <p>Start a search above to query the Soulseek network.</p>
+    <div class="state-center">
+      <span class="state-icon"><SearchIcon size={30} /></span>
+      <h3 class="state-title">Search the Soulseek Network</h3>
+      <p class="state-hint">
+        Type an artist, album, or track above. Tip: exclude terms with hyphens like <code>-mp3</code
+        >.
+      </p>
     </div>
   {/if}
 </section>
@@ -855,10 +987,8 @@
     min-width: 14rem;
   }
 
-  .segmented {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.25rem;
+  .tab-live-dot {
+    color: var(--color-ok);
   }
 
   .history-bar {
@@ -991,6 +1121,17 @@
     border-bottom: 1px solid var(--color-border);
   }
 
+  .clickable {
+    cursor: pointer;
+    user-select: none;
+    transition: background-color 110ms ease;
+  }
+
+  .user-header.clickable:hover,
+  .folder-header.clickable:hover {
+    background-color: var(--color-surface-hover);
+  }
+
   .folders-list {
     display: flex;
     flex-direction: column;
@@ -1010,14 +1151,8 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border: none;
-    background: transparent;
     padding: 0.15rem;
     color: var(--color-text-muted);
-  }
-
-  .toggle-btn:hover {
-    color: var(--color-text);
   }
 
   .user-link {
@@ -1035,13 +1170,30 @@
     font-weight: 600;
   }
 
-  .folder-path {
-    max-width: 34rem;
+  .folder-label {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.45rem;
+    min-width: 0;
+    max-width: 36rem;
+    overflow: hidden;
+  }
+
+  .folder-name {
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
+  }
+
+  .folder-parent {
     font-family: var(--font-mono);
-    font-size: 12px;
+    font-size: 11px;
+    color: var(--color-text-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .nested-table {
@@ -1104,13 +1256,5 @@
   .pager-btns {
     display: flex;
     gap: 0.4rem;
-  }
-
-  .empty-state {
-    flex: 1;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--color-text-dim);
   }
 </style>

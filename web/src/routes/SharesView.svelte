@@ -1,9 +1,11 @@
 <script lang="ts">
-  import { RefreshCw } from '@lucide/svelte';
+  import { LoaderCircle, RefreshCw, Settings } from '@lucide/svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
+  import LoadingState from '$lib/components/LoadingState.svelte';
   import { unwrap } from '$lib/api/client';
   import { listShares, rescanShares } from '$lib/api/generated/sdk.gen';
   import type { ShareDir, SharesSummary } from '$lib/api/generated/types.gen';
+  import { router } from '$lib/stores/router.svelte';
   import { sse } from '$lib/stores/sse.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
   import { formatBytes, formatTimestamp } from '$lib/utils/format';
@@ -14,6 +16,7 @@
     total_size: 0,
     scanning: false,
   });
+  let loading = $state(true);
   let triggerBusy = $state(false);
 
   async function loadShares(): Promise<void> {
@@ -21,6 +24,8 @@
       summary = await unwrap(listShares());
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to load shares');
+    } finally {
+      loading = false;
     }
   }
 
@@ -49,16 +54,30 @@
   <div class="toolbar">
     <strong>Local Shares</strong>
     {#if summary.scanning}
-      <span class="badge badge-accent">Scanning...</span>
+      <span class="badge badge-accent">
+        <span class="spin" aria-hidden="true"><LoaderCircle size={11} /></span>
+        Scanning...
+      </span>
     {/if}
     <div class="spacer"></div>
+    <button
+      type="button"
+      class="btn btn-sm"
+      onclick={() => router.navigate('settings')}
+      title="Edit shared folders in Settings"
+    >
+      <Settings size={13} />
+      Manage Folders
+    </button>
     <button
       type="button"
       class="btn btn-sm"
       disabled={triggerBusy || summary.scanning}
       onclick={() => triggerRescan(false)}
     >
-      <RefreshCw size={13} />
+      <span class:spin={triggerBusy || summary.scanning}>
+        <RefreshCw size={13} />
+      </span>
       Rescan
     </button>
     <button
@@ -71,45 +90,53 @@
     </button>
   </div>
 
-  <div class="stats-row">
-    <div class="panel stat-card">
-      <span class="stat-label">Shared Files</span>
-      <strong class="stat-val tabular-nums">{summary.file_count.toLocaleString()}</strong>
+  {#if summary.scanning}
+    <div class="loading-bar" aria-hidden="true"></div>
+  {/if}
+
+  {#if loading}
+    <LoadingState title="Loading shared directories..." />
+  {:else}
+    <div class="stats-row">
+      <div class="panel stat-card">
+        <span class="stat-label">Shared Files</span>
+        <strong class="stat-val tabular-nums">{summary.file_count.toLocaleString()}</strong>
+      </div>
+      <div class="panel stat-card">
+        <span class="stat-label">Total Size</span>
+        <strong class="stat-val tabular-nums">{formatBytes(summary.total_size)}</strong>
+      </div>
+      <div class="panel stat-card">
+        <span class="stat-label">Last Scan</span>
+        <strong class="stat-val tabular-nums">{formatTimestamp(summary.last_scan_at)}</strong>
+      </div>
     </div>
-    <div class="panel stat-card">
-      <span class="stat-label">Total Size</span>
-      <strong class="stat-val tabular-nums">{formatBytes(summary.total_size)}</strong>
-    </div>
-    <div class="panel stat-card">
-      <span class="stat-label">Last Scan</span>
-      <strong class="stat-val tabular-nums">{formatTimestamp(summary.last_scan_at)}</strong>
-    </div>
-  </div>
 
-  {#snippet virtCell(r: ShareDir)}
-    <code>{r.virtual_name}</code>
-  {/snippet}
+    {#snippet virtCell(r: ShareDir)}
+      <code>{r.virtual_name}</code>
+    {/snippet}
 
-  {#snippet pathCell(r: ShareDir)}
-    <span class="mono">{r.path}</span>
-  {/snippet}
+    {#snippet pathCell(r: ShareDir)}
+      <span class="mono">{r.path}</span>
+    {/snippet}
 
-  {#snippet tierCell(r: ShareDir)}
-    <span class="badge {r.buddy_only ? 'badge-accent' : ''}">
-      {r.buddy_only ? 'buddy only' : 'public'}
-    </span>
-  {/snippet}
+    {#snippet tierCell(r: ShareDir)}
+      <span class="badge {r.buddy_only ? 'badge-accent' : ''}">
+        {r.buddy_only ? 'buddy only' : 'public'}
+      </span>
+    {/snippet}
 
-  <DataTable
-    rows={summary.roots ?? []}
-    rowKey={(r) => `${r.virtual_name}:${r.path}`}
-    columns={[
-      { key: 'virt', label: 'Virtual Name', width: '22%', cell: virtCell },
-      { key: 'path', label: 'Disk Path', width: '63%', cell: pathCell },
-      { key: 'tier', label: 'Access Tier', width: '15%', cell: tierCell },
-    ] satisfies Array<TableColumn<ShareDir>>}
-    emptyText="No share directories configured yet. Add roots in Settings."
-  />
+    <DataTable
+      rows={summary.roots ?? []}
+      rowKey={(r) => `${r.virtual_name}:${r.path}`}
+      columns={[
+        { key: 'virt', label: 'Virtual Name', width: '22%', cell: virtCell },
+        { key: 'path', label: 'Disk Path', width: '63%', cell: pathCell },
+        { key: 'tier', label: 'Access Tier', width: '15%', cell: tierCell },
+      ] satisfies Array<TableColumn<ShareDir>>}
+      emptyText="No share directories configured yet. Click Manage Folders to add shared directories."
+    />
+  {/if}
 </section>
 
 <style>

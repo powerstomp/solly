@@ -1,6 +1,4 @@
-@import 'tailwindcss';
-
-@theme {
+:root {
   --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
@@ -27,47 +25,46 @@
   --color-danger-soft: rgb(240 101 101 / 0.14);
 }
 
-@layer base {
-  html,
-  body,
-  #app {
-    height: 100%;
-    margin: 0;
-    background-color: var(--color-bg);
-    color: var(--color-text);
-    font-family: var(--font-sans);
-    font-size: 13px;
-    line-height: 1.45;
-    -webkit-font-smoothing: antialiased;
-  }
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  border-color: var(--color-border);
+}
 
-  *,
-  *::before,
-  *::after {
-    border-color: var(--color-border);
-  }
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  background-color: var(--color-bg);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
 
-  input,
-  select,
-  textarea,
-  button {
-    font: inherit;
-    color: inherit;
-  }
+input,
+select,
+textarea,
+button {
+  font: inherit;
+  color: inherit;
+}
 
-  button {
-    cursor: pointer;
-  }
+button {
+  cursor: pointer;
+}
 
-  button:disabled {
-    cursor: not-allowed;
-    opacity: 0.55;
-  }
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
 
-  :focus-visible {
-    outline: 2px solid var(--color-accent);
-    outline-offset: 1px;
-  }
+:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
 }
 
 .tabular-nums {
@@ -178,4 +175,150 @@
 .badge-accent {
   background-color: var(--color-accent-soft);
   color: var(--color-accent);
+}
+
+/* Segmented track container for view/mode switches */
+.seg-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 7px;
+  background-color: var(--color-bg);
+  border: 1px solid var(--color-border-strong);
+}
+
+.seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.25rem 0.6rem;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.seg-btn:hover:not(.active) {
+  color: var(--color-text);
+  background-color: var(--color-surface-elevated);
+}
+
+.seg-btn.active {
+  background-color: var(--color-accent);
+  color: #ffffff;
+}
+
+.seg-count {
+  font-size: 11px;
+  opacity: 0.78;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(350%);
+  }
+}
+
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+
+.spin {
+  display: inline-flex;
+  animation: spin 0.85s linear infinite;
+}
+
+.pulse-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background-color: currentColor;
+  animation: pulse-dot 1.3s ease-in-out infinite;
+}
+
+/* Slim indeterminate top progress bar for background refetches / paging */
+.loading-bar {
+  position: relative;
+  height: 2px;
+  width: 100%;
+  flex-shrink: 0;
+  overflow: hidden;
+  background-color: var(--color-border);
+}
+
+.loading-bar::after {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 32%;
+  background: linear-gradient(90deg, transparent, var(--color-accent), transparent);
+  animation: indeterminate 1.15s ease-in-out infinite;
+}
+
+/* Shared centered empty and error panels */
+.state-center {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6rem;
+  padding: 2rem 1.5rem;
+  text-align: center;
+  color: var(--color-text-muted);
+}
+
+.state-center .state-icon {
+  color: var(--color-text-dim);
+  opacity: 0.85;
+}
+
+.state-center .state-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.state-center .state-hint {
+  margin: 0;
+  max-width: 26rem;
+  font-size: 12.5px;
+  color: var(--color-text-muted);
+}
+
+.error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin: 0.75rem 0.875rem;
+  padding: 0.65rem 0.875rem;
+  border-radius: 8px;
+  border: 1px solid rgb(240 101 101 / 0.4);
+  background-color: var(--color-danger-soft);
+  color: var(--color-danger);
+  font-size: 12.5px;
 }

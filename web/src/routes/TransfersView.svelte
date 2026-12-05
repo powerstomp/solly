@@ -1,5 +1,6 @@
 <script lang="ts">
   import {
+    ArrowDownUp,
     ChevronDown,
     ChevronRight,
     Folder,
@@ -7,9 +8,11 @@
     Pause,
     Play,
     RotateCcw,
+    Search,
     Trash2,
   } from '@lucide/svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
+  import LoadingState from '$lib/components/LoadingState.svelte';
   import type { Snapshot } from '$lib/api/generated/types.gen';
   import { router } from '$lib/stores/router.svelte';
   import {
@@ -35,7 +38,35 @@
     stateFilter === 'all' ? sourceList : sourceList.filter((t) => t.state === stateFilter),
   );
 
+  let stateCounts = $derived.by(() => {
+    const counts: Record<string, number> = {
+      all: sourceList.length,
+      transferring: 0,
+      queued: 0,
+      paused: 0,
+      completed: 0,
+      errored: 0,
+    };
+    for (const item of sourceList) {
+      counts[item.state] = (counts[item.state] ?? 0) + 1;
+    }
+    return counts;
+  });
+
   let userGroups = $derived(groupTransfersByUserAndFolder(rows));
+
+  function folderParts(dir: string): { name: string; parent: string } {
+    if (!dir || dir === '(root)') return { name: '(root)', parent: '' };
+    const parts = dir.split(/[\\/]/).filter(Boolean);
+    if (parts.length === 0) return { name: dir, parent: '' };
+    return { name: parts[parts.length - 1]!, parent: parts.slice(0, -1).join('/') };
+  }
+
+  function progressTone(counts: TransferStateCounts, pct: number): 'ok' | 'danger' | 'accent' {
+    if (counts.errored > 0 && counts.transferring === 0) return 'danger';
+    if (pct >= 100 && counts.transferring === 0 && counts.queued === 0) return 'ok';
+    return 'accent';
+  }
 
   function stateBadgeClass(st: string): string {
     if (st === 'completed') return 'badge-ok';
@@ -83,57 +114,63 @@
 
 <section class="transfers-page" aria-label="Transfers">
   <div class="toolbar">
-    <div class="segmented" role="tablist" aria-label="Transfer direction">
+    <div class="seg-group" role="tablist" aria-label="Transfer direction">
       <button
         type="button"
         role="tab"
-        class="btn btn-sm"
-        class:btn-primary={direction === 'download'}
+        class="seg-btn"
+        class:active={direction === 'download'}
         aria-selected={direction === 'download'}
         onclick={() => (direction = 'download')}
       >
-        Downloads ({transfersStore.downloads.length})
+        Downloads
+        <span class="seg-count tabular-nums">{transfersStore.downloads.length}</span>
       </button>
       <button
         type="button"
         role="tab"
-        class="btn btn-sm"
-        class:btn-primary={direction === 'upload'}
+        class="seg-btn"
+        class:active={direction === 'upload'}
         aria-selected={direction === 'upload'}
         onclick={() => (direction = 'upload')}
       >
-        Uploads ({transfersStore.uploads.length})
+        Uploads
+        <span class="seg-count tabular-nums">{transfersStore.uploads.length}</span>
       </button>
     </div>
 
-    <div class="segmented" role="group" aria-label="Transfer layout">
+    <div class="seg-group" role="group" aria-label="Transfer layout">
       <button
         type="button"
-        class="btn btn-sm"
-        class:btn-primary={viewMode === 'grouped'}
+        class="seg-btn"
+        class:active={viewMode === 'grouped'}
         onclick={() => (viewMode = 'grouped')}
       >
         Grouped
       </button>
       <button
         type="button"
-        class="btn btn-sm"
-        class:btn-primary={viewMode === 'flat'}
+        class="seg-btn"
+        class:active={viewMode === 'flat'}
         onclick={() => (viewMode = 'flat')}
       >
         Flat
       </button>
     </div>
 
-    <div class="state-pills">
+    <div class="seg-group" role="group" aria-label="Filter by state">
       {#each STATES as st (st)}
+        {@const cnt = stateCounts[st] ?? 0}
         <button
           type="button"
-          class="btn btn-sm"
-          class:btn-primary={stateFilter === st}
+          class="seg-btn"
+          class:active={stateFilter === st}
           onclick={() => (stateFilter = st)}
         >
-          {st}
+          <span>{st}</span>
+          {#if cnt > 0}
+            <span class="seg-count tabular-nums">{cnt}</span>
+          {/if}
         </button>
       {/each}
     </div>
@@ -246,37 +283,78 @@
     </span>
   {/snippet}
 
-  {#if viewMode === 'grouped'}
+  {#if transfersStore.loading && sourceList.length === 0}
+    <LoadingState title="Loading {direction}s..." />
+  {:else if viewMode === 'grouped'}
     <div class="grouped-wrap">
       {#if userGroups.length === 0}
-        <div class="empty-state">No {direction}s matching filter</div>
+        <div class="state-center">
+          <span class="state-icon"><ArrowDownUp size={28} /></span>
+          <h3 class="state-title">
+            No {direction}s {stateFilter === 'all' ? 'yet' : `in "${stateFilter}"`}
+          </h3>
+          <p class="state-hint">
+            {#if stateFilter !== 'all'}
+              Switch back to “all” to see transfers in other states.
+            {:else if direction === 'download'}
+              Find files or folders in Search and queue them to see live progress here.
+            {:else}
+              Uploads appear here when remote peers request files from your shared directories.
+            {/if}
+          </p>
+          {#if stateFilter !== 'all'}
+            <button type="button" class="btn btn-sm" onclick={() => (stateFilter = 'all')}>
+              Show all
+            </button>
+          {:else if direction === 'download'}
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              onclick={() => router.navigate('search')}
+            >
+              <Search size={12} />
+              Go to Search
+            </button>
+          {/if}
+        </div>
       {:else}
         {#each userGroups as ug (ug.username)}
           {@const userCollapsed = Boolean(collapsedUsers[ug.username])}
           {@const userPct = formatPercent(ug.bytesDone, ug.totalSize)}
+          {@const userTone = progressTone(ug.counts, userPct)}
           {@const userItems = ug.folders.flatMap((f) => f.items)}
           {@const userPausable = idsForStates(userItems, ['transferring', 'queued'])}
           {@const userResumable = idsForStates(userItems, ['paused'])}
           {@const userRetryable = idsForStates(userItems, ['errored'])}
           <section class="group-card">
-            <header class="user-header">
-              <button
-                type="button"
-                class="toggle-btn"
-                aria-expanded={!userCollapsed}
-                onclick={() => toggleUser(ug.username)}
-              >
+            <div
+              class="user-header clickable"
+              role="button"
+              tabindex="0"
+              aria-expanded={!userCollapsed}
+              onclick={() => toggleUser(ug.username)}
+              onkeydown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  toggleUser(ug.username);
+                }
+              }}
+            >
+              <span class="toggle-btn" aria-hidden="true">
                 {#if userCollapsed}
                   <ChevronRight size={14} />
                 {:else}
                   <ChevronDown size={14} />
                 {/if}
-              </button>
+              </span>
 
               <button
                 type="button"
                 class="user-link user-title"
-                onclick={() => router.navigate('browse', { user: ug.username })}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  router.navigate('browse', { user: ug.username });
+                }}
               >
                 {ug.username}
               </button>
@@ -292,7 +370,10 @@
 
               <div class="group-progress">
                 <div class="progress-track">
-                  <div class="progress-fill" style:width="{userPct.toFixed(1)}%"></div>
+                  <div
+                    class="progress-fill tone-{userTone}"
+                    style:width="{userPct.toFixed(1)}%"
+                  ></div>
                 </div>
                 <span class="tabular-nums progress-text">
                   {userPct.toFixed(0)}% ({formatBytes(ug.bytesDone)} / {formatBytes(ug.totalSize)})
@@ -307,7 +388,10 @@
                     type="button"
                     class="btn btn-sm"
                     title="Pause all for peer"
-                    onclick={() => transfersStore.batchAction(direction, userPausable, 'pause')}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      void transfersStore.batchAction(direction, userPausable, 'pause');
+                    }}
                   >
                     <Pause size={12} />
                   </button>
@@ -317,7 +401,10 @@
                     type="button"
                     class="btn btn-sm"
                     title="Resume all for peer"
-                    onclick={() => transfersStore.batchAction(direction, userResumable, 'resume')}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      void transfersStore.batchAction(direction, userResumable, 'resume');
+                    }}
                   >
                     <Play size={12} />
                   </button>
@@ -327,7 +414,10 @@
                     type="button"
                     class="btn btn-sm"
                     title="Retry errored for peer"
-                    onclick={() => transfersStore.batchAction(direction, userRetryable, 'retry')}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      void transfersStore.batchAction(direction, userRetryable, 'retry');
+                    }}
                   >
                     <RotateCcw size={12} />
                   </button>
@@ -336,44 +426,60 @@
                   type="button"
                   class="btn btn-sm btn-danger"
                   title="Remove all for peer"
-                  onclick={() =>
-                    transfersStore.batchAction(
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    void transfersStore.batchAction(
                       direction,
                       userItems.map((i) => i.id),
                       'remove',
                       true,
-                    )}
+                    );
+                  }}
                 >
                   <Trash2 size={12} />
                 </button>
               </span>
-            </header>
+            </div>
 
             {#if !userCollapsed}
               <div class="folders-list">
                 {#each ug.folders as fg (fg.key)}
                   {@const folderCollapsed = Boolean(collapsedFolders[fg.key])}
                   {@const folderPct = formatPercent(fg.bytesDone, fg.totalSize)}
+                  {@const folderTone = progressTone(fg.counts, folderPct)}
+                  {@const parts = folderParts(fg.folder)}
                   {@const folderPausable = idsForStates(fg.items, ['transferring', 'queued'])}
                   {@const folderResumable = idsForStates(fg.items, ['paused'])}
                   {@const folderRetryable = idsForStates(fg.items, ['errored'])}
                   <div class="folder-block">
-                    <div class="folder-header">
-                      <button
-                        type="button"
-                        class="toggle-btn"
-                        aria-expanded={!folderCollapsed}
-                        onclick={() => toggleFolder(fg.key)}
-                      >
+                    <div
+                      class="folder-header clickable"
+                      role="button"
+                      tabindex="0"
+                      aria-expanded={!folderCollapsed}
+                      onclick={() => toggleFolder(fg.key)}
+                      onkeydown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          toggleFolder(fg.key);
+                        }
+                      }}
+                    >
+                      <span class="toggle-btn" aria-hidden="true">
                         {#if folderCollapsed}
                           <ChevronRight size={13} />
                         {:else}
                           <ChevronDown size={13} />
                         {/if}
-                      </button>
+                      </span>
 
                       <Folder size={13} />
-                      <span class="folder-path" title={fg.folder}>{fg.folder}</span>
+                      <span class="folder-label" title={fg.folder}>
+                        <strong class="folder-name">{parts.name}</strong>
+                        {#if parts.parent}
+                          <span class="folder-parent">{parts.parent}</span>
+                        {/if}
+                      </span>
 
                       <span class="meta tabular-nums">
                         {fg.items.length} file{fg.items.length === 1 ? '' : 's'}
@@ -384,7 +490,10 @@
 
                       <div class="group-progress">
                         <div class="progress-track">
-                          <div class="progress-fill" style:width="{folderPct.toFixed(1)}%"></div>
+                          <div
+                            class="progress-fill tone-{folderTone}"
+                            style:width="{folderPct.toFixed(1)}%"
+                          ></div>
                         </div>
                         <span class="tabular-nums progress-text">
                           {folderPct.toFixed(0)}% ({formatBytes(fg.bytesDone)} /{' '}
@@ -399,11 +508,13 @@
                           type="button"
                           class="btn btn-sm"
                           title="Browse folder"
-                          onclick={() =>
+                          onclick={(e) => {
+                            e.stopPropagation();
                             router.navigate('browse', {
                               user: fg.username,
                               ...(fg.folder !== '(root)' ? { path: fg.folder } : {}),
-                            })}
+                            });
+                          }}
                         >
                           <FolderSearch size={12} />
                         </button>
@@ -412,8 +523,10 @@
                             type="button"
                             class="btn btn-sm"
                             title="Pause folder"
-                            onclick={() =>
-                              transfersStore.batchAction(direction, folderPausable, 'pause')}
+                            onclick={(e) => {
+                              e.stopPropagation();
+                              void transfersStore.batchAction(direction, folderPausable, 'pause');
+                            }}
                           >
                             <Pause size={12} />
                           </button>
@@ -423,8 +536,10 @@
                             type="button"
                             class="btn btn-sm"
                             title="Resume folder"
-                            onclick={() =>
-                              transfersStore.batchAction(direction, folderResumable, 'resume')}
+                            onclick={(e) => {
+                              e.stopPropagation();
+                              void transfersStore.batchAction(direction, folderResumable, 'resume');
+                            }}
                           >
                             <Play size={12} />
                           </button>
@@ -434,8 +549,10 @@
                             type="button"
                             class="btn btn-sm"
                             title="Retry errored in folder"
-                            onclick={() =>
-                              transfersStore.batchAction(direction, folderRetryable, 'retry')}
+                            onclick={(e) => {
+                              e.stopPropagation();
+                              void transfersStore.batchAction(direction, folderRetryable, 'retry');
+                            }}
                           >
                             <RotateCcw size={12} />
                           </button>
@@ -444,13 +561,15 @@
                           type="button"
                           class="btn btn-sm btn-danger"
                           title="Remove folder"
-                          onclick={() =>
-                            transfersStore.batchAction(
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            void transfersStore.batchAction(
                               direction,
                               fg.items.map((i) => i.id),
                               'remove',
                               true,
-                            )}
+                            );
+                          }}
                         >
                           <Trash2 size={12} />
                         </button>
@@ -484,6 +603,8 @@
     <DataTable
       {rows}
       rowKey={(t) => t.id}
+      loading={transfersStore.loading}
+      loadingText="Loading {direction}s..."
       columns={[
         { key: 'file', label: 'File', width: '32%', cell: fileCell },
         { key: 'user', label: 'Peer', width: '12%', cell: userCell },
@@ -505,8 +626,6 @@
     min-height: 0;
   }
 
-  .segmented,
-  .state-pills,
   .row-actions {
     display: inline-flex;
     align-items: center;
@@ -525,14 +644,6 @@
     display: flex;
     flex-direction: column;
     gap: 0.625rem;
-  }
-
-  .empty-state {
-    flex: 1;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--color-text-dim);
   }
 
   .group-card {
@@ -557,6 +668,17 @@
     border-bottom: 1px solid var(--color-border);
   }
 
+  .clickable {
+    cursor: pointer;
+    user-select: none;
+    transition: background-color 110ms ease;
+  }
+
+  .user-header.clickable:hover,
+  .folder-header.clickable:hover {
+    background-color: var(--color-surface-hover);
+  }
+
   .folders-list {
     display: flex;
     flex-direction: column;
@@ -576,27 +698,38 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border: none;
-    background: transparent;
     padding: 0.15rem;
     color: var(--color-text-muted);
-  }
-
-  .toggle-btn:hover {
-    color: var(--color-text);
   }
 
   .user-title {
     font-weight: 600;
   }
 
-  .folder-path {
-    max-width: 28rem;
+  .folder-label {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.45rem;
+    min-width: 0;
+    max-width: 30rem;
+    overflow: hidden;
+  }
+
+  .folder-name {
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
+  }
+
+  .folder-parent {
     font-family: var(--font-mono);
-    font-size: 12px;
+    font-size: 11px;
+    color: var(--color-text-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .meta {
@@ -712,6 +845,14 @@
     height: 100%;
     background-color: var(--color-accent);
     transition: width 250ms linear;
+  }
+
+  .progress-fill.tone-ok {
+    background-color: var(--color-ok);
+  }
+
+  .progress-fill.tone-danger {
+    background-color: var(--color-danger);
   }
 
   .progress-text {

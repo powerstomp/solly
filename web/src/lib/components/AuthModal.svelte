@@ -1,6 +1,5 @@
 <script lang="ts">
-  import { Dialog } from 'bits-ui';
-  import { KeyRound } from '@lucide/svelte';
+  import { KeyRound, LoaderCircle } from '@lucide/svelte';
   import { auth } from '$lib/stores/auth.svelte';
   import { sse } from '$lib/stores/sse.svelte';
   import { daemonStatus } from '$lib/stores/status.svelte';
@@ -13,16 +12,40 @@
   }
 
   let { open, onOpenChange }: Props = $props();
+  let dialogEl = $state<HTMLDialogElement | null>(null);
   let tokenInput = $state('');
   let submitting = $state(false);
   let errorMsg = $state('');
 
+  let isVisible = $derived(open || auth.required);
+
   $effect(() => {
-    if (open) {
+    const el = dialogEl;
+    if (!el) return;
+    if (isVisible) {
       tokenInput = auth.token;
       errorMsg = '';
+      if (!el.open) {
+        el.showModal();
+      }
+    } else if (el.open) {
+      el.close();
     }
   });
+
+  function handleCancel(event: Event): void {
+    if (auth.required) {
+      event.preventDefault();
+      return;
+    }
+    onOpenChange(false);
+  }
+
+  function handleBackdropClick(event: MouseEvent): void {
+    if (event.target === dialogEl && !auth.required) {
+      onOpenChange(false);
+    }
+  }
 
   async function handleSubmit(event: SubmitEvent): Promise<void> {
     event.preventDefault();
@@ -44,64 +67,73 @@
   }
 </script>
 
-<Dialog.Root open={open || auth.required} {onOpenChange}>
-  <Dialog.Portal>
-    <Dialog.Overlay class="modal-overlay" />
-    <Dialog.Content class="modal-content">
-      <div class="modal-header">
-        <KeyRound size={18} />
-        <Dialog.Title class="modal-title">Daemon Authentication</Dialog.Title>
-      </div>
-      <Dialog.Description class="modal-desc">
-        Enter the HTTP bearer token configured for <code>sovlseekd</code>. It is stored locally in
-        your browser.
-      </Dialog.Description>
+<dialog
+  bind:this={dialogEl}
+  class="auth-dialog"
+  aria-labelledby="auth-modal-title"
+  oncancel={handleCancel}
+  onclick={handleBackdropClick}
+>
+  <div class="modal-card">
+    <div class="modal-header">
+      <KeyRound size={18} />
+      <h2 id="auth-modal-title" class="modal-title">Daemon Authentication</h2>
+    </div>
+    <p class="modal-desc">
+      Enter the HTTP bearer token configured for <code>sovlseekd</code>. It is stored locally in
+      your browser.
+    </p>
 
-      <form class="modal-form" onsubmit={handleSubmit}>
-        <label class="field-group">
-          <span>Bearer Token</span>
-          <input
-            class="field"
-            type="password"
-            bind:value={tokenInput}
-            placeholder="http_auth_token"
-            autocomplete="current-password"
-          />
-        </label>
+    <form class="modal-form" onsubmit={handleSubmit}>
+      <label class="field-group">
+        <span>Bearer Token</span>
+        <input
+          class="field"
+          type="password"
+          bind:value={tokenInput}
+          placeholder="http_auth_token"
+          autocomplete="current-password"
+        />
+      </label>
 
-        {#if errorMsg}
-          <p class="modal-error" role="alert">{errorMsg}</p>
+      {#if errorMsg}
+        <p class="modal-error" role="alert">{errorMsg}</p>
+      {/if}
+
+      <footer class="modal-actions">
+        {#if !auth.required}
+          <button type="button" class="btn" onclick={() => onOpenChange(false)}>Cancel</button>
         {/if}
-
-        <footer class="modal-actions">
-          {#if !auth.required}
-            <button type="button" class="btn" onclick={() => onOpenChange(false)}>Cancel</button>
+        <button type="submit" class="btn btn-primary" disabled={submitting}>
+          {#if submitting}
+            <span class="spin" aria-hidden="true"><LoaderCircle size={13} /></span>
+            Verifying...
+          {:else}
+            Save & Connect
           {/if}
-          <button type="submit" class="btn btn-primary" disabled={submitting}>
-            {submitting ? 'Verifying...' : 'Save & Connect'}
-          </button>
-        </footer>
-      </form>
-    </Dialog.Content>
-  </Dialog.Portal>
-</Dialog.Root>
+        </button>
+      </footer>
+    </form>
+  </div>
+</dialog>
 
 <style>
-  :global(.modal-overlay) {
-    position: fixed;
-    inset: 0;
-    z-index: 50;
+  .auth-dialog {
+    margin: auto;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--color-text);
+    max-width: min(92vw, 26rem);
+    width: 100%;
+  }
+
+  .auth-dialog::backdrop {
     background-color: rgb(0 0 0 / 0.65);
     backdrop-filter: blur(2px);
   }
 
-  :global(.modal-content) {
-    position: fixed;
-    top: 50%;
-    left: 50%;
-    z-index: 51;
-    width: min(92vw, 26rem);
-    transform: translate(-50%, -50%);
+  .modal-card {
     padding: 1.25rem;
     border-radius: 10px;
     border: 1px solid var(--color-border-strong);
@@ -116,13 +148,13 @@
     margin-bottom: 0.375rem;
   }
 
-  :global(.modal-title) {
+  .modal-title {
     margin: 0;
     font-size: 15px;
     font-weight: 600;
   }
 
-  :global(.modal-desc) {
+  .modal-desc {
     margin: 0 0 1rem;
     color: var(--color-text-muted);
     font-size: 12.5px;
