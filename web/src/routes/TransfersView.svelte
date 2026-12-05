@@ -11,6 +11,7 @@
     RotateCcw,
     Search,
     Trash2,
+    X,
   } from '@lucide/svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
@@ -30,10 +31,23 @@
 
   let direction = $state<'download' | 'upload'>('download');
   let stateFilter = $state<string>('all');
+  let userInput = $state<string>('');
+  let userQuery = $state<string>('');
+  let offset = $state<number>(0);
   const collapsedUsers = new SvelteSet<string>();
   const folderOverrides = new SvelteMap<string, boolean>();
 
-  const STATES = ['all', 'transferring', 'queued', 'paused', 'completed', 'errored'] as const;
+  const STATES = [
+    ['all', 'All'],
+    ['transferring', 'Transferring'],
+    ['queued', 'Queued'],
+    ['paused', 'Paused'],
+    ['completed', 'Completed'],
+    ['errored', 'Errored'],
+  ] as const;
+
+  let grouped = $derived(uiPrefs.transfersLayout === 'grouped');
+  let pageLimit = $derived(grouped ? 30 : 100);
 
   let sourceList = $derived(
     direction === 'download' ? transfersStore.downloads : transfersStore.uploads,
@@ -43,19 +57,82 @@
     stateFilter === 'all' ? sourceList : sourceList.filter((t) => t.state === stateFilter),
   );
 
-  let stateCounts = $derived.by(() => {
-    const counts: Record<string, number> = {
-      all: sourceList.length,
-      transferring: 0,
-      queued: 0,
-      paused: 0,
-      completed: 0,
-      errored: 0,
-    };
-    for (const item of sourceList) {
-      counts[item.state] = (counts[item.state] ?? 0) + 1;
+  let serverCounts = $derived(
+    direction === 'download' ? transfersStore.downloadCounts : transfersStore.uploadCounts,
+  );
+
+  let stateCounts = $derived<Record<string, number>>({
+    all: serverCounts.all,
+    transferring: serverCounts.transferring,
+    queued: serverCounts.queued,
+    paused: serverCounts.paused,
+    completed: serverCounts.completed,
+    errored: serverCounts.errored,
+  });
+
+  let totalItems = $derived(
+    direction === 'download' ? transfersStore.downloadTotal : transfersStore.uploadTotal,
+  );
+  let totalUsers = $derived(
+    direction === 'download' ? transfersStore.downloadTotalUsers : transfersStore.uploadTotalUsers,
+  );
+  let activeTotal = $derived(grouped ? totalUsers : totalItems);
+
+  let userFilterTimer: ReturnType<typeof setTimeout> | null = null;
+  function handleUserInput(value: string): void {
+    userInput = value;
+    if (userFilterTimer) clearTimeout(userFilterTimer);
+    userFilterTimer = setTimeout(() => {
+      userFilterTimer = null;
+      if (userQuery !== value) {
+        userQuery = value;
+        offset = 0;
+      }
+    }, 220);
+  }
+
+  function clearUserFilter(): void {
+    if (userFilterTimer) {
+      clearTimeout(userFilterTimer);
+      userFilterTimer = null;
     }
-    return counts;
+    userInput = '';
+    if (userQuery !== '') {
+      userQuery = '';
+      offset = 0;
+    }
+  }
+
+  function applyUserFilterNow(): void {
+    if (userFilterTimer) {
+      clearTimeout(userFilterTimer);
+      userFilterTimer = null;
+    }
+    if (userQuery !== userInput) {
+      userQuery = userInput;
+      offset = 0;
+    }
+  }
+
+  let prevGrouped: boolean | undefined;
+  $effect(() => {
+    if (prevGrouped !== undefined && prevGrouped !== grouped) {
+      offset = 0;
+    }
+    prevGrouped = grouped;
+  });
+
+  $effect(() => {
+    void transfersStore
+      .loadPage({
+        direction,
+        state: stateFilter,
+        q: userQuery,
+        grouped,
+        limit: pageLimit,
+        offset,
+      })
+      .catch(() => {});
   });
 
   let userGroups = $derived(groupTransfersByUserAndFolder(rows));
@@ -272,12 +349,13 @@
         aria-selected={direction === 'download'}
         onclick={() => {
           direction = 'download';
+          offset = 0;
           collapsedUsers.clear();
           folderOverrides.clear();
         }}
       >
         Downloads
-        <span class="seg-count tabular-nums">{transfersStore.downloads.length}</span>
+        <span class="seg-count tabular-nums">{transfersStore.downloadCounts.all}</span>
       </button>
       <button
         type="button"
@@ -287,30 +365,63 @@
         aria-selected={direction === 'upload'}
         onclick={() => {
           direction = 'upload';
+          offset = 0;
           collapsedUsers.clear();
           folderOverrides.clear();
         }}
       >
         Uploads
-        <span class="seg-count tabular-nums">{transfersStore.uploads.length}</span>
+        <span class="seg-count tabular-nums">{transfersStore.uploadCounts.all}</span>
       </button>
     </div>
 
     <div class="seg-group" role="group" aria-label="Filter by state">
-      {#each STATES as st (st)}
+      {#each STATES as [st, label] (st)}
         {@const cnt = stateCounts[st] ?? 0}
         <button
           type="button"
           class="seg-btn"
           class:active={stateFilter === st}
-          onclick={() => (stateFilter = st)}
+          onclick={() => {
+            stateFilter = st;
+            offset = 0;
+          }}
         >
-          <span>{st}</span>
+          <span>{label}</span>
           {#if cnt > 0}
             <span class="seg-count tabular-nums">{cnt}</span>
           {/if}
         </button>
       {/each}
+    </div>
+
+    <div class="user-filter-wrap">
+      <input
+        type="search"
+        class="field user-filter-input"
+        placeholder="Filter user..."
+        aria-label="Filter transfers by username"
+        value={userInput}
+        oninput={(e) => handleUserInput(e.currentTarget.value)}
+        onkeydown={(e) => {
+          if (e.key === 'Enter') {
+            applyUserFilterNow();
+          } else if (e.key === 'Escape' && userInput) {
+            clearUserFilter();
+          }
+        }}
+      />
+      {#if userInput}
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost btn-icon user-filter-clear"
+          title="Clear user filter"
+          aria-label="Clear user filter"
+          onclick={clearUserFilter}
+        >
+          <X size={12} />
+        </button>
+      {/if}
     </div>
 
     <div class="spacer"></div>
@@ -329,7 +440,7 @@
       type="button"
       class="btn btn-ghost"
       disabled={(stateCounts.completed ?? 0) === 0}
-      onclick={() => transfersStore.clear(direction, ['completed'])}
+      onclick={() => transfersStore.clear(direction, ['completed'], userQuery)}
     >
       Clear Completed
     </button>
@@ -337,7 +448,7 @@
       type="button"
       class="btn btn-ghost"
       disabled={(stateCounts.errored ?? 0) === 0}
-      onclick={() => transfersStore.clear(direction, ['errored'])}
+      onclick={() => transfersStore.clear(direction, ['errored'], userQuery)}
     >
       Clear Errored
     </button>
@@ -694,9 +805,80 @@
       emptyText="No {direction}s matching filter"
     />
   {/if}
+
+  {#if activeTotal > 0}
+    <footer class="pager">
+      <span class="muted tabular-nums">
+        {#if grouped}
+          Showing users {totalUsers === 0 ? 0 : offset + 1}–{Math.min(
+            offset + pageLimit,
+            totalUsers,
+          )} of {totalUsers.toLocaleString()} ({totalItems.toLocaleString()} transfer{totalItems ===
+          1
+            ? ''
+            : 's'})
+        {:else}
+          Showing {totalItems === 0 ? 0 : offset + 1}–{Math.min(offset + pageLimit, totalItems)} of{' '}
+          {totalItems.toLocaleString()} transfer{totalItems === 1 ? '' : 's'}
+        {/if}
+      </span>
+      <div class="pager-btns">
+        <button
+          type="button"
+          class="btn btn-sm"
+          disabled={offset === 0}
+          onclick={() => (offset = Math.max(0, offset - pageLimit))}
+        >
+          Previous
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          disabled={offset + pageLimit >= activeTotal}
+          onclick={() => (offset += pageLimit)}
+        >
+          Next
+        </button>
+      </div>
+    </footer>
+  {/if}
 </PageFrame>
 
 <style>
+  .user-filter-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .user-filter-input {
+    width: 11.5rem;
+    padding-right: 1.75rem;
+  }
+
+  .user-filter-clear {
+    position: absolute;
+    right: 0.2rem;
+    width: 1.5rem;
+    height: 1.5rem;
+    min-height: 0;
+    padding: 0;
+  }
+
+  .pager {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.45rem 0.875rem;
+    border-top: 1px solid var(--color-border);
+    background-color: var(--color-surface);
+  }
+
+  .pager-btns {
+    display: flex;
+    gap: 0.4rem;
+  }
+
   .row-actions {
     display: inline-flex;
     align-items: center;

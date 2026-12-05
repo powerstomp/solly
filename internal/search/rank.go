@@ -9,11 +9,6 @@ import (
 // DefaultRankSpec defines the default priority chain for SortRank ("Recommended").
 const DefaultRankSpec = "format:flac|lossless,bitdepth:16,log,slot,speed"
 
-type peerDirKey struct {
-	peerID uint32
-	dir    string
-}
-
 type rankRuleKind uint8
 
 const (
@@ -102,7 +97,8 @@ func parseRankRule(token string) (rankRule, bool) {
 	}
 }
 
-func formatRankTier(h Hit, formats []string) int {
+func formatRankTier(snap *sessionSnapshot, h Hit, formats []string) int {
+	ext := snap.extString(h.ExtID)
 	for i, target := range formats {
 		if target == "lossless" {
 			if h.BitDepth > 0 {
@@ -110,7 +106,7 @@ func formatRankTier(h Hit, formats []string) int {
 			}
 			continue
 		}
-		if h.Ext == target {
+		if ext == target {
 			return i
 		}
 	}
@@ -152,8 +148,9 @@ func compareBoolBest(a, b bool) int {
 	return 1
 }
 
-// compareRankedCandidate compares two hits/folders best-first (< 0 means A ranks above B).
+// compareCandidates compares two hits/folders best-first (< 0 means A ranks above B).
 func (r compiledRanker) compareCandidates(
+	snap *sessionSnapshot,
 	ha Hit, pa Peer, hasLogA bool,
 	hb Hit, pb Peer, hasLogB bool,
 ) int {
@@ -161,7 +158,7 @@ func (r compiledRanker) compareCandidates(
 		var c int
 		switch rule.kind {
 		case rankRuleFormat:
-			c = cmp.Compare(formatRankTier(ha, rule.formats), formatRankTier(hb, rule.formats))
+			c = cmp.Compare(formatRankTier(snap, ha, rule.formats), formatRankTier(snap, hb, rule.formats))
 		case rankRuleBitDepth16:
 			c = cmp.Compare(bitDepthRankTier(ha.BitDepth, true), bitDepthRankTier(hb.BitDepth, true))
 		case rankRuleBitDepth24:
@@ -197,9 +194,9 @@ func (r compiledRanker) compareCandidates(
 }
 
 // compareWithinFolder chooses the preferred representative audio hit inside a folder.
-func (r compiledRanker) compareWithinFolder(a, b Hit) int {
-	aAudio := isLikelyAudioHit(a)
-	bAudio := isLikelyAudioHit(b)
+func (r compiledRanker) compareWithinFolder(snap *sessionSnapshot, a, b Hit) int {
+	aAudio := isLikelyAudioHit(snap, a)
+	bAudio := isLikelyAudioHit(snap, b)
 	if aAudio != bAudio {
 		if aAudio {
 			return -1
@@ -210,7 +207,7 @@ func (r compiledRanker) compareWithinFolder(a, b Hit) int {
 		var c int
 		switch rule.kind {
 		case rankRuleFormat:
-			c = cmp.Compare(formatRankTier(a, rule.formats), formatRankTier(b, rule.formats))
+			c = cmp.Compare(formatRankTier(snap, a, rule.formats), formatRankTier(snap, b, rule.formats))
 		case rankRuleBitDepth16:
 			c = cmp.Compare(bitDepthRankTier(a.BitDepth, true), bitDepthRankTier(b.BitDepth, true))
 		case rankRuleBitDepth24:
@@ -223,23 +220,28 @@ func (r compiledRanker) compareWithinFolder(a, b Hit) int {
 	return compareHitQuality(b, a)
 }
 
-func isLikelyAudioHit(h Hit) bool {
+func isLikelyAudioHit(snap *sessionSnapshot, h Hit) bool {
 	if h.BitDepth > 0 || h.Bitrate > 0 || h.Duration > 0 || h.SampleRate > 0 {
 		return true
 	}
-	switch h.Ext {
+	ext := snap.extString(h.ExtID)
+	switch ext {
 	case "log", "cue", "lrc", "txt", "nfo", "md5", "sfv",
 		"m3u", "m3u8", "pls", "jpg", "jpeg", "png", "gif", "webp", "bmp", "pdf", "url":
 		return false
 	default:
-		return h.Ext != ""
+		return ext != ""
 	}
 }
 
+const (
+	compFlagHasLog uint8 = 1 << 0
+	compFlagHasReq uint8 = 1 << 1
+)
+
 type folderCompanionIndex struct {
-	hasLog  map[peerDirKey]struct{}
-	reqDirs map[peerDirKey]struct{}
-	hasReq  bool
+	flags  []uint8
+	hasReq bool
 }
 
 func scanFolderCompanions(snap *sessionSnapshot, requireExts []string, needLog bool) folderCompanionIndex {
@@ -255,47 +257,44 @@ func scanFolderCompanions(snap *sessionSnapshot, requireExts []string, needLog b
 	}
 
 	idx := folderCompanionIndex{hasReq: len(reqSet) > 0}
-	if !needLog && !idx.hasReq {
+	if (!needLog && !idx.hasReq) || len(snap.folders) == 0 {
 		return idx
 	}
 
+	idx.flags = make([]uint8, len(snap.folders))
 	for i := range snap.hits {
 		h := snap.hits[i]
-		if needLog && h.Ext == "log" {
-			if idx.hasLog == nil {
-				idx.hasLog = make(map[peerDirKey]struct{}, 64)
-			}
-			idx.hasLog[peerDirKey{peerID: h.PeerID, dir: h.Dir}] = struct{}{}
+		if int(h.FolderID) >= len(idx.flags) {
+			continue
+		}
+		ext := snap.extString(h.ExtID)
+		if needLog && ext == "log" {
+			idx.flags[h.FolderID] |= compFlagHasLog
 		}
 		if idx.hasReq {
-			if _, ok := reqSet[h.Ext]; ok {
-				if idx.reqDirs == nil {
-					idx.reqDirs = make(map[peerDirKey]struct{}, 64)
-				}
-				idx.reqDirs[peerDirKey{peerID: h.PeerID, dir: h.Dir}] = struct{}{}
+			if _, ok := reqSet[ext]; ok {
+				idx.flags[h.FolderID] |= compFlagHasReq
 			}
 		}
 	}
 	return idx
 }
 
-func (idx *folderCompanionIndex) folderHasLog(peerID uint32, dir string) bool {
-	if len(idx.hasLog) == 0 {
+func (idx *folderCompanionIndex) folderHasLog(folderID uint32) bool {
+	if int(folderID) >= len(idx.flags) {
 		return false
 	}
-	_, ok := idx.hasLog[peerDirKey{peerID: peerID, dir: dir}]
-	return ok
+	return idx.flags[folderID]&compFlagHasLog != 0
 }
 
-func (idx *folderCompanionIndex) matchesRequiredExt(peerID uint32, dir string) bool {
+func (idx *folderCompanionIndex) matchesRequiredExt(folderID uint32) bool {
 	if !idx.hasReq {
 		return true
 	}
-	if len(idx.reqDirs) == 0 {
+	if int(folderID) >= len(idx.flags) {
 		return false
 	}
-	_, ok := idx.reqDirs[peerDirKey{peerID: peerID, dir: dir}]
-	return ok
+	return idx.flags[folderID]&compFlagHasReq != 0
 }
 
 // selectTopPage returns ids[offset:end] ordered by cmpFn using a bounded max-heap when

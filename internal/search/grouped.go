@@ -53,7 +53,7 @@ type GroupedQueryResult struct {
 }
 
 type folderNode struct {
-	dir        string
+	folderID   uint32
 	totalSize  uint64
 	bestHit    uint32
 	isPrivate  bool
@@ -66,21 +66,17 @@ type folderNode struct {
 type userNode struct {
 	peerID      uint32
 	folderHead  int32
-	lastFolder  int32
 	bestFolder  int32
 	folderCount int
 	fileCount   int
 	totalSize   uint64
 	bestHit     uint32
 	bestDur     uint32
-	useMap      bool
 }
 
-const linearFolderScanCap = 12
-
 // QueryGroupedResults filters matching hits and aggregates them by user and folder
-// using flat index slabs so 100k+ hit sessions across tens of thousands of folders
-// group with minimal allocations.
+// using flat index slabs indexed by deduplicated FolderID so 100k+ hit sessions
+// group without string hashing or allocations.
 func (s *Session) QueryGroupedResults(params QueryParams) GroupedQueryResult {
 	cf := compileFilter(params)
 	useRank := params.Sort == SortRank
@@ -95,33 +91,39 @@ func (s *Session) QueryGroupedResults(params QueryParams) GroupedQueryResult {
 	for i := range userIndex {
 		userIndex[i] = -1
 	}
+	folderIndex := make([]int32, len(snap.folders))
+	for i := range folderIndex {
+		folderIndex[i] = -1
+	}
 
 	nextHit := make([]int32, len(snap.hits))
-	folderSlab := make([]folderNode, 0, min(len(snap.hits), 2048))
+	folderSlab := make([]folderNode, 0, min(len(snap.folders), 2048))
 	users := make([]userNode, 0, min(len(snap.peers), 256))
-	var bigFolders map[peerDirKey]int32
 
 	totalHits := 0
 
 	for i := range snap.hits {
 		h := snap.hits[i]
-		if int(h.PeerID) >= len(snap.peers) {
+		if int(h.FolderID) >= len(snap.folders) {
 			continue
 		}
-		p := snap.peers[h.PeerID]
-		if !cf.matches(h, p) || !companions.matchesRequiredExt(h.PeerID, h.Dir) {
+		peerID := snap.hitPeerID(h)
+		if int(peerID) >= len(snap.peers) {
+			continue
+		}
+		p := snap.peers[peerID]
+		if !cf.matches(&snap, h, p) || !companions.matchesRequiredExt(h.FolderID) {
 			continue
 		}
 		totalHits++
 
-		ui := userIndex[h.PeerID]
+		ui := userIndex[peerID]
 		if ui < 0 {
 			ui = int32(len(users))
-			userIndex[h.PeerID] = ui
+			userIndex[peerID] = ui
 			users = append(users, userNode{
-				peerID:     h.PeerID,
+				peerID:     peerID,
 				folderHead: -1,
-				lastFolder: -1,
 				bestFolder: -1,
 			})
 		}
@@ -133,14 +135,27 @@ func (s *Session) QueryGroupedResults(params QueryParams) GroupedQueryResult {
 			u.bestDur = h.Duration
 		}
 
-		fi := findOrAddFolder(u, h, uint32(i), &folderSlab, &bigFolders, companions.folderHasLog(h.PeerID, h.Dir))
-		u.lastFolder = fi
+		fi := folderIndex[h.FolderID]
+		if fi < 0 {
+			fi = int32(len(folderSlab))
+			folderIndex[h.FolderID] = fi
+			folderSlab = append(folderSlab, folderNode{
+				folderID:   h.FolderID,
+				bestHit:    uint32(i),
+				isPrivate:  h.isPrivate(),
+				hasLog:     companions.folderHasLog(h.FolderID),
+				hitHead:    -1,
+				nextFolder: u.folderHead,
+			})
+			u.folderHead = fi
+			u.folderCount++
+		}
 		fg := &folderSlab[fi]
 		fg.totalSize += h.Size
-		if h.IsPrivate {
+		if h.isPrivate() {
 			fg.isPrivate = true
 		}
-		if fg.fileCount == 0 || isBetterFolderHit(useRank, ranker, h, snap.hits[fg.bestHit]) {
+		if fg.fileCount == 0 || isBetterFolderHit(&snap, useRank, ranker, h, snap.hits[fg.bestHit]) {
 			fg.bestHit = uint32(i)
 		}
 		fg.fileCount++
@@ -229,70 +244,12 @@ func (s *Session) QueryGroupedResults(params QueryParams) GroupedQueryResult {
 	}
 }
 
-func findOrAddFolder(
-	u *userNode,
-	h Hit,
-	hitIdx uint32,
-	slab *[]folderNode,
-	bigFolders *map[peerDirKey]int32,
-	hasLog bool,
-) int32 {
-	if u.lastFolder >= 0 && (*slab)[u.lastFolder].dir == h.Dir {
-		return u.lastFolder
-	}
-	if u.useMap {
-		key := peerDirKey{peerID: u.peerID, dir: h.Dir}
-		if fi, ok := (*bigFolders)[key]; ok {
-			return fi
-		}
-		fi := appendFolderNode(u, h, hitIdx, slab, hasLog)
-		(*bigFolders)[key] = fi
-		return fi
-	}
-
-	for cur := u.folderHead; cur >= 0; cur = (*slab)[cur].nextFolder {
-		if (*slab)[cur].dir == h.Dir {
-			return cur
-		}
-	}
-
-	if u.folderCount >= linearFolderScanCap {
-		if *bigFolders == nil {
-			*bigFolders = make(map[peerDirKey]int32, 256)
-		}
-		for cur := u.folderHead; cur >= 0; cur = (*slab)[cur].nextFolder {
-			(*bigFolders)[peerDirKey{peerID: u.peerID, dir: (*slab)[cur].dir}] = cur
-		}
-		u.useMap = true
-		fi := appendFolderNode(u, h, hitIdx, slab, hasLog)
-		(*bigFolders)[peerDirKey{peerID: u.peerID, dir: h.Dir}] = fi
-		return fi
-	}
-
-	return appendFolderNode(u, h, hitIdx, slab, hasLog)
-}
-
-func appendFolderNode(u *userNode, h Hit, hitIdx uint32, slab *[]folderNode, hasLog bool) int32 {
-	fi := int32(len(*slab))
-	*slab = append(*slab, folderNode{
-		dir:        h.Dir,
-		bestHit:    hitIdx,
-		isPrivate:  h.IsPrivate,
-		hasLog:     hasLog,
-		hitHead:    -1,
-		nextFolder: u.folderHead,
-	})
-	u.folderHead = fi
-	u.folderCount++
-	return fi
-}
-
-func isBetterFolderHit(useRank bool, ranker compiledRanker, cand, cur Hit) bool {
+func isBetterFolderHit(snap *sessionSnapshot, useRank bool, ranker compiledRanker, cand, cur Hit) bool {
 	if useRank {
-		return ranker.compareWithinFolder(cand, cur) < 0
+		return ranker.compareWithinFolder(snap, cand, cur) < 0
 	}
-	candAudio := isLikelyAudioHit(cand)
-	curAudio := isLikelyAudioHit(cur)
+	candAudio := isLikelyAudioHit(snap, cand)
+	curAudio := isLikelyAudioHit(snap, cur)
 	if candAudio != curAudio {
 		return candAudio
 	}
@@ -308,17 +265,18 @@ func compareFolderNodes(
 ) int {
 	if useRank {
 		if c := ranker.compareCandidates(
+			snap,
 			snap.hits[fa.bestHit], p, fa.hasLog,
 			snap.hits[fb.bestHit], p, fb.hasLog,
 		); c != 0 {
 			return c
 		}
-		return compareFold(fa.dir, fb.dir)
+		return compareFoldBytes(snap.dirBytes(fa.folderID), snap.dirBytes(fb.folderID))
 	}
 	if c := compareHitQuality(snap.hits[fb.bestHit], snap.hits[fa.bestHit]); c != 0 {
 		return c
 	}
-	return compareFold(fa.dir, fb.dir)
+	return compareFoldBytes(snap.dirBytes(fa.folderID), snap.dirBytes(fb.folderID))
 }
 
 func compareRankedUsers(
@@ -332,12 +290,13 @@ func compareRankedUsers(
 	fa := slab[a.bestFolder]
 	fb := slab[b.bestFolder]
 	if c := ranker.compareCandidates(
+		snap,
 		snap.hits[fa.bestHit], pa, fa.hasLog,
 		snap.hits[fb.bestHit], pb, fb.hasLog,
 	); c != 0 {
 		return c
 	}
-	return compareFold(pa.Username, pb.Username)
+	return compareFoldString(pa.Username, pb.Username)
 }
 
 func compareUserNodes(
@@ -355,9 +314,9 @@ func compareUserNodes(
 	var c int
 	switch field {
 	case SortUser:
-		c = compareFold(pa.Username, pb.Username)
+		c = compareFoldString(pa.Username, pb.Username)
 	case SortCountry:
-		c = compareFold(pa.Country, pb.Country)
+		c = compareFoldString(pa.Country, pb.Country)
 	case SortSpeed:
 		c = cmp.Compare(pa.UploadSpeed, pb.UploadSpeed)
 	case SortQueue:
@@ -369,19 +328,19 @@ func compareUserNodes(
 	case SortBitrate:
 		c = cmp.Compare(effectiveBitrate(ha), effectiveBitrate(hb))
 	case SortExt:
-		c = strings.Compare(ha.Ext, hb.Ext)
+		c = strings.Compare(snap.extString(ha.ExtID), snap.extString(hb.ExtID))
 	case SortDir:
-		da := ha.Dir
-		db := hb.Dir
+		da := ha.FolderID
+		db := hb.FolderID
 		if a.folderHead >= 0 {
-			da = slab[a.folderHead].dir
+			da = slab[a.folderHead].folderID
 		}
 		if b.folderHead >= 0 {
-			db = slab[b.folderHead].dir
+			db = slab[b.folderHead].folderID
 		}
-		c = compareFold(da, db)
+		c = compareFoldBytes(snap.dirBytes(da), snap.dirBytes(db))
 	case SortFilename:
-		c = compareFold(ha.Filename, hb.Filename)
+		c = compareFoldBytes(snap.nameBytes(ha), snap.nameBytes(hb))
 	case SortQuality:
 		c = compareHitQuality(ha, hb)
 	}
@@ -400,7 +359,7 @@ func compareUserNodes(
 	if c := cmp.Compare(pb.UploadSpeed, pa.UploadSpeed); c != 0 {
 		return c
 	}
-	return compareFold(pa.Username, pb.Username)
+	return compareFoldString(pa.Username, pb.Username)
 }
 
 func buildUserGroupFromSlabs(
@@ -433,23 +392,23 @@ func buildUserGroupFromSlabs(
 			hitIDs = append(hitIDs, uint32(hi))
 		}
 		slices.SortFunc(hitIDs, func(ia, ib uint32) int {
-			return compareFold(snap.hits[ia].Filename, snap.hits[ib].Filename)
+			return compareFoldBytes(snap.nameBytes(snap.hits[ia]), snap.nameBytes(snap.hits[ib]))
 		})
 
 		files := make([]ResultItem, len(hitIDs))
 		for j, hid := range hitIDs {
-			files[j] = makeResultItem(snap.hits[hid], p)
+			files[j] = makeResultItem(snap, snap.hits[hid], p)
 		}
 
 		folders[i] = FolderGroup{
-			Dir:        fg.dir,
+			Dir:        snap.dirString(fg.folderID),
 			FileCount:  len(files),
 			TotalSize:  fg.totalSize,
-			Ext:        fBest.Ext,
+			Ext:        snap.extString(fBest.ExtID),
 			Bitrate:    fBest.Bitrate,
 			SampleRate: fBest.SampleRate,
 			BitDepth:   fBest.BitDepth,
-			IsVBR:      fBest.IsVBR,
+			IsVBR:      fBest.isVBR(),
 			IsPrivate:  fg.isPrivate,
 			HasLog:     fg.hasLog,
 			Files:      files,
@@ -465,11 +424,11 @@ func buildUserGroupFromSlabs(
 		FolderCount:   len(folders),
 		FileCount:     u.fileCount,
 		TotalSize:     u.totalSize,
-		Ext:           best.Ext,
+		Ext:           snap.extString(best.ExtID),
 		Bitrate:       best.Bitrate,
 		SampleRate:    best.SampleRate,
 		BitDepth:      best.BitDepth,
-		IsVBR:         best.IsVBR,
+		IsVBR:         best.isVBR(),
 		Folders:       folders,
 	}
 }

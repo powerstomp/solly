@@ -25,10 +25,7 @@
   ];
 
   let activeTransferCount = $derived(
-    transfersStore.downloads.filter((d) => d.state === 'transferring' || d.state === 'queued')
-      .length +
-      transfersStore.uploads.filter((u) => u.state === 'transferring' || u.state === 'queued')
-        .length,
+    transfersStore.globalActiveDownloads + transfersStore.globalActiveUploads,
   );
 
   function handleNav(event: MouseEvent, id: RouteId): void {

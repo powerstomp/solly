@@ -219,6 +219,79 @@ func TestTransfersCRUDAndCheckpoints(t *testing.T) {
 	}
 }
 
+func TestTransferHistoryPagingAndUserFilter(t *testing.T) {
+	db := openTestDB(t, false)
+	ctx := t.Context()
+
+	// Seed multiple users with mixed states (0=queued, 1=transferring, 2=paused, 3=completed, 4=errored).
+	rows := []TransferRecord{
+		{ID: "dl-1", Direction: 0, State: 3, Username: "carol", VirtPath: `a\1.flac`, Size: 10, BytesDone: 10, CreatedAt: time.UnixMilli(1000), UpdatedAt: time.UnixMilli(9000)},
+		{ID: "dl-2", Direction: 0, State: 3, Username: "carol", VirtPath: `a\2.flac`, Size: 10, BytesDone: 10, CreatedAt: time.UnixMilli(2000), UpdatedAt: time.UnixMilli(8000)},
+		{ID: "dl-3", Direction: 0, State: 1, Username: "alice", VirtPath: `b\1.flac`, Size: 20, BytesDone: 5, CreatedAt: time.UnixMilli(3000), UpdatedAt: time.UnixMilli(3000)},
+		{ID: "dl-4", Direction: 0, State: 3, Username: "alice", VirtPath: `b\2.flac`, Size: 20, BytesDone: 20, CreatedAt: time.UnixMilli(3500), UpdatedAt: time.UnixMilli(2000)},
+		{ID: "dl-5", Direction: 0, State: 0, Username: "bob", VirtPath: `c\1.flac`, Size: 30, CreatedAt: time.UnixMilli(4000), UpdatedAt: time.UnixMilli(4000)},
+		{ID: "ul-1", Direction: 1, State: 3, Username: "alice", VirtPath: `up\1.flac`, Size: 10, BytesDone: 10, CreatedAt: time.UnixMilli(5000), UpdatedAt: time.UnixMilli(5000)},
+	}
+	for _, r := range rows {
+		if err := db.UpsertTransfer(ctx, r); err != nil {
+			t.Fatalf("UpsertTransfer(%s): %v", r.ID, err)
+		}
+	}
+
+	// ListActiveTransfers excludes completed state (3).
+	active, err := db.ListActiveTransfers(ctx, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active) != 2 || active[0].ID != "dl-3" || active[1].ID != "dl-5" {
+		t.Fatalf("unexpected ListActiveTransfers: %+v", active)
+	}
+
+	// Grouped page 1 limit=2 orders transferring (alice) -> queued (bob) -> completed (carol), returning all rows per user.
+	g1, err := db.QueryTransfersPage(ctx, TransferPageQuery{Direction: 0, Grouped: true, Limit: 2, Offset: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g1.Total != 5 || g1.TotalUsers != 3 || g1.Counts.Completed != 3 || g1.Counts.Transferring != 1 || g1.Counts.Queued != 1 {
+		t.Fatalf("unexpected grouped page1 metadata: %+v", g1)
+	}
+	if len(g1.Items) != 3 || g1.Items[0].Username != "alice" || g1.Items[2].Username != "bob" {
+		t.Fatalf("unexpected grouped page1 items: %+v", g1.Items)
+	}
+
+	g2, err := db.QueryTransfersPage(ctx, TransferPageQuery{Direction: 0, Grouped: true, Limit: 2, Offset: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g2.Items) != 2 || g2.Items[0].Username != "carol" {
+		t.Fatalf("unexpected grouped page2 items: %+v", g2.Items)
+	}
+
+	// Flat mode with case-insensitive user filter.
+	fFiltered, err := db.QueryTransfersPage(ctx, TransferPageQuery{Direction: 0, UserQuery: "AL", Grouped: false, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fFiltered.Total != 2 || fFiltered.Counts.All != 2 || fFiltered.Counts.Completed != 1 || fFiltered.Counts.Transferring != 1 {
+		t.Fatalf("unexpected flat filtered counts: %+v", fFiltered)
+	}
+	if len(fFiltered.Items) != 2 || fFiltered.Items[0].ID != "dl-3" {
+		t.Fatalf("unexpected flat filtered order: %+v", fFiltered.Items)
+	}
+
+	// DeleteTransfersFiltered scoped to completed for alice only leaves carol completed intact.
+	delCnt, err := db.DeleteTransfersFiltered(ctx, 0, []uint8{3}, "ali")
+	if err != nil || delCnt != 1 {
+		t.Fatalf("DeleteTransfersFiltered got=(%d, %v), want (1, nil)", delCnt, err)
+	}
+	if _, ok, _ := db.GetTransfer(ctx, "dl-4"); ok {
+		t.Fatal("expected dl-4 deleted")
+	}
+	if _, ok, _ := db.GetTransfer(ctx, "dl-1"); !ok {
+		t.Fatal("expected carol dl-1 preserved")
+	}
+}
+
 func TestChatMessagesPaginationAndFTS5Triggers(t *testing.T) {
 	db := openTestDB(t, false)
 	ctx := t.Context()

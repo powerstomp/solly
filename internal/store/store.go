@@ -2,11 +2,13 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -62,6 +64,34 @@ type TransferCheckpoint struct {
 	BytesDone uint64
 	Error     string
 	UpdatedAt time.Time
+}
+
+// TransferPageQuery configures paginated/filtered transfer reads against SQLite.
+type TransferPageQuery struct {
+	Direction uint8
+	State     *uint8
+	UserQuery string
+	Grouped   bool
+	Limit     int
+	Offset    int
+}
+
+// TransferStateCounts breaks down matching transfers per lifecycle state.
+type TransferStateCounts struct {
+	All          int
+	Transferring int
+	Queued       int
+	Paused       int
+	Completed    int
+	Errored      int
+}
+
+// TransferPageResult holds one page of transfers plus totals and per-state counts.
+type TransferPageResult struct {
+	Items      []TransferRecord
+	Total      int
+	TotalUsers int
+	Counts     TransferStateCounts
 }
 
 // ChatKind distinguishes chatroom messages from direct private messages.
@@ -692,6 +722,255 @@ func (d *DB) ListTransfers(ctx context.Context, direction, state *uint8) ([]Tran
 	if err != nil {
 		return nil, err
 	}
+	return scanTransferRows(rows)
+}
+
+// ListActiveTransfers loads all persisted transfers whose state != completedState,
+// allowing daemon startup to keep completed history cold on disk.
+func (d *DB) ListActiveTransfers(ctx context.Context, completedState uint8) ([]TransferRecord, error) {
+	const q = `
+		SELECT id, direction, state, username, virt_path, local_path, size, bytes_done, error, created_at, updated_at
+		FROM transfers
+		WHERE state != ?
+		ORDER BY created_at ASC, id ASC`
+	rows, err := d.reader.QueryContext(ctx, q, int64(completedState))
+	if err != nil {
+		return nil, err
+	}
+	return scanTransferRows(rows)
+}
+
+// QueryTransfersPage returns paginated flat or user-grouped transfer history plus state counts.
+func (d *DB) QueryTransfersPage(ctx context.Context, q TransferPageQuery) (TransferPageResult, error) {
+	userNeedle := strings.ToLower(strings.TrimSpace(q.UserQuery))
+	limit := q.Limit
+	if limit <= 0 {
+		if q.Grouped {
+			limit = 30
+		} else {
+			limit = 100
+		}
+	}
+	offset := max(0, q.Offset)
+
+	counts, err := d.countTransferStates(ctx, q.Direction, userNeedle)
+	if err != nil {
+		return TransferPageResult{}, err
+	}
+
+	total := counts.forState(q.State)
+	res := TransferPageResult{
+		Items:  []TransferRecord{},
+		Total:  total,
+		Counts: counts,
+	}
+	if total == 0 {
+		return res, nil
+	}
+
+	const priorityExpr = `CASE state WHEN 1 THEN 3 WHEN 0 THEN 2 WHEN 2 THEN 1 WHEN 4 THEN 1 ELSE 0 END`
+
+	if !q.Grouped {
+		if offset >= total {
+			return res, nil
+		}
+		var b strings.Builder
+		b.WriteString(`SELECT id, direction, state, username, virt_path, local_path, size, bytes_done, error, created_at, updated_at FROM transfers WHERE direction = ?`)
+		args := []any{int64(q.Direction)}
+		if q.State != nil {
+			b.WriteString(` AND state = ?`)
+			args = append(args, int64(*q.State))
+		}
+		if userNeedle != "" {
+			b.WriteString(` AND instr(lower(username), ?) > 0`)
+			args = append(args, userNeedle)
+		}
+		b.WriteString(` ORDER BY ` + priorityExpr + ` DESC, updated_at DESC, id ASC LIMIT ? OFFSET ?`)
+		args = append(args, limit, offset)
+
+		rows, err := d.reader.QueryContext(ctx, b.String(), args...)
+		if err != nil {
+			return TransferPageResult{}, err
+		}
+		items, err := scanTransferRows(rows)
+		if err != nil {
+			return TransferPageResult{}, err
+		}
+		if items == nil {
+			items = []TransferRecord{}
+		}
+		res.Items = items
+		return res, nil
+	}
+
+	// Grouped mode: count distinct users matching filter, then page by user.
+	var cb strings.Builder
+	cb.WriteString(`SELECT COUNT(DISTINCT username) FROM transfers WHERE direction = ?`)
+	cArgs := []any{int64(q.Direction)}
+	if q.State != nil {
+		cb.WriteString(` AND state = ?`)
+		cArgs = append(cArgs, int64(*q.State))
+	}
+	if userNeedle != "" {
+		cb.WriteString(` AND instr(lower(username), ?) > 0`)
+		cArgs = append(cArgs, userNeedle)
+	}
+	if err := d.reader.QueryRowContext(ctx, cb.String(), cArgs...).Scan(&res.TotalUsers); err != nil {
+		return TransferPageResult{}, err
+	}
+	if offset >= res.TotalUsers {
+		return res, nil
+	}
+
+	var ub strings.Builder
+	ub.WriteString(`SELECT username FROM transfers WHERE direction = ?`)
+	uArgs := []any{int64(q.Direction)}
+	if q.State != nil {
+		ub.WriteString(` AND state = ?`)
+		uArgs = append(uArgs, int64(*q.State))
+	}
+	if userNeedle != "" {
+		ub.WriteString(` AND instr(lower(username), ?) > 0`)
+		uArgs = append(uArgs, userNeedle)
+	}
+	ub.WriteString(` GROUP BY username ORDER BY MAX(` + priorityExpr + `) DESC, MAX(updated_at) DESC, username ASC LIMIT ? OFFSET ?`)
+	uArgs = append(uArgs, limit, offset)
+
+	uRows, err := d.reader.QueryContext(ctx, ub.String(), uArgs...)
+	if err != nil {
+		return TransferPageResult{}, err
+	}
+	users, err := scanUsernames(uRows)
+	if err != nil {
+		return TransferPageResult{}, err
+	}
+
+	if len(users) == 0 {
+		return res, nil
+	}
+
+	var fb strings.Builder
+	fb.WriteString(`SELECT id, direction, state, username, virt_path, local_path, size, bytes_done, error, created_at, updated_at FROM transfers WHERE direction = ?`)
+	fArgs := make([]any, 0, 2+len(users))
+	fArgs = append(fArgs, int64(q.Direction))
+	if q.State != nil {
+		fb.WriteString(` AND state = ?`)
+		fArgs = append(fArgs, int64(*q.State))
+	}
+	fb.WriteString(` AND username IN (`)
+	for i, u := range users {
+		if i > 0 {
+			fb.WriteString(`,`)
+		}
+		fb.WriteString(`?`)
+		fArgs = append(fArgs, u)
+	}
+	fb.WriteString(`) ORDER BY ` + priorityExpr + ` DESC, updated_at DESC, id ASC`)
+
+	rows, err := d.reader.QueryContext(ctx, fb.String(), fArgs...)
+	if err != nil {
+		return TransferPageResult{}, err
+	}
+	items, err := scanTransferRows(rows)
+	if err != nil {
+		return TransferPageResult{}, err
+	}
+	if items == nil {
+		items = []TransferRecord{}
+	} else if len(users) > 1 {
+		userOrder := make(map[string]int, len(users))
+		for i, u := range users {
+			userOrder[u] = i
+		}
+		slices.SortStableFunc(items, func(a, b TransferRecord) int {
+			return cmp.Compare(userOrder[a.Username], userOrder[b.Username])
+		})
+	}
+	res.Items = items
+	return res, nil
+}
+
+func (d *DB) countTransferStates(ctx context.Context, direction uint8, userNeedle string) (TransferStateCounts, error) {
+	var b strings.Builder
+	b.WriteString(`SELECT state, COUNT(*) FROM transfers WHERE direction = ?`)
+	args := []any{int64(direction)}
+	if userNeedle != "" {
+		b.WriteString(` AND instr(lower(username), ?) > 0`)
+		args = append(args, userNeedle)
+	}
+	b.WriteString(` GROUP BY state`)
+
+	rows, err := d.reader.QueryContext(ctx, b.String(), args...)
+	if err != nil {
+		return TransferStateCounts{}, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var counts TransferStateCounts
+	for rows.Next() {
+		var st, cnt int64
+		if err := rows.Scan(&st, &cnt); err != nil {
+			return TransferStateCounts{}, err
+		}
+		n := int(cnt)
+		counts.All += n
+		switch st {
+		case 0:
+			counts.Queued += n
+		case 1:
+			counts.Transferring += n
+		case 2:
+			counts.Paused += n
+		case 3:
+			counts.Completed += n
+		case 4:
+			counts.Errored += n
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return TransferStateCounts{}, err
+	}
+	return counts, nil
+}
+
+func (c TransferStateCounts) forState(state *uint8) int {
+	if state == nil {
+		return c.All
+	}
+	switch *state {
+	case 0:
+		return c.Queued
+	case 1:
+		return c.Transferring
+	case 2:
+		return c.Paused
+	case 3:
+		return c.Completed
+	case 4:
+		return c.Errored
+	default:
+		return 0
+	}
+}
+
+func scanUsernames(rows *sql.Rows) ([]string, error) {
+	defer func() { _ = rows.Close() }()
+
+	var out []string
+	for rows.Next() {
+		var u string
+		if err := rows.Scan(&u); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func scanTransferRows(rows *sql.Rows) ([]TransferRecord, error) {
 	defer func() { _ = rows.Close() }()
 
 	var out []TransferRecord
@@ -753,6 +1032,37 @@ func (d *DB) DeleteCompletedTransfers(ctx context.Context, direction *uint8, com
 		}
 		if execErr != nil {
 			return 0, execErr
+		}
+		return res.RowsAffected()
+	})
+}
+
+// DeleteTransfersFiltered removes persisted transfers matching direction, optional states, and optional username substring.
+func (d *DB) DeleteTransfersFiltered(ctx context.Context, direction uint8, states []uint8, userQuery string) (int64, error) {
+	userNeedle := strings.ToLower(strings.TrimSpace(userQuery))
+	return submitResult(d, ctx, func(ctx context.Context, tx *sql.Tx) (int64, error) {
+		var b strings.Builder
+		b.WriteString(`DELETE FROM transfers WHERE direction = ?`)
+		args := make([]any, 0, 2+len(states))
+		args = append(args, int64(direction))
+		if len(states) > 0 {
+			b.WriteString(` AND state IN (`)
+			for i, st := range states {
+				if i > 0 {
+					b.WriteString(`,`)
+				}
+				b.WriteString(`?`)
+				args = append(args, int64(st))
+			}
+			b.WriteString(`)`)
+		}
+		if userNeedle != "" {
+			b.WriteString(` AND instr(lower(username), ?) > 0`)
+			args = append(args, userNeedle)
+		}
+		res, err := tx.ExecContext(ctx, b.String(), args...)
+		if err != nil {
+			return 0, err
 		}
 		return res.RowsAffected()
 	})

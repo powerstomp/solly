@@ -36,12 +36,19 @@ export function payloadToSnapshot(p: TransferPayload, existing?: Snapshot): Snap
   return snap;
 }
 
-export function upsertTransferPayload(list: Snapshot[], payload: TransferPayload): Snapshot[] {
+export function upsertTransferPayload(
+  list: Snapshot[],
+  payload: TransferPayload,
+  allowPrepend = true,
+): Snapshot[] {
   const idx = list.findIndex((item) => item.id === payload.id);
   if (idx >= 0) {
     const next = list.slice();
     next[idx] = payloadToSnapshot(payload, next[idx]);
     return next;
+  }
+  if (!allowPrepend) {
+    return list;
   }
   return [payloadToSnapshot(payload), ...list];
 }
@@ -49,6 +56,7 @@ export function upsertTransferPayload(list: Snapshot[], payload: TransferPayload
 export function applyTickPayloads(
   list: Snapshot[],
   ticks: Array<TransferPayload> | null | undefined,
+  allowPrepend = true,
 ): Snapshot[] {
   if (!ticks || ticks.length === 0) {
     return list;
@@ -65,8 +73,10 @@ export function applyTickPayloads(
     byId.delete(item.id);
     return payloadToSnapshot(tick, item);
   });
-  for (const remaining of byId.values()) {
-    next.unshift(payloadToSnapshot(remaining));
+  if (allowPrepend) {
+    for (const remaining of byId.values()) {
+      next.unshift(payloadToSnapshot(remaining));
+    }
   }
   return next;
 }

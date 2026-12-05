@@ -161,6 +161,76 @@ func (a transferStoreAdapter) ListTransfers(ctx context.Context) ([]transfers.Pe
 	if err != nil {
 		return nil, err
 	}
+	return persistenceRecordsFromStore(rows), nil
+}
+
+func (a transferStoreAdapter) ListActiveTransfers(ctx context.Context) ([]transfers.PersistenceRecord, error) {
+	rows, err := a.db.ListActiveTransfers(ctx, uint8(transfers.StateCompleted))
+	if err != nil {
+		return nil, err
+	}
+	return persistenceRecordsFromStore(rows), nil
+}
+
+func (a transferStoreAdapter) QueryTransfersPage(
+	ctx context.Context,
+	dir transfers.Direction,
+	q transfers.HistoryQuery,
+) ([]transfers.PersistenceRecord, int, int, transfers.TransferStateCounts, error) {
+	var statePtr *uint8
+	if q.State != nil {
+		s := uint8(*q.State)
+		statePtr = &s
+	}
+	res, err := a.db.QueryTransfersPage(ctx, store.TransferPageQuery{
+		Direction: uint8(dir),
+		State:     statePtr,
+		UserQuery: q.UserQuery,
+		Grouped:   q.Grouped,
+		Limit:     q.Limit,
+		Offset:    q.Offset,
+	})
+	if err != nil {
+		return nil, 0, 0, transfers.TransferStateCounts{}, err
+	}
+	counts := transfers.TransferStateCounts{
+		All:          res.Counts.All,
+		Transferring: res.Counts.Transferring,
+		Queued:       res.Counts.Queued,
+		Paused:       res.Counts.Paused,
+		Completed:    res.Counts.Completed,
+		Errored:      res.Counts.Errored,
+	}
+	return persistenceRecordsFromStore(res.Items), res.Total, res.TotalUsers, counts, nil
+}
+
+func (a transferStoreAdapter) DeleteTransferByDir(ctx context.Context, dir transfers.Direction, id string) (bool, error) {
+	rec, ok, err := a.db.GetTransfer(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	if !ok || rec.Direction != uint8(dir) {
+		return false, nil
+	}
+	if err := a.db.DeleteTransfer(ctx, id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func (a transferStoreAdapter) DeleteTransfersFiltered(ctx context.Context, dir transfers.Direction, states []transfers.State, userQuery string) error {
+	rawStates := make([]uint8, len(states))
+	for i, s := range states {
+		rawStates[i] = uint8(s)
+	}
+	_, err := a.db.DeleteTransfersFiltered(ctx, uint8(dir), rawStates, userQuery)
+	return err
+}
+
+func persistenceRecordsFromStore(rows []store.TransferRecord) []transfers.PersistenceRecord {
 	out := make([]transfers.PersistenceRecord, len(rows))
 	for i, r := range rows {
 		out[i] = transfers.PersistenceRecord{
@@ -177,7 +247,7 @@ func (a transferStoreAdapter) ListTransfers(ctx context.Context) ([]transfers.Pe
 			UpdatedAt: r.UpdatedAt,
 		}
 	}
-	return out, nil
+	return out
 }
 
 // shareResolverAdapter bridges shares.Store to transfers.ShareResolver.

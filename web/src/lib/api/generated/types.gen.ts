@@ -66,6 +66,7 @@ export type ClearTransfersInputBody = {
      */
     readonly $schema?: string;
     states?: Array<string> | null;
+    user?: string;
 };
 
 export type ConfigPatchRequest = {
@@ -331,7 +332,10 @@ export type ListTransfersOutputBody = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
+    counts: TransferStateCounts;
     items: Array<Snapshot> | null;
+    total: number;
+    total_users: number;
 };
 
 export type ListWishlistsOutputBody = {
@@ -636,6 +640,15 @@ export type TransferPayload = {
     virt_path: string;
 };
 
+export type TransferStateCounts = {
+    all: number;
+    completed: number;
+    errored: number;
+    paused: number;
+    queued: number;
+    transferring: number;
+};
+
 export type TransfersTickPayload = {
     download_bps: number;
     downloads: Array<TransferPayload> | null;
@@ -681,6 +694,7 @@ export type ChatMessageDtoWritable = {
 
 export type ClearTransfersInputBodyWritable = {
     states?: Array<string> | null;
+    user?: string;
 };
 
 export type ConfigPatchRequestWritable = {
@@ -867,7 +881,10 @@ export type ListSearchesOutputBodyWritable = {
 };
 
 export type ListTransfersOutputBodyWritable = {
+    counts: TransferStateCounts;
     items: Array<SnapshotWritable> | null;
+    total: number;
+    total_users: number;
 };
 
 export type ListWishlistsOutputBodyWritable = {
@@ -1284,6 +1301,10 @@ export type ListDownloadsData = {
     path?: never;
     query?: {
         state?: '' | 'queued' | 'transferring' | 'paused' | 'completed' | 'errored';
+        q?: string;
+        grouped?: boolean;
+        limit?: number;
+        offset?: number;
     };
     url: '/api/v1/downloads';
 };
@@ -2286,6 +2307,10 @@ export type ListUploadsData = {
     path?: never;
     query?: {
         state?: '' | 'queued' | 'transferring' | 'paused' | 'completed' | 'errored';
+        q?: string;
+        grouped?: boolean;
+        limit?: number;
+        offset?: number;
     };
     url: '/api/v1/uploads';
 };

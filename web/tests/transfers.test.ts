@@ -45,6 +45,9 @@ describe('transfer store helpers', () => {
     expect(next[0]?.state_code).toBe(1);
     expect(next[0]?.created_at).toBe('2026-12-05T00:00:00Z');
     expect(next[0]?.local_path).toBe('/dl/track.flac');
+
+    const blockedPrepend = applyTickPayloads([baseSnap], [{ ...tick, id: 'other-user-tx' }], false);
+    expect(blockedPrepend.map((x) => x.id)).toEqual(['t1']);
   });
 
   test('upsertTransferPayload prepends new transfer and updates existing', () => {
@@ -63,6 +66,23 @@ describe('transfer store helpers', () => {
     expect(added.map((x) => x.id)).toEqual(['t2', 't1']);
     expect(added[0]?.error).toBe('UploadDenied');
     expect(added[0]?.state_code).toBe(4);
+
+    const noPrepend = upsertTransferPayload(
+      [baseSnap],
+      {
+        id: 't3',
+        direction: 'download',
+        state: 'queued',
+        username: 'carol',
+        virt_path: 'music\\c.flac',
+        size: 100,
+        bytes_done: 0,
+        speed_bps: 0,
+        updated_at: 1796428800,
+      },
+      false,
+    );
+    expect(noPrepend.map((x) => x.id)).toEqual(['t1']);
   });
 
   test('groupTransfersByUserAndFolder aggregates user -> folder -> files', () => {

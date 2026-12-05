@@ -75,6 +75,11 @@ func (m *Manager) EnqueueDownload(ctx context.Context, req DownloadRequest) (Sna
 
 	m.persistUpsertRecord(ctx, rec)
 	m.publishState(ev)
+	if rec.State == StateCompleted {
+		m.mu.Lock()
+		m.recordCompletedLocked(tr)
+		m.mu.Unlock()
+	}
 
 	if shouldDispatch {
 		m.spawnAsync(func(bgCtx context.Context) {
@@ -203,7 +208,21 @@ func (m *Manager) RetryDownload(ctx context.Context, id string) error {
 func (m *Manager) RemoveDownload(ctx context.Context, id string, deleteIncomplete bool) error {
 	m.mu.Lock()
 	tr, ok := m.byID[id]
-	if !ok || tr.Dir != DirDownload {
+	if !ok {
+		store := m.deps.Store
+		m.mu.Unlock()
+		if hs, hasHist := store.(TransferHistoryStore); hasHist {
+			deleted, err := hs.DeleteTransferByDir(ctx, DirDownload, id)
+			if err != nil {
+				return err
+			}
+			if deleted {
+				return nil
+			}
+		}
+		return ErrTransferNotFound
+	}
+	if tr.Dir != DirDownload {
 		m.mu.Unlock()
 		return ErrTransferNotFound
 	}
@@ -225,33 +244,12 @@ func (m *Manager) RemoveDownload(ctx context.Context, id string, deleteIncomplet
 
 // ClearDownloads removes downloads matching any of the given states (or all if states is empty).
 func (m *Manager) ClearDownloads(ctx context.Context, states ...State) error {
-	stateSet := make(map[State]struct{}, len(states))
-	for _, st := range states {
-		stateSet[st] = struct{}{}
-	}
+	return m.ClearDownloadsFiltered(ctx, "", states...)
+}
 
-	m.mu.Lock()
-	var ids []string
-	for id, tr := range m.byID {
-		if tr.Dir != DirDownload {
-			continue
-		}
-		if len(stateSet) > 0 {
-			if _, ok := stateSet[tr.State]; !ok {
-				continue
-			}
-		}
-		ids = append(ids, id)
-	}
-	m.mu.Unlock()
-
-	var firstErr error
-	for _, id := range ids {
-		if err := m.RemoveDownload(ctx, id, false); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
+// ClearDownloadsFiltered removes downloads matching optional userQuery and states across memory and SQLite.
+func (m *Manager) ClearDownloadsFiltered(ctx context.Context, userQuery string, states ...State) error {
+	return m.clearByDirFiltered(ctx, DirDownload, userQuery, states...)
 }
 
 // HandlePlaceInQueueResponse updates QueuePos for a queued download.
@@ -464,6 +462,7 @@ func (m *Manager) HandleFileDownloadInit(ctx context.Context, username string, t
 		return context.Canceled
 	}
 	tr.State = StateTransferring
+	m.active[tr.ID] = tr
 	tr.BytesDone.Store(offset)
 	tr.lastTickBytes = offset
 	tr.lastTickAt = time.Now()
@@ -616,6 +615,9 @@ func (m *Manager) finalizeDownload(ctx context.Context, tr *Transfer, incPath st
 
 	m.persistStateRecord(ctx, rec)
 	m.publishState(ev)
+	m.mu.Lock()
+	m.recordCompletedLocked(tr)
+	m.mu.Unlock()
 	return nil
 }
 
@@ -691,6 +693,7 @@ func (m *Manager) pauseTransferLockedCall(ctx context.Context, tr *Transfer, rea
 }
 
 func (m *Manager) cleanupTransferRuntimeLocked(tr *Transfer) {
+	delete(m.active, tr.ID)
 	if tr.awaitingTimer != nil {
 		tr.awaitingTimer.Stop()
 		tr.awaitingTimer = nil

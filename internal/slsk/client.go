@@ -123,11 +123,12 @@ func (c *Config) setDefaults() {
 	if c.ListenAddr == "" {
 		c.ListenAddr = ":12234"
 	}
+	// MajorVersion 177 is allocated for experimental third-party Soulseek clients.
 	if c.MajorVersion == 0 {
-		c.MajorVersion = 160
+		c.MajorVersion = 177
 	}
 	if c.MinorVersion == 0 {
-		c.MinorVersion = 3
+		c.MinorVersion = 24340
 	}
 	if c.DialTimeout <= 0 {
 		c.DialTimeout = 5 * time.Second

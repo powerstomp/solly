@@ -2,6 +2,7 @@
 package transfers
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -232,6 +233,50 @@ type TransferStore interface {
 	ListTransfers(ctx context.Context) ([]PersistenceRecord, error)
 }
 
+// HistoryQuery configures filtered/paginated transfer history reads.
+type HistoryQuery struct {
+	State     *State
+	UserQuery string
+	Grouped   bool
+	Limit     int
+	Offset    int
+}
+
+// TransferStateCounts breaks down matching transfers per lifecycle state.
+type TransferStateCounts struct {
+	All          int `json:"all"`
+	Transferring int `json:"transferring"`
+	Queued       int `json:"queued"`
+	Paused       int `json:"paused"`
+	Completed    int `json:"completed"`
+	Errored      int `json:"errored"`
+}
+
+// HistoryPage holds one page of transfer snapshots alongside totals and state counts.
+type HistoryPage struct {
+	Items      []Snapshot          `json:"items"`
+	Total      int                 `json:"total"`
+	TotalUsers int                 `json:"total_users"`
+	Counts     TransferStateCounts `json:"counts"`
+}
+
+// TransferStats holds lightweight live transfer counts and aggregate throughput.
+type TransferStats struct {
+	ActiveDownloads int
+	ActiveUploads   int
+	DownloadBps     uint64
+	UploadBps       uint64
+}
+
+// TransferHistoryStore extends TransferStore with cold SQLite querying and targeted deletes.
+type TransferHistoryStore interface {
+	TransferStore
+	ListActiveTransfers(ctx context.Context) ([]PersistenceRecord, error)
+	QueryTransfersPage(ctx context.Context, dir Direction, q HistoryQuery) ([]PersistenceRecord, int, int, TransferStateCounts, error)
+	DeleteTransferByDir(ctx context.Context, dir Direction, id string) (bool, error)
+	DeleteTransfersFiltered(ctx context.Context, dir Direction, states []State, userQuery string) error
+}
+
 // Config configures the Transfer Manager.
 type Config struct {
 	DownloadDir         string
@@ -284,6 +329,8 @@ type peerTokenKey struct {
 	token    uint32
 }
 
+const defaultMaxSessionCompleted = 500
+
 // Manager tracks active and queued downloads and uploads.
 type Manager struct {
 	mu      sync.RWMutex
@@ -292,6 +339,10 @@ type Manager struct {
 	byID    map[string]*Transfer
 	byKey   map[Key]*Transfer
 	byToken map[peerTokenKey]*Transfer
+	active  map[string]*Transfer // transferring transfers only (O(active) ticks/checkpoints)
+
+	completedOrder      []string
+	maxSessionCompleted int
 
 	uploadQueue   []*Transfer          // ordered list of queued uploads
 	uploadActive  map[string]*Transfer // username -> active/awaiting upload
@@ -314,18 +365,20 @@ func NewManager(opts ...Option) *Manager {
 	cfg := DefaultConfig()
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	m := &Manager{
-		cfg:           cfg,
-		byID:          make(map[string]*Transfer),
-		byKey:         make(map[Key]*Transfer),
-		byToken:       make(map[peerTokenKey]*Transfer),
-		uploadActive:  make(map[string]*Transfer),
-		nextToken:     1,
-		online:        true,
-		dlLimiter:     NewRateLimiter(cfg.DownloadLimitKBps * 1024),
-		ulLimiter:     NewRateLimiter(cfg.UploadLimitKBps * 1024),
-		baseCtx:       baseCtx,
-		baseCancel:    baseCancel,
-		privilegedSet: make(map[string]struct{}),
+		cfg:                 cfg,
+		byID:                make(map[string]*Transfer),
+		byKey:               make(map[Key]*Transfer),
+		byToken:             make(map[peerTokenKey]*Transfer),
+		active:              make(map[string]*Transfer),
+		maxSessionCompleted: defaultMaxSessionCompleted,
+		uploadActive:        make(map[string]*Transfer),
+		nextToken:           1,
+		online:              true,
+		dlLimiter:           NewRateLimiter(cfg.DownloadLimitKBps * 1024),
+		ulLimiter:           NewRateLimiter(cfg.UploadLimitKBps * 1024),
+		baseCtx:             baseCtx,
+		baseCancel:          baseCancel,
+		privilegedSet:       make(map[string]struct{}),
 	}
 	for _, opt := range opts {
 		opt(m)
@@ -550,12 +603,21 @@ func (m *Manager) Close(ctx context.Context) error {
 	return m.checkpointAll(ctx)
 }
 
-// Restore loads persisted transfers from TransferStore on startup.
+// Restore loads persisted active/recoverable transfers from TransferStore on startup.
+// Completed history remains cold on disk when TransferHistoryStore is available.
 func (m *Manager) Restore(ctx context.Context) error {
 	if m.deps.Store == nil {
 		return nil
 	}
-	records, err := m.deps.Store.ListTransfers(ctx)
+	var (
+		records []PersistenceRecord
+		err     error
+	)
+	if hs, ok := m.deps.Store.(TransferHistoryStore); ok {
+		records, err = hs.ListActiveTransfers(ctx)
+	} else {
+		records, err = m.deps.Store.ListTransfers(ctx)
+	}
 	if err != nil {
 		return err
 	}
@@ -599,8 +661,243 @@ func (m *Manager) Restore(ctx context.Context) error {
 		tr.BytesDone.Store(rec.BytesDone)
 		m.byID[tr.ID] = tr
 		m.byKey[key] = tr
+		if tr.State == StateTransferring {
+			m.active[tr.ID] = tr
+		}
 	}
 	return nil
+}
+
+// Stats returns live active/queued counts and aggregate download/upload speeds in O(active + live).
+func (m *Manager) Stats() TransferStats {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var st TransferStats
+	for _, tr := range m.byID {
+		if tr.State != StateQueued && tr.State != StateTransferring {
+			continue
+		}
+		if tr.Dir == DirDownload {
+			st.ActiveDownloads++
+		} else {
+			st.ActiveUploads++
+		}
+	}
+	for _, tr := range m.active {
+		if tr.State != StateTransferring {
+			continue
+		}
+		if tr.Dir == DirDownload {
+			st.DownloadBps += tr.SpeedBps.Load()
+		} else {
+			st.UploadBps += tr.SpeedBps.Load()
+		}
+	}
+	return st
+}
+
+// QueryDownloads returns a filtered/paginated page of downloads plus totals and state counts.
+func (m *Manager) QueryDownloads(ctx context.Context, q HistoryQuery) (HistoryPage, error) {
+	return m.queryByDir(ctx, DirDownload, q)
+}
+
+// QueryUploads returns a filtered/paginated page of uploads plus totals and state counts.
+func (m *Manager) QueryUploads(ctx context.Context, q HistoryQuery) (HistoryPage, error) {
+	return m.queryByDir(ctx, DirUpload, q)
+}
+
+func (m *Manager) queryByDir(ctx context.Context, dir Direction, q HistoryQuery) (HistoryPage, error) {
+	if q.Limit <= 0 {
+		if q.Grouped {
+			q.Limit = 30
+		} else {
+			q.Limit = 100
+		}
+	}
+	q.Offset = max(0, q.Offset)
+
+	if hs, ok := m.deps.Store.(TransferHistoryStore); ok {
+		recs, total, totalUsers, counts, err := hs.QueryTransfersPage(ctx, dir, q)
+		if err != nil {
+			return HistoryPage{}, err
+		}
+		items := make([]Snapshot, len(recs))
+		m.mu.RLock()
+		for i, r := range recs {
+			if tr, exists := m.byID[r.ID]; exists {
+				items[i] = m.snapshotLocked(tr)
+			} else {
+				items[i] = snapshotFromRecord(r)
+			}
+		}
+		m.mu.RUnlock()
+		return HistoryPage{
+			Items:      items,
+			Total:      total,
+			TotalUsers: totalUsers,
+			Counts:     counts,
+		}, nil
+	}
+
+	return m.queryMemoryByDir(dir, q), nil
+}
+
+func (m *Manager) queryMemoryByDir(dir Direction, q HistoryQuery) HistoryPage {
+	userNeedle := strings.ToLower(strings.TrimSpace(q.UserQuery))
+	all := m.listByDir(dir)
+
+	var counts TransferStateCounts
+	var filtered []Snapshot
+	for _, s := range all {
+		if userNeedle != "" && !strings.Contains(strings.ToLower(s.Username), userNeedle) {
+			continue
+		}
+		counts.All++
+		switch s.State {
+		case StateQueued:
+			counts.Queued++
+		case StateTransferring:
+			counts.Transferring++
+		case StatePaused:
+			counts.Paused++
+		case StateCompleted:
+			counts.Completed++
+		case StateErrored:
+			counts.Errored++
+		}
+		if q.State != nil && s.State != *q.State {
+			continue
+		}
+		filtered = append(filtered, s)
+	}
+
+	slices.SortFunc(filtered, func(a, b Snapshot) int {
+		if pa, pb := transferStatePriority(a.State), transferStatePriority(b.State); pa != pb {
+			return cmp.Compare(pb, pa)
+		}
+		if !a.UpdatedAt.Equal(b.UpdatedAt) {
+			if a.UpdatedAt.After(b.UpdatedAt) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+
+	total := len(filtered)
+	if !q.Grouped {
+		if q.Offset >= total {
+			return HistoryPage{Items: []Snapshot{}, Total: total, Counts: counts}
+		}
+		end := min(q.Offset+q.Limit, total)
+		return HistoryPage{
+			Items:  slices.Clone(filtered[q.Offset:end]),
+			Total:  total,
+			Counts: counts,
+		}
+	}
+
+	type userBucket struct {
+		username   string
+		maxPrio    int
+		maxUpdated time.Time
+		items      []Snapshot
+	}
+	byUser := make(map[string]*userBucket)
+	var buckets []*userBucket
+	for _, s := range filtered {
+		ub, ok := byUser[s.Username]
+		if !ok {
+			ub = &userBucket{username: s.Username, maxUpdated: s.UpdatedAt}
+			byUser[s.Username] = ub
+			buckets = append(buckets, ub)
+		}
+		if p := transferStatePriority(s.State); p > ub.maxPrio {
+			ub.maxPrio = p
+		}
+		if s.UpdatedAt.After(ub.maxUpdated) {
+			ub.maxUpdated = s.UpdatedAt
+		}
+		ub.items = append(ub.items, s)
+	}
+
+	slices.SortFunc(buckets, func(a, b *userBucket) int {
+		if a.maxPrio != b.maxPrio {
+			return cmp.Compare(b.maxPrio, a.maxPrio)
+		}
+		if !a.maxUpdated.Equal(b.maxUpdated) {
+			if a.maxUpdated.After(b.maxUpdated) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.username, b.username)
+	})
+
+	totalUsers := len(buckets)
+	if q.Offset >= totalUsers {
+		return HistoryPage{Items: []Snapshot{}, Total: total, TotalUsers: totalUsers, Counts: counts}
+	}
+	end := min(q.Offset+q.Limit, totalUsers)
+	items := make([]Snapshot, 0)
+	for _, ub := range buckets[q.Offset:end] {
+		items = append(items, ub.items...)
+	}
+	return HistoryPage{
+		Items:      items,
+		Total:      total,
+		TotalUsers: totalUsers,
+		Counts:     counts,
+	}
+}
+
+func transferStatePriority(st State) int {
+	switch st {
+	case StateTransferring:
+		return 3
+	case StateQueued:
+		return 2
+	case StatePaused, StateErrored:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func snapshotFromRecord(r PersistenceRecord) Snapshot {
+	return Snapshot{
+		ID:        r.ID,
+		Dir:       r.Dir,
+		Direction: r.Dir.String(),
+		State:     r.State,
+		StateName: r.State.String(),
+		Username:  r.Username,
+		VirtPath:  r.VirtPath,
+		LocalPath: r.LocalPath,
+		Size:      r.Size,
+		BytesDone: r.BytesDone,
+		Err:       r.Err,
+		CreatedAt: r.CreatedAt,
+		UpdatedAt: r.UpdatedAt,
+	}
+}
+
+func (m *Manager) recordCompletedLocked(tr *Transfer) {
+	if _, ok := m.deps.Store.(TransferHistoryStore); !ok || m.maxSessionCompleted <= 0 {
+		return
+	}
+	m.completedOrder = append(m.completedOrder, tr.ID)
+	for len(m.completedOrder) > m.maxSessionCompleted {
+		oldestID := m.completedOrder[0]
+		m.completedOrder = m.completedOrder[1:]
+		old, exists := m.byID[oldestID]
+		if !exists || old.State != StateCompleted {
+			continue
+		}
+		delete(m.byID, oldestID)
+		delete(m.byKey, Key{Dir: old.Dir, Username: old.Username, VirtPath: old.VirtPath})
+	}
 }
 
 // Count returns the number of tracked transfers.
@@ -713,37 +1010,40 @@ func (m *Manager) emitTick(now time.Time) {
 	var uploads []events.TransferPayload
 	var dlBps, ulBps uint64
 
-	for _, tr := range m.byID {
+	for id, tr := range m.active {
+		if tr.State != StateTransferring {
+			if tr.SpeedBps.Load() != 0 {
+				tr.SpeedBps.Store(0)
+			}
+			delete(m.active, id)
+			continue
+		}
 		done := tr.BytesDone.Load()
-		if tr.State == StateTransferring {
-			if tr.lastTickAt.IsZero() {
-				tr.lastTickAt = now
+		if tr.lastTickAt.IsZero() {
+			tr.lastTickAt = now
+			tr.lastTickBytes = done
+		} else {
+			dt := now.Sub(tr.lastTickAt).Seconds()
+			if dt > 0 {
+				var delta uint64
+				if done >= tr.lastTickBytes {
+					delta = done - tr.lastTickBytes
+				}
+				bps := uint64(float64(delta) / dt)
+				tr.SpeedBps.Store(bps)
 				tr.lastTickBytes = done
+				tr.lastTickAt = now
+			}
+		}
+		if hasSubs {
+			p := tr.eventPayload()
+			if tr.Dir == DirDownload {
+				dlBps += p.SpeedBps
+				downloads = append(downloads, p)
 			} else {
-				dt := now.Sub(tr.lastTickAt).Seconds()
-				if dt > 0 {
-					var delta uint64
-					if done >= tr.lastTickBytes {
-						delta = done - tr.lastTickBytes
-					}
-					bps := uint64(float64(delta) / dt)
-					tr.SpeedBps.Store(bps)
-					tr.lastTickBytes = done
-					tr.lastTickAt = now
-				}
+				ulBps += p.SpeedBps
+				uploads = append(uploads, p)
 			}
-			if hasSubs {
-				p := tr.eventPayload()
-				if tr.Dir == DirDownload {
-					dlBps += p.SpeedBps
-					downloads = append(downloads, p)
-				} else {
-					ulBps += p.SpeedBps
-					uploads = append(uploads, p)
-				}
-			}
-		} else if tr.SpeedBps.Load() != 0 {
-			tr.SpeedBps.Store(0)
 		}
 	}
 	m.mu.Unlock()
@@ -767,7 +1067,7 @@ func (m *Manager) checkpointAll(ctx context.Context) error {
 	m.mu.RLock()
 	var records []PersistenceRecord
 	now := time.Now()
-	for _, tr := range m.byID {
+	for _, tr := range m.active {
 		if tr.State == StateTransferring {
 			rec := tr.persistenceRecord()
 			rec.UpdatedAt = now

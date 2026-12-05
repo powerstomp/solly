@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // SortField selects the field used to order search results.
@@ -133,11 +134,11 @@ func compileFilter(p QueryParams) compiledFilter {
 	return cf
 }
 
-func (cf *compiledFilter) matches(h Hit, p Peer) bool {
+func (cf *compiledFilter) matches(snap *sessionSnapshot, h Hit, p Peer) bool {
 	if cf.params.SlotOnly && !p.SlotAvailable {
 		return false
 	}
-	if cf.params.PublicOnly && h.IsPrivate {
+	if cf.params.PublicOnly && h.isPrivate() {
 		return false
 	}
 	if cf.params.LosslessOnly && h.BitDepth == 0 {
@@ -171,24 +172,25 @@ func (cf *compiledFilter) matches(h Hit, p Peer) bool {
 	if cf.params.MinBitDepth > 0 && h.BitDepth < cf.params.MinBitDepth {
 		return false
 	}
+	ext := snap.extString(h.ExtID)
 	if len(cf.includeExts) > 0 {
-		if _, ok := cf.includeExts[h.Ext]; !ok {
+		if _, ok := cf.includeExts[ext]; !ok {
 			return false
 		}
 	}
 	if len(cf.excludeExts) > 0 {
-		if _, ok := cf.excludeExts[h.Ext]; ok {
+		if _, ok := cf.excludeExts[ext]; ok {
 			return false
 		}
 	}
 	if len(cf.includeTerms) > 0 || len(cf.excludeTerms) > 0 {
 		for _, term := range cf.includeTerms {
-			if !hitContainsFold(h, p.Username, term) {
+			if !hitContainsFold(snap, h, p.Username, term) {
 				return false
 			}
 		}
 		for _, term := range cf.excludeTerms {
-			if hitContainsFold(h, p.Username, term) {
+			if hitContainsFold(snap, h, p.Username, term) {
 				return false
 			}
 		}
@@ -196,16 +198,18 @@ func (cf *compiledFilter) matches(h Hit, p Peer) bool {
 	return true
 }
 
-func hitContainsFold(h Hit, username, needleLower string) bool {
+func hitContainsFold(snap *sessionSnapshot, h Hit, username, needleLower string) bool {
 	if needleLower == "" {
 		return true
 	}
+	dir := snap.dirBytes(h.FolderID)
+	name := snap.nameBytes(h)
 	if strings.ContainsRune(needleLower, '\\') {
-		return containsFold(h.Dir+`\`+h.Filename, needleLower)
+		return containsFoldJoined(dir, '\\', name, needleLower)
 	}
-	return containsFold(h.Dir, needleLower) ||
-		containsFold(h.Filename, needleLower) ||
-		containsFold(username, needleLower)
+	return containsFoldBytes(dir, needleLower) ||
+		containsFoldBytes(name, needleLower) ||
+		containsFoldString(username, needleLower)
 }
 
 func effectiveBitrate(h Hit) uint32 {
@@ -219,44 +223,85 @@ func effectiveBitrate(h Hit) uint32 {
 }
 
 type sessionSnapshot struct {
-	id       string
-	revision uint64
-	idle     bool
-	peers    []Peer
-	hits     []Hit
+	id        string
+	revision  uint64
+	idle      bool
+	peers     []Peer
+	folders   []folderEntry
+	dirArena  []byte
+	nameArena []byte
+	exts      []string
+	hits      []Hit
+}
+
+func (s *sessionSnapshot) hitPeerID(h Hit) uint32 {
+	return s.folders[h.FolderID].PeerID
+}
+
+func (s *sessionSnapshot) dirBytes(folderID uint32) []byte {
+	rec := s.folders[folderID]
+	return s.dirArena[rec.DirOff : rec.DirOff+rec.DirLen]
+}
+
+func (s *sessionSnapshot) dirString(folderID uint32) string {
+	return string(s.dirBytes(folderID))
+}
+
+func (s *sessionSnapshot) nameBytes(h Hit) []byte {
+	return s.nameArena[h.NameOff : h.NameOff+uint32(h.NameLen)]
+}
+
+func (s *sessionSnapshot) nameString(h Hit) string {
+	return string(s.nameBytes(h))
+}
+
+func (s *sessionSnapshot) extString(extID uint16) string {
+	if int(extID) >= len(s.exts) {
+		return ""
+	}
+	return s.exts[extID]
 }
 
 func (s *Session) snapshot() sessionSnapshot {
 	s.mu.RLock()
+	nPeers := len(s.Peers)
+	nFolders := len(s.Folders)
+	nDirs := len(s.dirArena)
+	nNames := len(s.nameArena)
+	nExts := len(s.exts)
 	nHits := len(s.Hits)
 	snap := sessionSnapshot{
-		id:       s.ID,
-		revision: s.Revision,
-		idle:     s.Idle,
-		peers:    slices.Clone(s.Peers),
-		hits:     s.Hits[:nHits:nHits],
+		id:        s.ID,
+		revision:  s.Revision,
+		idle:      s.Idle,
+		peers:     slices.Clone(s.Peers[:nPeers]),
+		folders:   s.Folders[:nFolders:nFolders],
+		dirArena:  s.dirArena[:nDirs:nDirs],
+		nameArena: s.nameArena[:nNames:nNames],
+		exts:      s.exts[:nExts:nExts],
+		hits:      s.Hits[:nHits:nHits],
 	}
 	s.mu.RUnlock()
 	return snap
 }
 
-func makeResultItem(h Hit, p Peer) ResultItem {
+func makeResultItem(snap *sessionSnapshot, h Hit, p Peer) ResultItem {
 	return ResultItem{
 		Username:      p.Username,
 		Country:       p.Country,
 		UploadSpeed:   p.UploadSpeed,
 		QueueLen:      p.QueueLen,
 		SlotAvailable: p.SlotAvailable,
-		Dir:           h.Dir,
-		Filename:      h.Filename,
-		Ext:           h.Ext,
+		Dir:           snap.dirString(h.FolderID),
+		Filename:      snap.nameString(h),
+		Ext:           snap.extString(h.ExtID),
 		Size:          h.Size,
 		Duration:      h.Duration,
 		Bitrate:       h.Bitrate,
 		SampleRate:    h.SampleRate,
 		BitDepth:      h.BitDepth,
-		IsVBR:         h.IsVBR,
-		IsPrivate:     h.IsPrivate,
+		IsVBR:         h.isVBR(),
+		IsPrivate:     h.isPrivate(),
 	}
 }
 
@@ -276,10 +321,14 @@ func (s *Session) QueryResults(params QueryParams) QueryResult {
 	matched := make([]uint32, 0, min(totalHits, 1024))
 	for i := range snap.hits {
 		h := snap.hits[i]
-		if int(h.PeerID) >= len(snap.peers) {
+		if int(h.FolderID) >= len(snap.folders) {
 			continue
 		}
-		if cf.matches(h, snap.peers[h.PeerID]) && companions.matchesRequiredExt(h.PeerID, h.Dir) {
+		peerID := snap.hitPeerID(h)
+		if int(peerID) >= len(snap.peers) {
+			continue
+		}
+		if cf.matches(&snap, h, snap.peers[peerID]) && companions.matchesRequiredExt(h.FolderID) {
 			matched = append(matched, uint32(i))
 		}
 	}
@@ -320,17 +369,17 @@ func (s *Session) QueryResults(params QueryParams) QueryResult {
 		cmpID := func(ia, ib uint32) int {
 			if useRank {
 				a, b := snap.hits[ia], snap.hits[ib]
-				pa, pb := snap.peers[a.PeerID], snap.peers[b.PeerID]
+				pa, pb := snap.peers[snap.hitPeerID(a)], snap.peers[snap.hitPeerID(b)]
 				if c := ranker.compareCandidates(
-					a, pa, companions.folderHasLog(a.PeerID, a.Dir),
-					b, pb, companions.folderHasLog(b.PeerID, b.Dir),
+					&snap, a, pa, companions.folderHasLog(a.FolderID),
+					b, pb, companions.folderHasLog(b.FolderID),
 				); c != 0 {
 					return c
 				}
-				if c := compareFold(a.Dir, b.Dir); c != 0 {
+				if c := compareFoldBytes(snap.dirBytes(a.FolderID), snap.dirBytes(b.FolderID)); c != 0 {
 					return c
 				}
-				if c := compareFold(a.Filename, b.Filename); c != 0 {
+				if c := compareFoldBytes(snap.nameBytes(a), snap.nameBytes(b)); c != 0 {
 					return c
 				}
 				return strings.Compare(pa.Username, pb.Username)
@@ -343,7 +392,7 @@ func (s *Session) QueryResults(params QueryParams) QueryResult {
 	items := make([]ResultItem, len(pageIDs))
 	for i, idx := range pageIDs {
 		h := snap.hits[idx]
-		items[i] = makeResultItem(h, snap.peers[h.PeerID])
+		items[i] = makeResultItem(&snap, h, snap.peers[snap.hitPeerID(h)])
 	}
 
 	return QueryResult{
@@ -380,19 +429,19 @@ func siftDownMax(heap []uint32, root int, cmpFn func(a, b uint32) int) {
 func compareHitsAt(field SortField, desc bool, snap *sessionSnapshot, ia, ib uint32) int {
 	a := snap.hits[ia]
 	b := snap.hits[ib]
-	pa := snap.peers[a.PeerID]
-	pb := snap.peers[b.PeerID]
-	c := compareHitPair(field, a, pa, b, pb)
+	pa := snap.peers[snap.hitPeerID(a)]
+	pb := snap.peers[snap.hitPeerID(b)]
+	c := compareHitPair(snap, field, a, pa, b, pb)
 	if desc {
 		c = -c
 	}
 	if c != 0 {
 		return c
 	}
-	if c := compareFold(a.Dir, b.Dir); c != 0 {
+	if c := compareFoldBytes(snap.dirBytes(a.FolderID), snap.dirBytes(b.FolderID)); c != 0 {
 		return c
 	}
-	if c := compareFold(a.Filename, b.Filename); c != 0 {
+	if c := compareFoldBytes(snap.nameBytes(a), snap.nameBytes(b)); c != 0 {
 		return c
 	}
 	return strings.Compare(pa.Username, pb.Username)
@@ -418,12 +467,12 @@ func compareHitQuality(a, b Hit) int {
 	return cmp.Compare(effectiveBitrate(a), effectiveBitrate(b))
 }
 
-func compareHitPair(field SortField, a Hit, pa Peer, b Hit, pb Peer) int {
+func compareHitPair(snap *sessionSnapshot, field SortField, a Hit, pa Peer, b Hit, pb Peer) int {
 	switch field {
 	case SortFilename:
-		return compareFold(a.Filename, b.Filename)
+		return compareFoldBytes(snap.nameBytes(a), snap.nameBytes(b))
 	case SortDir:
-		return compareFold(a.Dir, b.Dir)
+		return compareFoldBytes(snap.dirBytes(a.FolderID), snap.dirBytes(b.FolderID))
 	case SortSize:
 		return cmp.Compare(a.Size, b.Size)
 	case SortBitrate:
@@ -437,11 +486,11 @@ func compareHitPair(field SortField, a Hit, pa Peer, b Hit, pb Peer) int {
 	case SortQueue:
 		return cmp.Compare(pa.QueueLen, pb.QueueLen)
 	case SortUser:
-		return compareFold(pa.Username, pb.Username)
+		return compareFoldString(pa.Username, pb.Username)
 	case SortCountry:
-		return compareFold(pa.Country, pb.Country)
+		return compareFoldString(pa.Country, pb.Country)
 	case SortExt:
-		return strings.Compare(a.Ext, b.Ext)
+		return strings.Compare(snap.extString(a.ExtID), snap.extString(b.ExtID))
 	default:
 		return 0
 	}
@@ -454,13 +503,21 @@ func asciiLower(b byte) byte {
 	return b
 }
 
-// compareFold performs zero-allocation case-insensitive lexicographical comparison.
-func compareFold(a, b string) int {
+func stringBytesRO(s string) []byte {
+	return unsafe.Slice(unsafe.StringData(s), len(s))
+}
+
+func compareFoldString(a, b string) int {
+	return compareFoldBytes(stringBytesRO(a), stringBytesRO(b))
+}
+
+// compareFoldBytes performs zero-allocation case-insensitive lexicographical comparison.
+func compareFoldBytes(a, b []byte) int {
 	n := min(len(a), len(b))
 	for i := range n {
 		ba, bb := a[i], b[i]
 		if ba >= utf8.RuneSelf || bb >= utf8.RuneSelf {
-			return compareFoldUnicode(a[i:], b[i:])
+			return compareFoldUnicode(bytesStringRO(a[i:]), bytesStringRO(b[i:]))
 		}
 		la, lb := asciiLower(ba), asciiLower(bb)
 		if la != lb {
@@ -471,6 +528,10 @@ func compareFold(a, b string) int {
 		}
 	}
 	return cmp.Compare(len(a), len(b))
+}
+
+func bytesStringRO(b []byte) string {
+	return unsafe.String(unsafe.SliceData(b), len(b))
 }
 
 func compareFoldUnicode(a, b string) int {
@@ -490,23 +551,26 @@ func compareFoldUnicode(a, b string) int {
 	return cmp.Compare(len(a), len(b))
 }
 
-// containsFold reports whether lowercased ASCII/UTF-8 needleLower occurs in s without allocations.
-func containsFold(s, needleLower string) bool {
+func containsFoldString(s, needleLower string) bool {
+	return containsFoldBytes(stringBytesRO(s), needleLower)
+}
+
+// containsFoldBytes reports whether lowercased ASCII/UTF-8 needleLower occurs in s without allocations.
+func containsFoldBytes(s []byte, needleLower string) bool {
 	if needleLower == "" {
 		return true
 	}
 	if len(s) < len(needleLower) {
 		return false
 	}
-	// Fall back if either string uses non-ASCII bytes.
 	for i := range len(needleLower) {
 		if needleLower[i] >= utf8.RuneSelf {
-			return strings.Contains(strings.ToLower(s), needleLower)
+			return strings.Contains(strings.ToLower(bytesStringRO(s)), needleLower)
 		}
 	}
 	for i := range len(s) {
 		if s[i] >= utf8.RuneSelf {
-			return strings.Contains(strings.ToLower(s), needleLower)
+			return strings.Contains(strings.ToLower(bytesStringRO(s)), needleLower)
 		}
 	}
 	first := needleLower[0]
@@ -518,6 +582,58 @@ func containsFold(s, needleLower string) bool {
 		match := true
 		for j := 1; j < len(needleLower); j++ {
 			if asciiLower(s[i+j]) != needleLower[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func containsFoldJoined(a []byte, sep byte, b []byte, needleLower string) bool {
+	if needleLower == "" {
+		return true
+	}
+	totalLen := len(a) + 1 + len(b)
+	if totalLen < len(needleLower) {
+		return false
+	}
+	for i := range len(needleLower) {
+		if needleLower[i] >= utf8.RuneSelf {
+			return strings.Contains(strings.ToLower(string(a)+string(sep)+string(b)), needleLower)
+		}
+	}
+	for i := range len(a) {
+		if a[i] >= utf8.RuneSelf {
+			return strings.Contains(strings.ToLower(string(a)+string(sep)+string(b)), needleLower)
+		}
+	}
+	for i := range len(b) {
+		if b[i] >= utf8.RuneSelf {
+			return strings.Contains(strings.ToLower(string(a)+string(sep)+string(b)), needleLower)
+		}
+	}
+	byteAt := func(idx int) byte {
+		if idx < len(a) {
+			return a[idx]
+		}
+		if idx == len(a) {
+			return sep
+		}
+		return b[idx-len(a)-1]
+	}
+	first := needleLower[0]
+	limit := totalLen - len(needleLower)
+	for i := 0; i <= limit; i++ {
+		if asciiLower(byteAt(i)) != first {
+			continue
+		}
+		match := true
+		for j := 1; j < len(needleLower); j++ {
+			if asciiLower(byteAt(i+j)) != needleLower[j] {
 				match = false
 				break
 			}

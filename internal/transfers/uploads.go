@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/powerstomp/sovlseek/internal/events"
@@ -477,6 +478,11 @@ func (m *Manager) HandleTransferResponse(ctx context.Context, username string, t
 
 		m.persistStateRecord(ctx, rec)
 		m.publishState(ev)
+		if tr.State == StateCompleted {
+			m.mu.Lock()
+			m.recordCompletedLocked(tr)
+			m.mu.Unlock()
+		}
 		m.scheduleUploads(ctx)
 		return
 	}
@@ -492,6 +498,11 @@ func (m *Manager) HandleTransferResponse(ctx context.Context, username string, t
 		m.mu.Unlock()
 		m.persistStateRecord(ctx, rec)
 		m.publishState(ev)
+		if tr.State == StateCompleted {
+			m.mu.Lock()
+			m.recordCompletedLocked(tr)
+			m.mu.Unlock()
+		}
 		m.scheduleUploads(ctx)
 		return
 	}
@@ -499,6 +510,7 @@ func (m *Manager) HandleTransferResponse(ctx context.Context, username string, t
 	ulCtx, cancel := context.WithCancel(context.Background())
 	tr.cancelActive = cancel
 	tr.State = StateTransferring
+	m.active[tr.ID] = tr
 	tr.startedAt = time.Now()
 	tr.lastTickAt = time.Now()
 	tr.lastTickBytes = 0
@@ -643,6 +655,9 @@ func (m *Manager) runUploadStream(ctx context.Context, tr *Transfer, token uint3
 	bg := context.Background()
 	m.persistStateRecord(bg, rec)
 	m.publishState(ev)
+	m.mu.Lock()
+	m.recordCompletedLocked(tr)
+	m.mu.Unlock()
 	if sender != nil && avgSpeed > 0 {
 		_ = sender.SendUploadSpeed(bg, avgSpeed)
 	}
@@ -741,7 +756,21 @@ func (m *Manager) RetryUpload(ctx context.Context, id string) error {
 func (m *Manager) RemoveUpload(ctx context.Context, id string) error {
 	m.mu.Lock()
 	tr, ok := m.byID[id]
-	if !ok || tr.Dir != DirUpload {
+	if !ok {
+		store := m.deps.Store
+		m.mu.Unlock()
+		if hs, hasHist := store.(TransferHistoryStore); hasHist {
+			deleted, err := hs.DeleteTransferByDir(ctx, DirUpload, id)
+			if err != nil {
+				return err
+			}
+			if deleted {
+				return nil
+			}
+		}
+		return ErrTransferNotFound
+	}
+	if tr.Dir != DirUpload {
 		m.mu.Unlock()
 		return ErrTransferNotFound
 	}
@@ -768,15 +797,25 @@ func (m *Manager) ResumeUpload(ctx context.Context, id string) error {
 
 // ClearUploads removes uploads matching any of the given states (or all if states is empty).
 func (m *Manager) ClearUploads(ctx context.Context, states ...State) error {
+	return m.ClearUploadsFiltered(ctx, "", states...)
+}
+
+// ClearUploadsFiltered removes uploads matching optional userQuery and states across memory and SQLite.
+func (m *Manager) ClearUploadsFiltered(ctx context.Context, userQuery string, states ...State) error {
+	return m.clearByDirFiltered(ctx, DirUpload, userQuery, states...)
+}
+
+func (m *Manager) clearByDirFiltered(ctx context.Context, dir Direction, userQuery string, states ...State) error {
 	stateSet := make(map[State]struct{}, len(states))
 	for _, st := range states {
 		stateSet[st] = struct{}{}
 	}
+	userNeedle := strings.ToLower(strings.TrimSpace(userQuery))
 
 	m.mu.Lock()
-	var ids []string
+	var removed []*Transfer
 	for id, tr := range m.byID {
-		if tr.Dir != DirUpload {
+		if tr.Dir != dir {
 			continue
 		}
 		if len(stateSet) > 0 {
@@ -784,15 +823,34 @@ func (m *Manager) ClearUploads(ctx context.Context, states ...State) error {
 				continue
 			}
 		}
-		ids = append(ids, id)
+		if userNeedle != "" && !strings.Contains(strings.ToLower(tr.Username), userNeedle) {
+			continue
+		}
+		if dir == DirUpload {
+			m.dequeueUploadLocked(tr)
+		}
+		m.cleanupTransferRuntimeLocked(tr)
+		delete(m.byID, id)
+		delete(m.byKey, Key{Dir: tr.Dir, Username: tr.Username, VirtPath: tr.VirtPath})
+		removed = append(removed, tr)
 	}
+	store := m.deps.Store
 	m.mu.Unlock()
 
 	var firstErr error
-	for _, id := range ids {
-		if err := m.RemoveUpload(ctx, id); err != nil && firstErr == nil {
+	if hs, ok := store.(TransferHistoryStore); ok {
+		if err := hs.DeleteTransfersFiltered(ctx, dir, states, userQuery); err != nil {
 			firstErr = err
 		}
+	} else if store != nil {
+		for _, tr := range removed {
+			if err := store.DeleteTransfer(ctx, tr.ID); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if dir == DirUpload && len(removed) > 0 {
+		m.scheduleUploads(ctx)
 	}
 	return firstErr
 }

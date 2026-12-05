@@ -73,26 +73,11 @@ func registerSystemRoutes(api huma.API, deps Dependencies) {
 			st.SharesScanning = sh.Scanning
 		}
 		if deps.Transfers != nil {
-			dls := deps.Transfers.ListDownloads()
-			uls := deps.Transfers.ListUploads()
-			var activeDL, activeUL int
-			var dlBps, ulBps uint64
-			for _, d := range dls {
-				if d.StateName == "transferring" || d.StateName == "queued" {
-					activeDL++
-				}
-				dlBps += d.SpeedBps
-			}
-			for _, u := range uls {
-				if u.StateName == "transferring" || u.StateName == "queued" {
-					activeUL++
-				}
-				ulBps += u.SpeedBps
-			}
-			st.ActiveDownloads = activeDL
-			st.ActiveUploads = activeUL
-			st.DownloadBps = dlBps
-			st.UploadBps = ulBps
+			ts := deps.Transfers.Stats()
+			st.ActiveDownloads = ts.ActiveDownloads
+			st.ActiveUploads = ts.ActiveUploads
+			st.DownloadBps = ts.DownloadBps
+			st.UploadBps = ts.UploadBps
 		}
 		return &statusOutput{Body: st}, nil
 	})

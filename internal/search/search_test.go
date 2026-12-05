@@ -3,6 +3,7 @@ package search_test
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -571,5 +572,41 @@ func BenchmarkQueryGrouped40kFolders(b *testing.B) {
 		if len(res.Users) != 30 || res.TotalFolders < 40000 {
 			b.Fatalf("unexpected res: users=%d folders=%d", len(res.Users), res.TotalFolders)
 		}
+	}
+}
+
+func TestCompactSearchArenaAndJoinedMatch(t *testing.T) {
+	ht := reflect.TypeFor[search.Hit]()
+	if ht.Size() > 40 {
+		t.Fatalf("Hit size = %d bytes, want <= 40", ht.Size())
+	}
+	for f := range ht.Fields() {
+		if k := f.Type.Kind(); k == reflect.String || k == reflect.Pointer || k == reflect.Slice || k == reflect.Map {
+			t.Fatalf("Hit field %s has GC-scannable kind %v", f.Name, k)
+		}
+	}
+
+	mgr := search.NewManager()
+	sess, err := mgr.StartSession("deftones", search.ModeGlobal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.AddResponse(search.PeerResponse{
+		Username: "alice",
+		Files: []search.ResponseFile{
+			{VirtPath: `Music\Deftones\Private Music\01 - mountain.flac`, Size: 1000, BitDepth: 16, SampleRate: 44100},
+			{VirtPath: `Music\Deftones\Private Music\02 - locked.flac`, Size: 1000, BitDepth: 16, SampleRate: 44100},
+			{VirtPath: `Music\Deftones\White Pony\01 - feiticeira.flac`, Size: 1000, BitDepth: 16, SampleRate: 44100},
+		},
+	})
+	if len(sess.Folders) != 2 {
+		t.Fatalf("Folders = %d, want 2 deduplicated folders", len(sess.Folders))
+	}
+
+	joined := sess.QueryResults(search.QueryParams{
+		Include: `Music\02`,
+	})
+	if joined.FilteredHits != 1 || joined.Items[0].Filename != "02 - locked.flac" {
+		t.Fatalf("expected cross-boundary dir\\file match, got %+v", joined.Items)
 	}
 }

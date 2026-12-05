@@ -10,12 +10,19 @@ import (
 )
 
 type listTransfersInput struct {
-	State string `query:"state" enum:",queued,transferring,paused,completed,errored"`
+	State   string `query:"state" enum:",queued,transferring,paused,completed,errored"`
+	User    string `query:"q"`
+	Grouped bool   `query:"grouped"`
+	Limit   int    `query:"limit" minimum:"0" maximum:"500"`
+	Offset  int    `query:"offset" minimum:"0" default:"0"`
 }
 
 type listTransfersOutput struct {
 	Body struct {
-		Items []transfers.Snapshot `json:"items"`
+		Items      []transfers.Snapshot          `json:"items"`
+		Total      int                           `json:"total"`
+		TotalUsers int                           `json:"total_users"`
+		Counts     transfers.TransferStateCounts `json:"counts"`
 	}
 }
 
@@ -45,6 +52,7 @@ type deleteDownloadInput struct {
 type clearTransfersInput struct {
 	Body struct {
 		States []string `json:"states,omitempty"`
+		User   string   `json:"user,omitempty"`
 	}
 }
 
@@ -132,14 +140,8 @@ func registerTransferRoutes(api huma.API, deps Dependencies) {
 		Path:        "/api/v1/downloads",
 		Summary:     "List downloads",
 		Tags:        []string{"Transfers"},
-	}, func(_ context.Context, in *listTransfersInput) (*listTransfersOutput, error) {
-		if deps.Transfers == nil {
-			return nil, mapErr(ErrUnavailable)
-		}
-		items := filterTransfersByState(deps.Transfers.ListDownloads(), in.State)
-		out := &listTransfersOutput{}
-		out.Body.Items = items
-		return out, nil
+	}, func(ctx context.Context, in *listTransfersInput) (*listTransfersOutput, error) {
+		return handleListTransfers(ctx, deps.Transfers, transfers.DirDownload, in)
 	})
 
 	huma.Register(api, huma.Operation{
@@ -244,7 +246,7 @@ func registerTransferRoutes(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, mapErr(err)
 		}
-		if err := deps.Transfers.ClearDownloads(ctx, states...); err != nil {
+		if err := deps.Transfers.ClearDownloadsFiltered(ctx, in.Body.User, states...); err != nil {
 			return nil, mapErr(err)
 		}
 		return okStatus(), nil
@@ -256,14 +258,8 @@ func registerTransferRoutes(api huma.API, deps Dependencies) {
 		Path:        "/api/v1/uploads",
 		Summary:     "List uploads",
 		Tags:        []string{"Transfers"},
-	}, func(_ context.Context, in *listTransfersInput) (*listTransfersOutput, error) {
-		if deps.Transfers == nil {
-			return nil, mapErr(ErrUnavailable)
-		}
-		items := filterTransfersByState(deps.Transfers.ListUploads(), in.State)
-		out := &listTransfersOutput{}
-		out.Body.Items = items
-		return out, nil
+	}, func(ctx context.Context, in *listTransfersInput) (*listTransfersOutput, error) {
+		return handleListTransfers(ctx, deps.Transfers, transfers.DirUpload, in)
 	})
 
 	huma.Register(api, huma.Operation{
@@ -344,7 +340,7 @@ func registerTransferRoutes(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, mapErr(err)
 		}
-		if err := deps.Transfers.ClearUploads(ctx, states...); err != nil {
+		if err := deps.Transfers.ClearUploadsFiltered(ctx, in.Body.User, states...); err != nil {
 			return nil, mapErr(err)
 		}
 		return okStatus(), nil
@@ -604,20 +600,53 @@ func registerPeerRoutes(api huma.API, deps Dependencies) {
 	})
 }
 
-func filterTransfersByState(items []transfers.Snapshot, state string) []transfers.Snapshot {
-	if state == "" {
-		if items == nil {
-			return []transfers.Snapshot{}
-		}
-		return items
+func handleListTransfers(
+	ctx context.Context,
+	mgr *transfers.Manager,
+	dir transfers.Direction,
+	in *listTransfersInput,
+) (*listTransfersOutput, error) {
+	if mgr == nil {
+		return nil, mapErr(ErrUnavailable)
 	}
-	out := make([]transfers.Snapshot, 0)
-	for _, it := range items {
-		if it.StateName == state {
-			out = append(out, it)
+	var statePtr *transfers.State
+	if in.State != "" {
+		states, err := parseTransferStates([]string{in.State})
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		if len(states) == 1 {
+			statePtr = &states[0]
 		}
 	}
-	return out
+	q := transfers.HistoryQuery{
+		State:     statePtr,
+		UserQuery: in.User,
+		Grouped:   in.Grouped,
+		Limit:     in.Limit,
+		Offset:    in.Offset,
+	}
+	var (
+		page transfers.HistoryPage
+		err  error
+	)
+	if dir == transfers.DirUpload {
+		page, err = mgr.QueryUploads(ctx, q)
+	} else {
+		page, err = mgr.QueryDownloads(ctx, q)
+	}
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	if page.Items == nil {
+		page.Items = []transfers.Snapshot{}
+	}
+	out := &listTransfersOutput{}
+	out.Body.Items = page.Items
+	out.Body.Total = page.Total
+	out.Body.TotalUsers = page.TotalUsers
+	out.Body.Counts = page.Counts
+	return out, nil
 }
 
 func parseTransferStates(names []string) ([]transfers.State, error) {

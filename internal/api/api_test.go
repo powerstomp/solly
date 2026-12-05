@@ -705,6 +705,31 @@ func TestRESTEndpointsAndOpenAPI(t *testing.T) {
 		t.Fatalf("pause download status = %d", resp.StatusCode)
 	}
 
+	// Enqueue a second download from another peer and verify user filtering + pagination.
+	resp = doJSON(t, http.MethodPost, srv.URL+"/api/v1/downloads", "", map[string]any{
+		"username":  "carol",
+		"virt_path": `music\song2.flac`,
+		"size":      1024,
+		"paused":    true,
+	})
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("enqueue carol download status = %d", resp.StatusCode)
+	}
+
+	resp = doJSON(t, http.MethodGet, srv.URL+"/api/v1/downloads?q=caro&grouped=false&limit=1&offset=0", "", nil)
+	var dlFiltered struct {
+		Items      []transfers.Snapshot          `json:"items"`
+		Total      int                           `json:"total"`
+		TotalUsers int                           `json:"total_users"`
+		Counts     transfers.TransferStateCounts `json:"counts"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&dlFiltered)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || dlFiltered.Total != 1 || dlFiltered.Counts.Paused != 1 || len(dlFiltered.Items) != 1 || dlFiltered.Items[0].Username != "carol" {
+		t.Fatalf("filtered paginated downloads unexpected: status=%d body=%+v", resp.StatusCode, dlFiltered)
+	}
+
 	// Chatroom + PM + FTS search.
 	resp = doJSON(t, http.MethodPost, srv.URL+"/api/v1/rooms/indie/messages", "", map[string]string{"body": "hello world"})
 	_ = resp.Body.Close()

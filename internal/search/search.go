@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -62,19 +63,38 @@ type Peer struct {
 	SlotAvailable bool
 }
 
-// Hit represents a single file returned by a peer for an outbound search.
+const (
+	hitFlagVBR     uint8 = 1 << 0
+	hitFlagPrivate uint8 = 1 << 1
+)
+
+type folderEntry struct {
+	PeerID   uint32
+	DirOff   uint32
+	DirLen   uint32
+	NextHash int32
+}
+
+// Hit represents a single compact, pointer-free file returned by a peer for an outbound search.
 type Hit struct {
-	PeerID     uint32
-	Dir        string
-	Filename   string
-	Ext        string
 	Size       uint64
+	FolderID   uint32
+	NameOff    uint32
 	Duration   uint32
 	Bitrate    uint32
 	SampleRate uint32
+	NameLen    uint16
+	ExtID      uint16
 	BitDepth   uint8
-	IsVBR      bool
-	IsPrivate  bool
+	Flags      uint8
+}
+
+func (h Hit) isVBR() bool {
+	return h.Flags&hitFlagVBR != 0
+}
+
+func (h Hit) isPrivate() bool {
+	return h.Flags&hitFlagPrivate != 0
 }
 
 // ResponseFile describes one file received in a peer's FileSearchResponse.
@@ -127,6 +147,12 @@ type Session struct {
 	LastHitAt  time.Time
 	Peers      []Peer
 	PeerByUser map[string]uint32
+	Folders    []folderEntry
+	folderHash map[uint64]int32
+	dirArena   []byte
+	nameArena  []byte
+	exts       []string
+	extByName  map[string]uint16
 	Hits       []Hit
 }
 
@@ -194,20 +220,46 @@ func (s *Session) addResponseAt(resp PeerResponse, now time.Time) int {
 	}
 
 	added := 0
+	var (
+		hasLastFolder bool
+		lastDir       string
+		lastFolderID  uint32
+	)
 	for _, f := range resp.Files {
 		dir, name, ext := splitVirtPath(f.VirtPath)
+		var folderID uint32
+		if hasLastFolder && dir == lastDir {
+			folderID = lastFolderID
+		} else {
+			folderID = s.internFolderLocked(peerID, dir)
+			hasLastFolder = true
+			lastDir = dir
+			lastFolderID = folderID
+		}
+
+		nameLen := min(len(name), math.MaxUint16)
+		nameOff := uint32(len(s.nameArena))
+		s.nameArena = append(s.nameArena, name[:nameLen]...)
+
+		var flags uint8
+		if f.IsVBR {
+			flags |= hitFlagVBR
+		}
+		if f.IsPrivate {
+			flags |= hitFlagPrivate
+		}
+
 		s.Hits = append(s.Hits, Hit{
-			PeerID:     peerID,
-			Dir:        dir,
-			Filename:   name,
-			Ext:        ext,
 			Size:       f.Size,
+			FolderID:   folderID,
+			NameOff:    nameOff,
 			Duration:   f.Duration,
 			Bitrate:    f.Bitrate,
 			SampleRate: f.SampleRate,
+			NameLen:    uint16(nameLen),
+			ExtID:      s.internExtLocked(ext),
 			BitDepth:   f.BitDepth,
-			IsVBR:      f.IsVBR,
-			IsPrivate:  f.IsPrivate,
+			Flags:      flags,
 		})
 		added++
 	}
@@ -247,6 +299,81 @@ func (s *Session) checkAndClearDirty(now time.Time, idleTimeout time.Duration) (
 		PeerCount: len(s.Peers),
 		Idle:      s.Idle,
 	}, true
+}
+
+func (s *Session) internFolderLocked(peerID uint32, dir string) uint32 {
+	if s.folderHash == nil {
+		s.folderHash = make(map[uint64]int32)
+	}
+	h := hashPeerDir(peerID, dir)
+	head, ok := s.folderHash[h]
+	if ok {
+		for cur := head; cur >= 0; cur = s.Folders[cur].NextHash {
+			rec := s.Folders[cur]
+			if rec.PeerID == peerID && bytesEqualString(s.dirArena[rec.DirOff:rec.DirOff+rec.DirLen], dir) {
+				return uint32(cur)
+			}
+		}
+	} else {
+		head = -1
+	}
+
+	dirOff := uint32(len(s.dirArena))
+	s.dirArena = append(s.dirArena, dir...)
+	fi := int32(len(s.Folders))
+	s.Folders = append(s.Folders, folderEntry{
+		PeerID:   peerID,
+		DirOff:   dirOff,
+		DirLen:   uint32(len(dir)),
+		NextHash: head,
+	})
+	s.folderHash[h] = fi
+	return uint32(fi)
+}
+
+func (s *Session) internExtLocked(ext string) uint16 {
+	if len(s.exts) == 0 {
+		s.exts = []string{""}
+	}
+	if ext == "" {
+		return 0
+	}
+	if s.extByName == nil {
+		s.extByName = make(map[string]uint16)
+	}
+	if id, ok := s.extByName[ext]; ok {
+		return id
+	}
+	if len(s.exts) >= math.MaxUint16 {
+		return 0
+	}
+	id := uint16(len(s.exts))
+	s.exts = append(s.exts, ext)
+	s.extByName[ext] = id
+	return id
+}
+
+func hashPeerDir(peerID uint32, dir string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for shift := uint(0); shift < 32; shift += 8 {
+		h ^= uint64(byte(peerID >> shift))
+		h *= prime64
+	}
+	h ^= 0
+	h *= prime64
+	for i := range len(dir) {
+		h ^= uint64(dir[i])
+		h *= prime64
+	}
+	return h
+}
+
+func bytesEqualString(b []byte, s string) bool {
+	return len(b) == len(s) && string(b) == s
 }
 
 func splitVirtPath(virtPath string) (dir, filename, ext string) {
