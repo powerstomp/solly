@@ -416,3 +416,160 @@ func TestEnsureWishlistSession(t *testing.T) {
 		t.Fatal("expected old wishlist token to be unregistered")
 	}
 }
+
+func TestOutboundQueryGroupedByUserAndFolder(t *testing.T) {
+	mgr := search.NewManager()
+	sess, err := mgr.StartSession("private music", search.ModeGlobal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sess.AddResponse(search.PeerResponse{
+		Username:      "bob",
+		Country:       "DE",
+		UploadSpeed:   100_000,
+		QueueLen:      2,
+		SlotAvailable: false,
+		Files: []search.ResponseFile{
+			{VirtPath: `Lossy\Album\02 - Track B.mp3`, Size: 5_000_000, Bitrate: 320},
+			{VirtPath: `Lossy\Album\01 - Track A.mp3`, Size: 4_000_000, Bitrate: 320},
+		},
+	})
+	sess.AddResponse(search.PeerResponse{
+		Username:      "alice",
+		Country:       "US",
+		UploadSpeed:   500_000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Music\Artist\02 - Second.flac`, Size: 25_000_000, BitDepth: 24, SampleRate: 48000},
+			{VirtPath: `Music\Artist\01 - First.flac`, Size: 20_000_000, BitDepth: 24, SampleRate: 48000},
+			{VirtPath: `Music\Bonus\cover.flac`, Size: 15_000_000, BitDepth: 16, SampleRate: 44100},
+		},
+	})
+
+	grouped := sess.QueryGroupedResults(search.QueryParams{
+		Sort:  search.SortQuality,
+		Dir:   search.OrderDesc,
+		Limit: 10,
+	})
+	if grouped.TotalHits != 5 || grouped.TotalUsers != 2 || grouped.TotalFolders != 3 {
+		t.Fatalf("unexpected totals: %+v", grouped)
+	}
+	if len(grouped.Users) != 2 || grouped.Users[0].Username != "alice" || grouped.Users[1].Username != "bob" {
+		t.Fatalf("unexpected user order: %+v", grouped.Users)
+	}
+	alice := grouped.Users[0]
+	if alice.FolderCount != 2 || alice.FileCount != 3 || alice.TotalSize != 60_000_000 {
+		t.Fatalf("unexpected alice summary: %+v", alice)
+	}
+	// Best folder (24-bit) comes first, with tracks sorted alphabetically.
+	if alice.Folders[0].Dir != `Music\Artist` || len(alice.Folders[0].Files) != 2 {
+		t.Fatalf("unexpected alice top folder: %+v", alice.Folders[0])
+	}
+	if alice.Folders[0].Files[0].Filename != "01 - First.flac" {
+		t.Fatalf("files not sorted by filename: %+v", alice.Folders[0].Files)
+	}
+
+	// Verify pagination slices complete users cleanly without splitting folders.
+	page2 := sess.QueryGroupedResults(search.QueryParams{
+		Sort:   search.SortQuality,
+		Dir:    search.OrderDesc,
+		Offset: 1,
+		Limit:  1,
+	})
+	if len(page2.Users) != 1 || page2.Users[0].Username != "bob" || page2.Users[0].FileCount != 2 {
+		t.Fatalf("unexpected page2: %+v", page2)
+	}
+}
+
+func BenchmarkQueryResults130k(b *testing.B) {
+	mgr := search.NewManager()
+	sess, err := mgr.StartSession("private music", search.ModeGlobal)
+	if err != nil {
+		b.Fatal(err)
+	}
+	const peersCount = 2000
+	for p := range peersCount {
+		files := make([]search.ResponseFile, 65)
+		for f := range files {
+			files[f] = search.ResponseFile{
+				VirtPath:   fmt.Sprintf(`Music\Deftones - private music (2025)\track-%02d.flac`, f+1),
+				Size:       uint64(20_000_000 + f),
+				BitDepth:   16,
+				SampleRate: 44100,
+			}
+		}
+		sess.AddResponse(search.PeerResponse{
+			Username:      fmt.Sprintf("peer-%04d", p),
+			Country:       "US",
+			UploadSpeed:   uint32(100_000 + p*100),
+			SlotAvailable: p%2 == 0,
+			Files:         files,
+		})
+	}
+
+	b.ResetTimer()
+	b.Run("FlatTop100Quality", func(b *testing.B) {
+		for b.Loop() {
+			res := sess.QueryResults(search.QueryParams{
+				Sort:  search.SortQuality,
+				Dir:   search.OrderDesc,
+				Limit: 100,
+			})
+			if len(res.Items) != 100 {
+				b.Fatalf("len=%d", len(res.Items))
+			}
+		}
+	})
+	b.Run("GroupedTop30Quality", func(b *testing.B) {
+		for b.Loop() {
+			res := sess.QueryGroupedResults(search.QueryParams{
+				Sort:  search.SortQuality,
+				Dir:   search.OrderDesc,
+				Limit: 30,
+			})
+			if len(res.Users) != 30 {
+				b.Fatalf("len=%d", len(res.Users))
+			}
+		}
+	})
+}
+
+func BenchmarkQueryGrouped40kFolders(b *testing.B) {
+	mgr := search.NewManager()
+	sess, err := mgr.StartSession("private music", search.ModeGlobal)
+	if err != nil {
+		b.Fatal(err)
+	}
+	const peersCount = 4700
+	for p := range peersCount {
+		files := make([]search.ResponseFile, 28)
+		for f := range files {
+			files[f] = search.ResponseFile{
+				VirtPath:   fmt.Sprintf(`Music\Folder-%02d\track-%02d.flac`, f%9, f+1),
+				Size:       uint64(20_000_000 + f),
+				BitDepth:   16,
+				SampleRate: 44100,
+			}
+		}
+		sess.AddResponse(search.PeerResponse{
+			Username:      fmt.Sprintf("peer-%04d", p),
+			Country:       "US",
+			UploadSpeed:   uint32(100_000 + p*100),
+			SlotAvailable: p%2 == 0,
+			Files:         files,
+		})
+	}
+
+	b.ResetTimer()
+	for b.Loop() {
+		res := sess.QueryGroupedResults(search.QueryParams{
+			Sort:  search.SortQuality,
+			Dir:   search.OrderDesc,
+			Limit: 30,
+		})
+		if len(res.Users) != 30 || res.TotalFolders < 40000 {
+			b.Fatalf("unexpected res: users=%d folders=%d", len(res.Users), res.TotalFolders)
+		}
+	}
+}

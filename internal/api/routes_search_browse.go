@@ -45,6 +45,24 @@ type searchResultsOutput struct {
 	Body SearchResultsPage
 }
 
+type searchGroupedResultsInput struct {
+	ID            string `path:"id" minLength:"1"`
+	Offset        int    `query:"offset" minimum:"0" default:"0"`
+	Limit         int    `query:"limit" minimum:"1" maximum:"200" default:"30"`
+	Sort          string `query:"sort" enum:",size,bitrate,quality,duration,filename,dir,ext,username,user,country,speed,queue" default:""`
+	Dir           string `query:"dir" enum:",asc,desc" default:"desc"`
+	Ext           string `query:"ext"`
+	Query         string `query:"q"`
+	MinBitrate    uint32 `query:"min_bitrate"`
+	MinSize       uint64 `query:"min_size"`
+	MaxSize       uint64 `query:"max_size"`
+	SlotAvailable string `query:"slot_available" enum:",true,false"`
+}
+
+type searchGroupedResultsOutput struct {
+	Body SearchGroupedResultsPage
+}
+
 type listWishlistsOutput struct {
 	Body struct {
 		Items []WishlistDTO `json:"items"`
@@ -215,6 +233,46 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 			page.Items = []SearchHitDTO{}
 		}
 		return &searchResultsOutput{Body: page}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "list-search-grouped-results",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/searches/{id}/groups",
+		Summary:     "Get paginated search results grouped by user and folder",
+		Tags:        []string{"Search"},
+	}, func(ctx context.Context, in *searchGroupedResultsInput) (*searchGroupedResultsOutput, error) {
+		if deps.Search == nil {
+			return nil, mapErr(ErrUnavailable)
+		}
+		var slotPtr *bool
+		switch in.SlotAvailable {
+		case "true":
+			v := true
+			slotPtr = &v
+		case "false":
+			v := false
+			slotPtr = &v
+		}
+		page, err := deps.Search.GroupedResults(ctx, in.ID, SearchResultsQuery{
+			Offset:        in.Offset,
+			Limit:         in.Limit,
+			Sort:          in.Sort,
+			Dir:           in.Dir,
+			Ext:           in.Ext,
+			Query:         in.Query,
+			MinBitrate:    in.MinBitrate,
+			MinSize:       in.MinSize,
+			MaxSize:       in.MaxSize,
+			SlotAvailable: slotPtr,
+		})
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		if page.Users == nil {
+			page.Users = []SearchUserGroupDTO{}
+		}
+		return &searchGroupedResultsOutput{Body: page}, nil
 	})
 
 	huma.Register(api, huma.Operation{

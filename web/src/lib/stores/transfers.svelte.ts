@@ -72,6 +72,44 @@ class TransfersStore {
     }
   }
 
+  async enqueueBatch(reqs: EnqueueDownloadInputBody[], label?: string): Promise<number> {
+    if (reqs.length === 0) return 0;
+    const results = await Promise.allSettled(reqs.map((body) => unwrap(enqueueDownload({ body }))));
+    const queued = results.filter((r) => r.status === 'fulfilled').length;
+    const failed = results.length - queued;
+    await this.refresh();
+    if (queued > 0) {
+      const target = label ? ` from ${label}` : '';
+      toasts.success(`Queued ${queued} file${queued === 1 ? '' : 's'}${target}`);
+    }
+    if (failed > 0) {
+      toasts.error(`Failed to queue ${failed} file${failed === 1 ? '' : 's'}`);
+    }
+    return queued;
+  }
+
+  private async runTransferOp(
+    direction: 'download' | 'upload',
+    id: string,
+    op: 'pause' | 'resume' | 'retry' | 'remove',
+    deleteIncomplete: boolean,
+  ): Promise<void> {
+    if (direction === 'download') {
+      if (op === 'pause') await unwrap(pauseDownload({ path: { id } }));
+      else if (op === 'resume') await unwrap(resumeDownload({ path: { id } }));
+      else if (op === 'retry') await unwrap(retryDownload({ path: { id } }));
+      else
+        await unwrap(
+          removeDownload({ path: { id }, query: { delete_incomplete: deleteIncomplete } }),
+        );
+    } else {
+      if (op === 'pause') await unwrap(pauseUpload({ path: { id } }));
+      else if (op === 'resume') await unwrap(resumeUpload({ path: { id } }));
+      else if (op === 'retry') await unwrap(retryUpload({ path: { id } }));
+      else await unwrap(removeUpload({ path: { id } }));
+    }
+  }
+
   async action(
     direction: 'download' | 'upload',
     id: string,
@@ -79,23 +117,27 @@ class TransfersStore {
     deleteIncomplete = false,
   ): Promise<void> {
     try {
-      if (direction === 'download') {
-        if (op === 'pause') await unwrap(pauseDownload({ path: { id } }));
-        else if (op === 'resume') await unwrap(resumeDownload({ path: { id } }));
-        else if (op === 'retry') await unwrap(retryDownload({ path: { id } }));
-        else
-          await unwrap(
-            removeDownload({ path: { id }, query: { delete_incomplete: deleteIncomplete } }),
-          );
-      } else {
-        if (op === 'pause') await unwrap(pauseUpload({ path: { id } }));
-        else if (op === 'resume') await unwrap(resumeUpload({ path: { id } }));
-        else if (op === 'retry') await unwrap(retryUpload({ path: { id } }));
-        else await unwrap(removeUpload({ path: { id } }));
-      }
+      await this.runTransferOp(direction, id, op, deleteIncomplete);
       await this.refresh();
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : `Transfer ${op} failed`);
+    }
+  }
+
+  async batchAction(
+    direction: 'download' | 'upload',
+    ids: string[],
+    op: 'pause' | 'resume' | 'retry' | 'remove',
+    deleteIncomplete = false,
+  ): Promise<void> {
+    if (ids.length === 0) return;
+    const results = await Promise.allSettled(
+      ids.map((id) => this.runTransferOp(direction, id, op, deleteIncomplete)),
+    );
+    await this.refresh();
+    const failed = results.filter((r) => r.status === 'rejected').length;
+    if (failed > 0) {
+      toasts.error(`${failed} transfer ${op} action(s) failed`);
     }
   }
 

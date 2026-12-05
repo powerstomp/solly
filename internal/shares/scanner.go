@@ -6,8 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/RoaringBitmap/roaring/v2"
 )
@@ -133,6 +136,13 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 		folders:     make(map[string]folderRecord),
 	}
 
+	type pendingMeta struct {
+		fileID   uint32
+		realPath string
+		mtimeNs  int64
+		size     uint64
+	}
+	var pendingParse []pendingMeta
 	var dirtyCache []CachedMetadata
 	tokBuf := make([]string, 0, 32)
 
@@ -296,28 +306,23 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 				mtimeNs := pf.info.ModTime().UnixNano()
 
 				meta, hit := s.lookupCache(ctx, preloaded, pf.realPath, mtimeNs, size)
-				if !hit && s.parser != nil && size > 0 {
-					parsed, parseErr := s.parser.ParseAudio(pf.realPath)
-					if parseErr == nil {
-						meta = parsed
-					}
-					if s.cache != nil {
+				fileID := uint32(len(cat.Files))
+				if !hit {
+					if s.parser != nil && size > 0 {
+						pendingParse = append(pendingParse, pendingMeta{
+							fileID:   fileID,
+							realPath: pf.realPath,
+							mtimeNs:  mtimeNs,
+							size:     size,
+						})
+					} else if s.cache != nil {
 						dirtyCache = append(dirtyCache, CachedMetadata{
-							RealPath:  pf.realPath,
-							MtimeNs:   mtimeNs,
-							Size:      size,
-							AudioMeta: meta,
+							RealPath: pf.realPath,
+							MtimeNs:  mtimeNs,
+							Size:     size,
 						})
 					}
-				} else if !hit && s.cache != nil {
-					dirtyCache = append(dirtyCache, CachedMetadata{
-						RealPath: pf.realPath,
-						MtimeNs:  mtimeNs,
-						Size:     size,
-					})
 				}
-
-				fileID := uint32(len(cat.Files))
 				entry := FileEntry{
 					VirtPath:   pf.virtPath,
 					Size:       size,
@@ -370,6 +375,62 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 			} else {
 				cat.numPublicFolders++
 				cat.numPublicFiles += count
+			}
+		}
+	}
+
+	if len(pendingParse) > 0 && s.parser != nil {
+		parsedMetas := make([]AudioMeta, len(pendingParse))
+		workers := min(max(1, runtime.GOMAXPROCS(0)), len(pendingParse), 8)
+		if workers == 1 {
+			for i, p := range pendingParse {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if meta, err := s.parser.ParseAudio(p.realPath); err == nil {
+					parsedMetas[i] = meta
+				}
+			}
+		} else {
+			var nextIdx atomic.Int64
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Go(func() {
+					for {
+						if ctx.Err() != nil {
+							return
+						}
+						idx := int(nextIdx.Add(1) - 1)
+						if idx >= len(pendingParse) {
+							return
+						}
+						if meta, err := s.parser.ParseAudio(pendingParse[idx].realPath); err == nil {
+							parsedMetas[idx] = meta
+						}
+					}
+				})
+			}
+			wg.Wait()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+
+		for i, p := range pendingParse {
+			meta := parsedMetas[i]
+			e := &cat.Files[p.fileID]
+			e.Duration = meta.Duration
+			e.Bitrate = meta.Bitrate
+			e.SampleRate = meta.SampleRate
+			e.BitDepth = meta.BitDepth
+			e.Flags = meta.Flags
+			if s.cache != nil {
+				dirtyCache = append(dirtyCache, CachedMetadata{
+					RealPath:  p.realPath,
+					MtimeNs:   p.mtimeNs,
+					Size:      p.size,
+					AudioMeta: meta,
+				})
 			}
 		}
 	}

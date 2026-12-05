@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { LogOut, MessageSquare, Plus, Search, Send } from '@lucide/svelte';
   import { unwrap } from '$lib/api/client';
   import {
@@ -12,6 +13,11 @@
     sendPm,
   } from '$lib/api/generated/sdk.gen';
   import type { ChatMessageDto, RoomInfo } from '$lib/api/generated/types.gen';
+  import {
+    appendLiveMessage,
+    prependOlderPage,
+    toChronologicalPage,
+  } from '$lib/stores/chatHelpers';
   import { router } from '$lib/stores/router.svelte';
   import { sse } from '$lib/stores/sse.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
@@ -26,6 +32,7 @@
   let messages = $state<ChatMessageDto[]>([]);
   let loadingMsgs = $state(false);
   let hasMore = $state(false);
+  let msgLogEl = $state<HTMLDivElement | null>(null);
 
   let joinInput = $state('');
   let pmInput = $state('');
@@ -58,6 +65,18 @@
     }
   }
 
+  function isNearBottom(): boolean {
+    if (!msgLogEl) return true;
+    return msgLogEl.scrollHeight - msgLogEl.scrollTop - msgLogEl.clientHeight < 80;
+  }
+
+  async function scrollToBottom(): Promise<void> {
+    await tick();
+    if (msgLogEl) {
+      msgLogEl.scrollTop = msgLogEl.scrollHeight;
+    }
+  }
+
   async function openChannel(ch: ChannelRef): Promise<void> {
     active = ch;
     messages = [];
@@ -69,39 +88,50 @@
         ch.kind === 'room'
           ? await unwrap(listRoomMessages({ path: { room: ch.name }, query: { limit: 50 } }))
           : await unwrap(listPms({ path: { username: ch.name }, query: { limit: 50 } }));
+      if (active?.kind !== ch.kind || active?.name !== ch.name) return;
       const items = res.items ?? [];
-      messages = items;
+      messages = toChronologicalPage(items);
       hasMore = items.length >= 50;
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to load messages');
     } finally {
-      loadingMsgs = false;
+      if (active?.kind === ch.kind && active?.name === ch.name) {
+        loadingMsgs = false;
+        void scrollToBottom();
+      }
     }
   }
 
   async function loadOlder(): Promise<void> {
-    if (!active || messages.length === 0) return;
+    const target = active;
+    if (!target || messages.length === 0) return;
     const oldestId = messages[0]?.id ?? 0;
     if (!oldestId) return;
+    const prevHeight = msgLogEl?.scrollHeight ?? 0;
+    const prevTop = msgLogEl?.scrollTop ?? 0;
     try {
       const res =
-        active.kind === 'room'
+        target.kind === 'room'
           ? await unwrap(
               listRoomMessages({
-                path: { room: active.name },
+                path: { room: target.name },
                 query: { before_id: oldestId, limit: 50 },
               }),
             )
           : await unwrap(
               listPms({
-                path: { username: active.name },
+                path: { username: target.name },
                 query: { before_id: oldestId, limit: 50 },
               }),
             );
+      if (active?.kind !== target.kind || active?.name !== target.name) return;
       const older = res.items ?? [];
       hasMore = older.length >= 50;
-      const seen = new Set(messages.map((m) => m.id));
-      messages = [...older.filter((m) => !seen.has(m.id)), ...messages];
+      messages = prependOlderPage(messages, older);
+      await tick();
+      if (msgLogEl) {
+        msgLogEl.scrollTop = prevTop + (msgLogEl.scrollHeight - prevHeight);
+      }
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to load older messages');
     }
@@ -112,20 +142,17 @@
 
     const offRoom = sse.on('chat.message', (ev) => {
       if (active?.kind === 'room' && active.name === ev.room) {
-        if (!messages.some((m) => m.id === ev.id)) {
-          messages = [
-            ...messages,
-            {
-              id: ev.id,
-              kind: 'room',
-              channel: ev.room,
-              sender: ev.sender,
-              body: ev.body,
-              is_outgoing: ev.is_outgoing,
-              timestamp: new Date(ev.timestamp * 1000).toISOString(),
-            },
-          ];
-        }
+        const stick = isNearBottom();
+        messages = appendLiveMessage(messages, {
+          id: ev.id,
+          kind: 'room',
+          channel: ev.room,
+          sender: ev.sender,
+          body: ev.body,
+          is_outgoing: ev.is_outgoing,
+          timestamp: new Date(ev.timestamp * 1000).toISOString(),
+        });
+        if (stick) void scrollToBottom();
       }
     });
 
@@ -134,20 +161,17 @@
         pmPeers = [ev.peer, ...pmPeers];
       }
       if (active?.kind === 'pm' && active.name === ev.peer) {
-        if (!messages.some((m) => m.id === ev.id)) {
-          messages = [
-            ...messages,
-            {
-              id: ev.id,
-              kind: 'pm',
-              channel: ev.peer,
-              sender: ev.sender,
-              body: ev.body,
-              is_outgoing: ev.is_outgoing,
-              timestamp: new Date(ev.timestamp * 1000).toISOString(),
-            },
-          ];
-        }
+        const stick = isNearBottom();
+        messages = appendLiveMessage(messages, {
+          id: ev.id,
+          kind: 'pm',
+          channel: ev.peer,
+          sender: ev.sender,
+          body: ev.body,
+          is_outgoing: ev.is_outgoing,
+          timestamp: new Date(ev.timestamp * 1000).toISOString(),
+        });
+        if (stick) void scrollToBottom();
       }
     });
 
@@ -206,9 +230,8 @@
           ? await unwrap(sayRoom({ path: { room: active.name }, body: { body } }))
           : await unwrap(sendPm({ path: { username: active.name }, body: { body } }));
       composer = '';
-      if (!messages.some((m) => m.id === msg.id)) {
-        messages = [...messages, msg];
-      }
+      messages = appendLiveMessage(messages, msg);
+      void scrollToBottom();
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to send message');
     } finally {
@@ -362,7 +385,7 @@
       </div>
     {/if}
 
-    <div class="msg-log">
+    <div class="msg-log" bind:this={msgLogEl}>
       {#if hasMore}
         <button type="button" class="btn btn-sm load-older" onclick={loadOlder}>
           Load older messages

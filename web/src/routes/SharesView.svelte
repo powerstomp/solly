@@ -55,7 +55,7 @@
     <button
       type="button"
       class="btn btn-sm"
-      disabled={triggerBusy}
+      disabled={triggerBusy || summary.scanning}
       onclick={() => triggerRescan(false)}
     >
       <RefreshCw size={13} />
@@ -64,7 +64,7 @@
     <button
       type="button"
       class="btn btn-sm btn-primary"
-      disabled={triggerBusy}
+      disabled={triggerBusy || summary.scanning}
       onclick={() => triggerRescan(true)}
     >
       Force Rescan

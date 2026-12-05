@@ -396,11 +396,7 @@ func (s searchService) StopSearch(_ context.Context, id string) error {
 	return nil
 }
 
-func (s searchService) Results(_ context.Context, id string, q api.SearchResultsQuery) (api.SearchResultsPage, error) {
-	sess, ok := s.d.searchMgr.Get(id)
-	if !ok {
-		return api.SearchResultsPage{}, api.ErrNotFound
-	}
+func toSearchQueryParams(q api.SearchResultsQuery) search.QueryParams {
 	var exts []string
 	if q.Ext != "" {
 		exts = strings.Split(q.Ext, ",")
@@ -409,7 +405,7 @@ func (s searchService) Results(_ context.Context, id string, q api.SearchResults
 	if q.Sort == "username" {
 		sortField = search.SortUser
 	}
-	res := sess.QueryResults(search.QueryParams{
+	return search.QueryParams{
 		Offset:     q.Offset,
 		Limit:      q.Limit,
 		Sort:       sortField,
@@ -420,31 +416,43 @@ func (s searchService) Results(_ context.Context, id string, q api.SearchResults
 		MinSize:    q.MinSize,
 		MaxSize:    q.MaxSize,
 		SlotOnly:   q.SlotAvailable != nil && *q.SlotAvailable,
-	})
+	}
+}
+
+func toSearchHitDTO(it search.ResultItem) api.SearchHitDTO {
+	virtPath := it.Filename
+	if it.Dir != "" {
+		virtPath = it.Dir + `\` + it.Filename
+	}
+	return api.SearchHitDTO{
+		Username:      it.Username,
+		Country:       it.Country,
+		UploadSpeed:   it.UploadSpeed,
+		QueueLen:      it.QueueLen,
+		SlotAvailable: it.SlotAvailable,
+		VirtPath:      virtPath,
+		Dir:           it.Dir,
+		Filename:      it.Filename,
+		Ext:           it.Ext,
+		Size:          it.Size,
+		Duration:      it.Duration,
+		Bitrate:       it.Bitrate,
+		SampleRate:    it.SampleRate,
+		BitDepth:      it.BitDepth,
+		IsVBR:         it.IsVBR,
+		IsPrivate:     it.IsPrivate,
+	}
+}
+
+func (s searchService) Results(_ context.Context, id string, q api.SearchResultsQuery) (api.SearchResultsPage, error) {
+	sess, ok := s.d.searchMgr.Get(id)
+	if !ok {
+		return api.SearchResultsPage{}, api.ErrNotFound
+	}
+	res := sess.QueryResults(toSearchQueryParams(q))
 	items := make([]api.SearchHitDTO, len(res.Items))
 	for i, it := range res.Items {
-		virtPath := it.Filename
-		if it.Dir != "" {
-			virtPath = it.Dir + `\` + it.Filename
-		}
-		items[i] = api.SearchHitDTO{
-			Username:      it.Username,
-			Country:       it.Country,
-			UploadSpeed:   it.UploadSpeed,
-			QueueLen:      it.QueueLen,
-			SlotAvailable: it.SlotAvailable,
-			VirtPath:      virtPath,
-			Dir:           it.Dir,
-			Filename:      it.Filename,
-			Ext:           it.Ext,
-			Size:          it.Size,
-			Duration:      it.Duration,
-			Bitrate:       it.Bitrate,
-			SampleRate:    it.SampleRate,
-			BitDepth:      it.BitDepth,
-			IsVBR:         it.IsVBR,
-			IsPrivate:     it.IsPrivate,
-		}
+		items[i] = toSearchHitDTO(it)
 	}
 	return api.SearchResultsPage{
 		SearchID: res.SessionID,
@@ -453,6 +461,62 @@ func (s searchService) Results(_ context.Context, id string, q api.SearchResults
 		Offset:   res.Offset,
 		Limit:    res.Limit,
 		Items:    items,
+	}, nil
+}
+
+func (s searchService) GroupedResults(_ context.Context, id string, q api.SearchResultsQuery) (api.SearchGroupedResultsPage, error) {
+	sess, ok := s.d.searchMgr.Get(id)
+	if !ok {
+		return api.SearchGroupedResultsPage{}, api.ErrNotFound
+	}
+	res := sess.QueryGroupedResults(toSearchQueryParams(q))
+	users := make([]api.SearchUserGroupDTO, len(res.Users))
+	for i, ug := range res.Users {
+		folders := make([]api.SearchFolderGroupDTO, len(ug.Folders))
+		for j, fg := range ug.Folders {
+			files := make([]api.SearchHitDTO, len(fg.Files))
+			for k, f := range fg.Files {
+				files[k] = toSearchHitDTO(f)
+			}
+			folders[j] = api.SearchFolderGroupDTO{
+				Dir:        fg.Dir,
+				FileCount:  fg.FileCount,
+				TotalSize:  fg.TotalSize,
+				Ext:        fg.Ext,
+				Bitrate:    fg.Bitrate,
+				SampleRate: fg.SampleRate,
+				BitDepth:   fg.BitDepth,
+				IsVBR:      fg.IsVBR,
+				IsPrivate:  fg.IsPrivate,
+				Files:      files,
+			}
+		}
+		users[i] = api.SearchUserGroupDTO{
+			Username:      ug.Username,
+			Country:       ug.Country,
+			UploadSpeed:   ug.UploadSpeed,
+			QueueLen:      ug.QueueLen,
+			SlotAvailable: ug.SlotAvailable,
+			FolderCount:   ug.FolderCount,
+			FileCount:     ug.FileCount,
+			TotalSize:     ug.TotalSize,
+			Ext:           ug.Ext,
+			Bitrate:       ug.Bitrate,
+			SampleRate:    ug.SampleRate,
+			BitDepth:      ug.BitDepth,
+			IsVBR:         ug.IsVBR,
+			Folders:       folders,
+		}
+	}
+	return api.SearchGroupedResultsPage{
+		SearchID:     res.SessionID,
+		Revision:     res.Revision,
+		TotalHits:    res.TotalHits,
+		TotalUsers:   res.TotalUsers,
+		TotalFolders: res.TotalFolders,
+		Offset:       res.Offset,
+		Limit:        res.Limit,
+		Users:        users,
 	}, nil
 }
 

@@ -371,6 +371,50 @@ type SearchResultsPage struct {
 	Items    []SearchHitDTO `json:"items"`
 }
 
+// SearchFolderGroupDTO represents one directory from a peer in grouped search results.
+type SearchFolderGroupDTO struct {
+	Dir        string         `json:"dir"`
+	FileCount  int            `json:"file_count"`
+	TotalSize  uint64         `json:"total_size"`
+	Ext        string         `json:"ext"`
+	Bitrate    uint32         `json:"bitrate"`
+	SampleRate uint32         `json:"sample_rate"`
+	BitDepth   uint8          `json:"bit_depth"`
+	IsVBR      bool           `json:"is_vbr"`
+	IsPrivate  bool           `json:"is_private"`
+	Files      []SearchHitDTO `json:"files"`
+}
+
+// SearchUserGroupDTO aggregates all matching folders and files for a responding peer.
+type SearchUserGroupDTO struct {
+	Username      string                 `json:"username"`
+	Country       string                 `json:"country,omitempty"`
+	UploadSpeed   uint32                 `json:"upload_speed"`
+	QueueLen      uint32                 `json:"queue_len"`
+	SlotAvailable bool                   `json:"slot_available"`
+	FolderCount   int                    `json:"folder_count"`
+	FileCount     int                    `json:"file_count"`
+	TotalSize     uint64                 `json:"total_size"`
+	Ext           string                 `json:"ext"`
+	Bitrate       uint32                 `json:"bitrate"`
+	SampleRate    uint32                 `json:"sample_rate"`
+	BitDepth      uint8                  `json:"bit_depth"`
+	IsVBR         bool                   `json:"is_vbr"`
+	Folders       []SearchFolderGroupDTO `json:"folders"`
+}
+
+// SearchGroupedResultsPage contains search hits grouped by user and folder.
+type SearchGroupedResultsPage struct {
+	SearchID     string               `json:"search_id"`
+	Revision     uint64               `json:"revision"`
+	TotalHits    int                  `json:"total_hits"`
+	TotalUsers   int                  `json:"total_users"`
+	TotalFolders int                  `json:"total_folders"`
+	Offset       int                  `json:"offset"`
+	Limit        int                  `json:"limit"`
+	Users        []SearchUserGroupDTO `json:"users"`
+}
+
 // WishlistDTO represents a saved wishlist query.
 type WishlistDTO struct {
 	ID         string    `json:"id"`
@@ -517,6 +561,7 @@ type SearchService interface {
 	StartSearch(ctx context.Context, req StartSearchRequest) (SearchSessionDTO, error)
 	StopSearch(ctx context.Context, id string) error
 	Results(ctx context.Context, id string, q SearchResultsQuery) (SearchResultsPage, error)
+	GroupedResults(ctx context.Context, id string, q SearchResultsQuery) (SearchGroupedResultsPage, error)
 
 	ListWishlists(ctx context.Context) ([]WishlistDTO, error)
 	UpsertWishlist(ctx context.Context, req CreateWishlistRequest) (WishlistDTO, error)

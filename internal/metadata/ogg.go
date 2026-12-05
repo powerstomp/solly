@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -10,11 +11,16 @@ import (
 const (
 	oggPageHeaderSize  = 27
 	maxOggHeaderPacket = 256
+	oggTailThreshold   = 256 * 1024
+	oggTailWindow      = 128 * 1024
 )
 
 func parseOgg(r io.ReadSeeker, fileSize int64) (rawInfo, error) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var off int64
+
 	var hdr [oggPageHeaderSize]byte
-	n, err := readExact(r, hdr[:])
+	n, err := readExactBuf(br, hdr[:], &off)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return rawInfo{}, err
 	}
@@ -37,6 +43,8 @@ func parseOgg(r io.ReadSeeker, fileSize int64) (rawInfo, error) {
 		finalGranule       int64
 		lastGranule        int64
 		audioSize          int64
+		audioStartOffset   int64
+		audioStartRecorded bool
 		segBuf             [255]byte
 	)
 
@@ -47,7 +55,7 @@ func parseOgg(r io.ReadSeeker, fileSize int64) (rawInfo, error) {
 		serial := binary.LittleEndian.Uint32(hdr[14:18])
 		segments := int(hdr[26])
 
-		segN, segErr := readExact(r, segBuf[:segments])
+		segN, segErr := readExactBuf(br, segBuf[:segments], &off)
 		if segErr != nil && !errors.Is(segErr, io.EOF) {
 			return rawInfo{}, segErr
 		}
@@ -75,7 +83,7 @@ func parseOgg(r io.ReadSeeker, fileSize int64) (rawInfo, error) {
 			if audioSizeMatch {
 				audioSize += pagePayload
 			}
-			if err := skipBytes(r, pagePayload); err != nil {
+			if err := skipBytesBuf(br, pagePayload, &off); err != nil {
 				return rawInfo{}, err
 			}
 		} else {
@@ -90,7 +98,7 @@ func parseOgg(r io.ReadSeeker, fileSize int64) (rawInfo, error) {
 				}
 				if seg < 255 {
 					var rerr error
-					pkt, rerr = appendCappedPacket(r, pkt, readSize, maxOggHeaderPacket)
+					pkt, rerr = appendCappedPacketBuf(br, pkt, readSize, maxOggHeaderPacket, &off)
 					if rerr != nil {
 						return rawInfo{}, rerr
 					}
@@ -99,12 +107,12 @@ func parseOgg(r io.ReadSeeker, fileSize int64) (rawInfo, error) {
 					switch {
 					case bytes.HasPrefix(pkt, []byte("\x01vorbis")) && len(pkt) >= 24:
 						sr := int32(binary.LittleEndian.Uint32(pkt[12:16]))
-						br := int32(binary.LittleEndian.Uint32(pkt[20:24]))
+						brRate := int32(binary.LittleEndian.Uint32(pkt[20:24]))
 						if sr > 0 {
 							raw.sampleRate = uint32(sr)
 						}
-						if br > 0 {
-							raw.bitrate = float64(br) / 1000
+						if brRate > 0 {
+							raw.bitrate = float64(brRate) / 1000
 						}
 						raw.isLossless = false
 						granuleSerial = serial
@@ -137,12 +145,12 @@ func parseOgg(r io.ReadSeeker, fileSize int64) (rawInfo, error) {
 						delete(packets, serial)
 					case bytes.HasPrefix(pkt, []byte("Speex   ")) && len(pkt) >= 56:
 						sr := int32(binary.LittleEndian.Uint32(pkt[36:40]))
-						br := int32(binary.LittleEndian.Uint32(pkt[52:56]))
+						brRate := int32(binary.LittleEndian.Uint32(pkt[52:56]))
 						if sr > 0 {
 							raw.sampleRate = uint32(sr)
 						}
-						if br > 0 {
-							raw.bitrate = float64(br) / 1000
+						if brRate > 0 {
+							raw.bitrate = float64(brRate) / 1000
 						}
 						raw.isLossless = false
 						granuleSerial = serial
@@ -156,7 +164,7 @@ func parseOgg(r io.ReadSeeker, fileSize int64) (rawInfo, error) {
 
 			if readSize > 0 {
 				var rerr error
-				pkt, rerr = appendCappedPacket(r, pkt, readSize, maxOggHeaderPacket)
+				pkt, rerr = appendCappedPacketBuf(br, pkt, readSize, maxOggHeaderPacket, &off)
 				if rerr != nil {
 					return rawInfo{}, rerr
 				}
@@ -167,7 +175,26 @@ func parseOgg(r io.ReadSeeker, fileSize int64) (rawInfo, error) {
 			}
 		}
 
-		n, err = readExact(r, hdr[:])
+		if isOggFLAC {
+			break
+		}
+
+		if !audioStartRecorded && hasGranuleSerial && headersDone[granuleSerial] {
+			audioStartOffset = off
+			audioStartRecorded = true
+			if fileSize > oggTailThreshold && fileSize-audioStartOffset > oggTailWindow {
+				if parseOggTail(r, fileSize, audioStartOffset, granuleSerial, hasAudioSizeSerial, &lastGranule, &finalGranule, &sawEOS, &audioSize) {
+					break
+				}
+				// Tail scan missed a valid trailing page; rewind buffered reader cleanly to continue scanning.
+				if _, serr := r.Seek(off, io.SeekStart); serr != nil {
+					return rawInfo{}, serr
+				}
+				br.Reset(r)
+			}
+		}
+
+		n, err = readExactBuf(br, hdr[:], &off)
 		if err != nil && !errors.Is(err, io.EOF) {
 			return rawInfo{}, err
 		}
@@ -193,7 +220,144 @@ func parseOgg(r io.ReadSeeker, fileSize int64) (rawInfo, error) {
 	return raw, nil
 }
 
-func appendCappedPacket(r io.ReadSeeker, pkt []byte, n int64, capLimit int) ([]byte, error) {
+func parseOggTail(
+	r io.ReadSeeker,
+	fileSize, audioStart int64,
+	granuleSerial uint32,
+	wantAudioSize bool,
+	lastGranule, finalGranule *int64,
+	sawEOS *bool,
+	audioSize *int64,
+) bool {
+	tailStart := max(audioStart, fileSize-oggTailWindow)
+	if _, err := r.Seek(tailStart, io.SeekStart); err != nil {
+		return false
+	}
+	tailBuf := make([]byte, fileSize-tailStart)
+	n, err := io.ReadFull(r, tailBuf)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		return false
+	}
+	tailBuf = tailBuf[:n]
+	if len(tailBuf) < oggPageHeaderSize {
+		return false
+	}
+
+	var (
+		found       bool
+		tailSpan    int64
+		tailPayload int64
+		lastG, eosG int64
+		gotEOS      bool
+	)
+
+	for i := 0; i <= len(tailBuf)-oggPageHeaderSize; i++ {
+		if !isValidOggPageChain(tailBuf, i) {
+			continue
+		}
+		pos := i
+		for pos <= len(tailBuf)-oggPageHeaderSize && bytes.HasPrefix(tailBuf[pos:], []byte("OggS")) && tailBuf[pos+4] == 0 {
+			segments := int(tailBuf[pos+26])
+			if pos+oggPageHeaderSize+segments > len(tailBuf) {
+				break
+			}
+			var payload int64
+			for _, seg := range tailBuf[pos+oggPageHeaderSize : pos+oggPageHeaderSize+segments] {
+				payload += int64(seg)
+			}
+			pageLen := oggPageHeaderSize + segments + int(payload)
+			if pos+pageLen > len(tailBuf) {
+				break
+			}
+			serial := binary.LittleEndian.Uint32(tailBuf[pos+14 : pos+18])
+			headerType := tailBuf[pos+5]
+			granulePos := int64(binary.LittleEndian.Uint64(tailBuf[pos+6 : pos+14]))
+			if serial == granuleSerial {
+				found = true
+				tailSpan += int64(pageLen)
+				tailPayload += payload
+				if granulePos >= 0 {
+					if (headerType & 0x04) != 0 {
+						eosG = granulePos
+						gotEOS = true
+					} else if !gotEOS {
+						lastG = granulePos
+					}
+				}
+			}
+			pos += pageLen
+		}
+		if found {
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	if gotEOS {
+		*finalGranule = eosG
+		*sawEOS = true
+	} else {
+		*lastGranule = lastG
+	}
+	if wantAudioSize && tailSpan > 0 {
+		totalStreamBytes := max(int64(0), fileSize-audioStart)
+		*audioSize = (totalStreamBytes * tailPayload) / tailSpan
+	}
+	return true
+}
+
+func isValidOggPageChain(buf []byte, pos int) bool {
+	if pos+oggPageHeaderSize > len(buf) {
+		return false
+	}
+	if !bytes.HasPrefix(buf[pos:], []byte("OggS")) || buf[pos+4] != 0 || (buf[pos+5]&^0x07) != 0 {
+		return false
+	}
+	segments := int(buf[pos+26])
+	if pos+oggPageHeaderSize+segments > len(buf) {
+		return false
+	}
+	var payload int64
+	for _, seg := range buf[pos+oggPageHeaderSize : pos+oggPageHeaderSize+segments] {
+		payload += int64(seg)
+	}
+	nextPos := pos + oggPageHeaderSize + segments + int(payload)
+	if nextPos > len(buf) {
+		return false
+	}
+	if nextPos == len(buf) {
+		return true
+	}
+	return nextPos+5 <= len(buf) && bytes.HasPrefix(buf[nextPos:], []byte("OggS")) && buf[nextPos+4] == 0
+}
+
+func readExactBuf(br *bufio.Reader, buf []byte, off *int64) (int, error) {
+	if len(buf) == 0 {
+		return 0, nil
+	}
+	n, err := io.ReadFull(br, buf)
+	*off += int64(n)
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return n, io.EOF
+	}
+	return n, err
+}
+
+func skipBytesBuf(br *bufio.Reader, n int64, off *int64) error {
+	for n > 0 {
+		step := int(min(n, 64*1024))
+		discarded, err := br.Discard(step)
+		*off += int64(discarded)
+		n -= int64(discarded)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func appendCappedPacketBuf(br *bufio.Reader, pkt []byte, n int64, capLimit int, off *int64) ([]byte, error) {
 	if n <= 0 {
 		return pkt, nil
 	}
@@ -202,7 +366,7 @@ func appendCappedPacket(r io.ReadSeeker, pkt []byte, n int64, capLimit int) ([]b
 		toRead := min(int(n), rem)
 		start := len(pkt)
 		pkt = append(pkt, make([]byte, toRead)...)
-		rn, err := readExact(r, pkt[start:start+toRead])
+		rn, err := readExactBuf(br, pkt[start:start+toRead], off)
 		pkt = pkt[:start+rn]
 		if err != nil && !errors.Is(err, io.EOF) {
 			return pkt, err
@@ -210,7 +374,7 @@ func appendCappedPacket(r io.ReadSeeker, pkt []byte, n int64, capLimit int) ([]b
 		n -= int64(rn)
 	}
 	if n > 0 {
-		if err := skipBytes(r, n); err != nil {
+		if err := skipBytesBuf(br, n, off); err != nil {
 			return pkt, err
 		}
 	}

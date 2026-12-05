@@ -17,6 +17,7 @@ import (
 
 	"github.com/powerstomp/sovlseek/internal/api"
 	"github.com/powerstomp/sovlseek/internal/config"
+	"github.com/powerstomp/sovlseek/internal/events"
 	"github.com/powerstomp/sovlseek/internal/search"
 	"github.com/powerstomp/sovlseek/internal/shares"
 	"github.com/powerstomp/sovlseek/internal/slsk"
@@ -594,5 +595,67 @@ func TestConnectSurvivesHTTPRequestCancellationAndRetriesAfterAuthFailure(t *tes
 			t.Fatalf("timed out waiting for online, last status=%+v", st)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestRescanSharesPublishesScanningTrueThenFalse(t *testing.T) {
+	tmp := t.TempDir()
+	shareDir := filepath.Join(tmp, "music")
+	if err := os.MkdirAll(shareDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shareDir, "track.mp3"), []byte("dummy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.ListenPort = 0
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DownloadDir = filepath.Join(tmp, "dl")
+	cfg.IncompleteDir = filepath.Join(tmp, "inc")
+	cfg.AutoConnect = false
+	cfg.RescanOnStartup = false
+	cfg.Shares = []config.ShareDir{{VirtualName: "music", Path: shareDir}}
+
+	ctx := context.Background()
+	d, err := newDaemon(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Start(ctx, true, true)
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = d.Shutdown(shutCtx)
+	}()
+
+	ch, unsub := d.broker.Subscribe(16)
+	defer unsub()
+
+	if err := (shareService{d: d}).Rescan(ctx, false); err != nil {
+		t.Fatalf("Rescan failed: %v", err)
+	}
+
+	var states []bool
+	deadline := time.After(3 * time.Second)
+	for len(states) < 2 {
+		select {
+		case ev := <-ch:
+			if ev.Type == events.TypeSharesUpdated {
+				sum, ok := ev.Payload.(api.SharesSummary)
+				if !ok {
+					t.Fatalf("unexpected payload type %T", ev.Payload)
+				}
+				states = append(states, sum.Scanning)
+				if len(states) == 2 && sum.FileCount != 1 {
+					t.Fatalf("expected FileCount=1 on final event, got %+v", sum)
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for shares.updated events, got states=%v", states)
+		}
+	}
+	if !states[0] || states[1] {
+		t.Fatalf("scanning event transition = %v, want [true false]", states)
 	}
 }

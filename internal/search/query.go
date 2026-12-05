@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // SortField selects the field used to order search results.
@@ -177,19 +179,30 @@ func (cf *compiledFilter) matches(h Hit, p Peer) bool {
 		}
 	}
 	if len(cf.includeTerms) > 0 || len(cf.excludeTerms) > 0 {
-		haystack := strings.ToLower(h.Dir + `\` + h.Filename + " " + p.Username)
 		for _, term := range cf.includeTerms {
-			if !strings.Contains(haystack, term) {
+			if !hitContainsFold(h, p.Username, term) {
 				return false
 			}
 		}
 		for _, term := range cf.excludeTerms {
-			if strings.Contains(haystack, term) {
+			if hitContainsFold(h, p.Username, term) {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+func hitContainsFold(h Hit, username, needleLower string) bool {
+	if needleLower == "" {
+		return true
+	}
+	if strings.ContainsRune(needleLower, '\\') {
+		return containsFold(h.Dir+`\`+h.Filename, needleLower)
+	}
+	return containsFold(h.Dir, needleLower) ||
+		containsFold(h.Filename, needleLower) ||
+		containsFold(username, needleLower)
 }
 
 func effectiveBitrate(h Hit) uint32 {
@@ -202,66 +215,64 @@ func effectiveBitrate(h Hit) uint32 {
 	return 0
 }
 
-// QueryResults filters, sorts using slices.SortFunc, and paginates the session's collected hits.
-func (s *Session) QueryResults(params QueryParams) QueryResult {
-	cf := compileFilter(params)
+type sessionSnapshot struct {
+	id       string
+	revision uint64
+	idle     bool
+	peers    []Peer
+	hits     []Hit
+}
 
+func (s *Session) snapshot() sessionSnapshot {
 	s.mu.RLock()
-	revision := s.Revision
-	idle := s.Idle
-	totalHits := len(s.Hits)
-	id := s.ID
-
-	matched := make([]ResultItem, 0, len(s.Hits))
-	for _, h := range s.Hits {
-		if int(h.PeerID) >= len(s.Peers) {
-			continue
-		}
-		p := s.Peers[h.PeerID]
-		if !cf.matches(h, p) {
-			continue
-		}
-		matched = append(matched, ResultItem{
-			Username:      p.Username,
-			Country:       p.Country,
-			UploadSpeed:   p.UploadSpeed,
-			QueueLen:      p.QueueLen,
-			SlotAvailable: p.SlotAvailable,
-			Dir:           h.Dir,
-			Filename:      h.Filename,
-			Ext:           h.Ext,
-			Size:          h.Size,
-			Duration:      h.Duration,
-			Bitrate:       h.Bitrate,
-			SampleRate:    h.SampleRate,
-			BitDepth:      h.BitDepth,
-			IsVBR:         h.IsVBR,
-			IsPrivate:     h.IsPrivate,
-		})
+	nHits := len(s.Hits)
+	snap := sessionSnapshot{
+		id:       s.ID,
+		revision: s.Revision,
+		idle:     s.Idle,
+		peers:    slices.Clone(s.Peers),
+		hits:     s.Hits[:nHits:nHits],
 	}
 	s.mu.RUnlock()
+	return snap
+}
 
-	if params.Sort != SortDefault {
-		desc := params.Dir == OrderDesc
-		slices.SortFunc(matched, func(a, b ResultItem) int {
-			c := compareResultItems(params.Sort, a, b)
-			if desc {
-				c = -c
-			}
-			if c != 0 {
-				return c
-			}
-			// Deterministic tie-breakers.
-			if c := strings.Compare(strings.ToLower(a.Dir), strings.ToLower(b.Dir)); c != 0 {
-				return c
-			}
-			if c := strings.Compare(strings.ToLower(a.Filename), strings.ToLower(b.Filename)); c != 0 {
-				return c
-			}
-			return strings.Compare(a.Username, b.Username)
-		})
-	} else if params.Dir == OrderDesc {
-		slices.Reverse(matched)
+func makeResultItem(h Hit, p Peer) ResultItem {
+	return ResultItem{
+		Username:      p.Username,
+		Country:       p.Country,
+		UploadSpeed:   p.UploadSpeed,
+		QueueLen:      p.QueueLen,
+		SlotAvailable: p.SlotAvailable,
+		Dir:           h.Dir,
+		Filename:      h.Filename,
+		Ext:           h.Ext,
+		Size:          h.Size,
+		Duration:      h.Duration,
+		Bitrate:       h.Bitrate,
+		SampleRate:    h.SampleRate,
+		BitDepth:      h.BitDepth,
+		IsVBR:         h.IsVBR,
+		IsPrivate:     h.IsPrivate,
+	}
+}
+
+// QueryResults filters, sorts, and paginates the session's collected hits using zero-allocation
+// case-insensitive comparisons and bounded top-K selection for small pages.
+func (s *Session) QueryResults(params QueryParams) QueryResult {
+	cf := compileFilter(params)
+	snap := s.snapshot()
+	totalHits := len(snap.hits)
+
+	matched := make([]uint32, 0, min(totalHits, 1024))
+	for i := range snap.hits {
+		h := snap.hits[i]
+		if int(h.PeerID) >= len(snap.peers) {
+			continue
+		}
+		if cf.matches(h, snap.peers[h.PeerID]) {
+			matched = append(matched, uint32(i))
+		}
 	}
 
 	filteredTotal := len(matched)
@@ -269,9 +280,9 @@ func (s *Session) QueryResults(params QueryParams) QueryResult {
 	limit := params.Limit
 	if offset >= filteredTotal {
 		return QueryResult{
-			SessionID:    id,
-			Revision:     revision,
-			Idle:         idle,
+			SessionID:    snap.id,
+			Revision:     snap.revision,
+			Idle:         snap.idle,
 			TotalHits:    totalHits,
 			FilteredHits: filteredTotal,
 			Offset:       offset,
@@ -285,56 +296,141 @@ func (s *Session) QueryResults(params QueryParams) QueryResult {
 		end = offset + limit
 	}
 
+	var pageIDs []uint32
+	if params.Sort == SortDefault {
+		pageIDs = make([]uint32, end-offset)
+		if params.Dir == OrderDesc {
+			for i := offset; i < end; i++ {
+				pageIDs[i-offset] = matched[filteredTotal-1-i]
+			}
+		} else {
+			copy(pageIDs, matched[offset:end])
+		}
+	} else {
+		desc := params.Dir == OrderDesc
+		cmpID := func(ia, ib uint32) int {
+			return compareHitsAt(params.Sort, desc, &snap, ia, ib)
+		}
+		if limit > 0 && end <= 2048 && end < filteredTotal/4 {
+			// Keep only the top k=end elements using a max-heap rooted at the worst kept item.
+			top := slices.Clone(matched[:end])
+			for i := end/2 - 1; i >= 0; i-- {
+				siftDownMax(top, i, cmpID)
+			}
+			for _, idx := range matched[end:] {
+				if cmpID(idx, top[0]) < 0 {
+					top[0] = idx
+					siftDownMax(top, 0, cmpID)
+				}
+			}
+			slices.SortFunc(top, cmpID)
+			pageIDs = top[offset:end]
+		} else {
+			slices.SortFunc(matched, cmpID)
+			pageIDs = matched[offset:end]
+		}
+	}
+
+	items := make([]ResultItem, len(pageIDs))
+	for i, idx := range pageIDs {
+		h := snap.hits[idx]
+		items[i] = makeResultItem(h, snap.peers[h.PeerID])
+	}
+
 	return QueryResult{
-		SessionID:    id,
-		Revision:     revision,
-		Idle:         idle,
+		SessionID:    snap.id,
+		Revision:     snap.revision,
+		Idle:         snap.idle,
 		TotalHits:    totalHits,
 		FilteredHits: filteredTotal,
 		Offset:       offset,
 		Limit:        limit,
-		Items:        matched[offset:end],
+		Items:        items,
 	}
 }
 
-func compareResultItems(field SortField, a, b ResultItem) int {
+func siftDownMax(heap []uint32, root int, cmpFn func(a, b uint32) int) {
+	n := len(heap)
+	for {
+		left := 2*root + 1
+		if left >= n {
+			break
+		}
+		largest := left
+		if right := left + 1; right < n && cmpFn(heap[right], heap[left]) > 0 {
+			largest = right
+		}
+		if cmpFn(heap[largest], heap[root]) <= 0 {
+			break
+		}
+		heap[root], heap[largest] = heap[largest], heap[root]
+		root = largest
+	}
+}
+
+func compareHitsAt(field SortField, desc bool, snap *sessionSnapshot, ia, ib uint32) int {
+	a := snap.hits[ia]
+	b := snap.hits[ib]
+	pa := snap.peers[a.PeerID]
+	pb := snap.peers[b.PeerID]
+	c := compareHitPair(field, a, pa, b, pb)
+	if desc {
+		c = -c
+	}
+	if c != 0 {
+		return c
+	}
+	if c := compareFold(a.Dir, b.Dir); c != 0 {
+		return c
+	}
+	if c := compareFold(a.Filename, b.Filename); c != 0 {
+		return c
+	}
+	return strings.Compare(pa.Username, pb.Username)
+}
+
+func compareHitQuality(a, b Hit) int {
+	aLossless := a.BitDepth > 0
+	bLossless := b.BitDepth > 0
+	if aLossless != bLossless {
+		if aLossless {
+			return 1
+		}
+		return -1
+	}
+	if aLossless {
+		if c := cmp.Compare(a.BitDepth, b.BitDepth); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.SampleRate, b.SampleRate); c != 0 {
+			return c
+		}
+	}
+	return cmp.Compare(effectiveBitrate(a), effectiveBitrate(b))
+}
+
+func compareHitPair(field SortField, a Hit, pa Peer, b Hit, pb Peer) int {
 	switch field {
 	case SortFilename:
-		return strings.Compare(strings.ToLower(a.Filename), strings.ToLower(b.Filename))
+		return compareFold(a.Filename, b.Filename)
 	case SortDir:
-		return strings.Compare(strings.ToLower(a.Dir), strings.ToLower(b.Dir))
+		return compareFold(a.Dir, b.Dir)
 	case SortSize:
 		return cmp.Compare(a.Size, b.Size)
 	case SortBitrate:
-		return cmp.Compare(effectiveResultBitrate(a), effectiveResultBitrate(b))
+		return cmp.Compare(effectiveBitrate(a), effectiveBitrate(b))
 	case SortQuality:
-		aLossless := a.BitDepth > 0
-		bLossless := b.BitDepth > 0
-		if aLossless != bLossless {
-			if aLossless {
-				return 1
-			}
-			return -1
-		}
-		if aLossless {
-			if c := cmp.Compare(a.BitDepth, b.BitDepth); c != 0 {
-				return c
-			}
-			if c := cmp.Compare(a.SampleRate, b.SampleRate); c != 0 {
-				return c
-			}
-		}
-		return cmp.Compare(effectiveResultBitrate(a), effectiveResultBitrate(b))
+		return compareHitQuality(a, b)
 	case SortDuration:
 		return cmp.Compare(a.Duration, b.Duration)
 	case SortSpeed:
-		return cmp.Compare(a.UploadSpeed, b.UploadSpeed)
+		return cmp.Compare(pa.UploadSpeed, pb.UploadSpeed)
 	case SortQueue:
-		return cmp.Compare(a.QueueLen, b.QueueLen)
+		return cmp.Compare(pa.QueueLen, pb.QueueLen)
 	case SortUser:
-		return strings.Compare(strings.ToLower(a.Username), strings.ToLower(b.Username))
+		return compareFold(pa.Username, pb.Username)
 	case SortCountry:
-		return strings.Compare(strings.ToLower(a.Country), strings.ToLower(b.Country))
+		return compareFold(pa.Country, pb.Country)
 	case SortExt:
 		return strings.Compare(a.Ext, b.Ext)
 	default:
@@ -342,12 +438,84 @@ func compareResultItems(field SortField, a, b ResultItem) int {
 	}
 }
 
-func effectiveResultBitrate(item ResultItem) uint32 {
-	if item.Bitrate > 0 {
-		return item.Bitrate
+func asciiLower(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
 	}
-	if item.SampleRate > 0 && item.BitDepth > 0 {
-		return (item.SampleRate * uint32(item.BitDepth) * 2) / 1000
+	return b
+}
+
+// compareFold performs zero-allocation case-insensitive lexicographical comparison.
+func compareFold(a, b string) int {
+	n := min(len(a), len(b))
+	for i := range n {
+		ba, bb := a[i], b[i]
+		if ba >= utf8.RuneSelf || bb >= utf8.RuneSelf {
+			return compareFoldUnicode(a[i:], b[i:])
+		}
+		la, lb := asciiLower(ba), asciiLower(bb)
+		if la != lb {
+			if la < lb {
+				return -1
+			}
+			return 1
+		}
 	}
-	return 0
+	return cmp.Compare(len(a), len(b))
+}
+
+func compareFoldUnicode(a, b string) int {
+	for len(a) > 0 && len(b) > 0 {
+		ra, sa := utf8.DecodeRuneInString(a)
+		rb, sb := utf8.DecodeRuneInString(b)
+		la, lb := unicode.ToLower(ra), unicode.ToLower(rb)
+		if la != lb {
+			if la < lb {
+				return -1
+			}
+			return 1
+		}
+		a = a[sa:]
+		b = b[sb:]
+	}
+	return cmp.Compare(len(a), len(b))
+}
+
+// containsFold reports whether lowercased ASCII/UTF-8 needleLower occurs in s without allocations.
+func containsFold(s, needleLower string) bool {
+	if needleLower == "" {
+		return true
+	}
+	if len(s) < len(needleLower) {
+		return false
+	}
+	// Fall back if either string uses non-ASCII bytes.
+	for i := range len(needleLower) {
+		if needleLower[i] >= utf8.RuneSelf {
+			return strings.Contains(strings.ToLower(s), needleLower)
+		}
+	}
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return strings.Contains(strings.ToLower(s), needleLower)
+		}
+	}
+	first := needleLower[0]
+	limit := len(s) - len(needleLower)
+	for i := 0; i <= limit; i++ {
+		if asciiLower(s[i]) != first {
+			continue
+		}
+		match := true
+		for j := 1; j < len(needleLower); j++ {
+			if asciiLower(s[i+j]) != needleLower[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }

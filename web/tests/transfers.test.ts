@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { applyTickPayloads, upsertTransferPayload } from '../src/lib/stores/transferHelpers.ts';
+import { groupTransfersByUserAndFolder } from '../src/lib/stores/transferGrouping.ts';
 import type { Snapshot, TransferPayload } from '../src/lib/api/generated/types.gen.ts';
 
 const baseSnap: Snapshot = {
@@ -59,5 +60,56 @@ describe('transfer store helpers', () => {
     expect(added.map((x) => x.id)).toEqual(['t2', 't1']);
     expect(added[0]?.error).toBe('UploadDenied');
     expect(added[0]?.state_code).toBe(4);
+  });
+
+  test('groupTransfersByUserAndFolder aggregates user -> folder -> files', () => {
+    const list: Snapshot[] = [
+      {
+        ...baseSnap,
+        id: 'c1',
+        username: 'bob',
+        virt_path: 'Rock\\Album\\02.flac',
+        state: 'completed',
+        bytes_done: 1000,
+        size: 1000,
+      },
+      {
+        ...baseSnap,
+        id: 'a2',
+        username: 'alice',
+        virt_path: 'Music\\LP\\02.flac',
+        state: 'transferring',
+        bytes_done: 400,
+        size: 1000,
+        speed_bps: 50000,
+      },
+      {
+        ...baseSnap,
+        id: 'a1',
+        username: 'alice',
+        virt_path: 'Music\\LP\\01.flac',
+        state: 'completed',
+        bytes_done: 1000,
+        size: 1000,
+      },
+      {
+        ...baseSnap,
+        id: 'a3',
+        username: 'alice',
+        virt_path: 'Other\\01.flac',
+        state: 'paused',
+        bytes_done: 0,
+        size: 500,
+      },
+    ];
+    const grouped = groupTransfersByUserAndFolder(list);
+    expect(grouped.map((u) => u.username)).toEqual(['alice', 'bob']);
+    const alice = grouped[0]!;
+    expect(alice.fileCount).toBe(3);
+    expect(alice.bytesDone).toBe(1400);
+    expect(alice.totalSize).toBe(2500);
+    expect(alice.speedBps).toBe(50000);
+    expect(alice.folders.map((f) => f.folder)).toEqual(['Music\\LP', 'Other']);
+    expect(alice.folders[0]?.items.map((i) => i.id)).toEqual(['a1', 'a2']);
   });
 });

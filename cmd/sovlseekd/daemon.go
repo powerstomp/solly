@@ -331,9 +331,9 @@ func (d *daemon) rebuildBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) 
 	return bc
 }
 
-func (d *daemon) spawnBackground(fn func(context.Context)) {
+func (d *daemon) spawnBackground(fn func(context.Context)) bool {
 	if d.shuttingDown.Load() {
-		return
+		return false
 	}
 	d.wishlistMu.Lock()
 	parent := d.bgCtx
@@ -342,11 +342,12 @@ func (d *daemon) spawnBackground(fn func(context.Context)) {
 		parent = context.Background()
 	}
 	if parent.Err() != nil {
-		return
+		return false
 	}
 	d.bgWG.Go(func() {
 		fn(parent)
 	})
+	return true
 }
 
 func (d *daemon) dispatchAsync(timeout time.Duration, fn func(context.Context)) {
@@ -678,7 +679,7 @@ func pickNextAutoWishlist(entries []store.WishlistEntry, lastID string) (store.W
 	return store.WishlistEntry{}, false
 }
 
-func (d *daemon) rescanShares(ctx context.Context, force bool) error {
+func (d *daemon) beginShareScan(ctx context.Context) error {
 	d.sharesMu.Lock()
 	if d.sharesScanning {
 		d.sharesMu.Unlock()
@@ -687,10 +688,16 @@ func (d *daemon) rescanShares(ctx context.Context, force bool) error {
 	d.sharesScanning = true
 	d.sharesMu.Unlock()
 
+	d.broker.Publish(events.TypeSharesUpdated, (shareService{d: d}).Summary(ctx))
+	return nil
+}
+
+func (d *daemon) finishShareScan(ctx context.Context, force bool) error {
 	defer func() {
 		d.sharesMu.Lock()
 		d.sharesScanning = false
 		d.sharesMu.Unlock()
+		d.broker.Publish(events.TypeSharesUpdated, (shareService{d: d}).Summary(context.Background()))
 	}()
 
 	cfg := d.snapshotConfig()
@@ -727,8 +734,14 @@ func (d *daemon) rescanShares(ctx context.Context, force bool) error {
 		})
 	}
 
-	d.broker.Publish(events.TypeSharesUpdated, (shareService{d: d}).Summary(ctx))
 	return nil
+}
+
+func (d *daemon) rescanShares(ctx context.Context, force bool) error {
+	if err := d.beginShareScan(ctx); err != nil {
+		return err
+	}
+	return d.finishShareScan(ctx, force)
 }
 
 func (d *daemon) slskHandlers() slsk.Handlers {

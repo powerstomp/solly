@@ -190,6 +190,46 @@ func (s *stubSearch) Results(_ context.Context, id string, q SearchResultsQuery)
 	}, nil
 }
 
+func (s *stubSearch) GroupedResults(_ context.Context, id string, q SearchResultsQuery) (SearchGroupedResultsPage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.searches[id]; !ok {
+		return SearchGroupedResultsPage{}, ErrNotFound
+	}
+	return SearchGroupedResultsPage{
+		SearchID:     id,
+		Revision:     1,
+		TotalHits:    1,
+		TotalUsers:   1,
+		TotalFolders: 1,
+		Offset:       q.Offset,
+		Limit:        q.Limit,
+		Users: []SearchUserGroupDTO{{
+			Username:      "alice",
+			SlotAvailable: true,
+			FolderCount:   1,
+			FileCount:     1,
+			TotalSize:     12345,
+			Ext:           "flac",
+			Folders: []SearchFolderGroupDTO{{
+				Dir:       "music",
+				FileCount: 1,
+				TotalSize: 12345,
+				Ext:       "flac",
+				Files: []SearchHitDTO{{
+					Username:      "alice",
+					Dir:           "music",
+					VirtPath:      `music\track.flac`,
+					Filename:      "track.flac",
+					Ext:           "flac",
+					Size:          12345,
+					SlotAvailable: true,
+				}},
+			}},
+		}},
+	}, nil
+}
+
 func (s *stubSearch) ListWishlists(_ context.Context) ([]WishlistDTO, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

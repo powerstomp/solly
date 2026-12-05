@@ -1,9 +1,23 @@
 <script lang="ts">
   import { resource } from 'runed';
-  import { Download, FolderSearch, Heart, History, Search as SearchIcon, X } from '@lucide/svelte';
+  import {
+    ArrowDown,
+    ArrowUp,
+    ChevronDown,
+    ChevronRight,
+    Download,
+    Folder,
+    FolderDown,
+    FolderSearch,
+    Heart,
+    History,
+    Search as SearchIcon,
+    X,
+  } from '@lucide/svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import { unwrap } from '$lib/api/client';
   import {
+    listSearchGroupedResults,
     listSearchHistory,
     listSearchResults,
     listSearches,
@@ -12,9 +26,13 @@
     upsertWishlist,
   } from '$lib/api/generated/sdk.gen';
   import type {
+    SearchFolderGroupDto,
+    SearchGroupedResultsPage,
     SearchHitDto,
     SearchHistoryDto,
+    SearchResultsPage,
     SearchSessionDto,
+    SearchUserGroupDto,
     StartSearchRequest,
   } from '$lib/api/generated/types.gen';
   import { router } from '$lib/stores/router.svelte';
@@ -40,6 +58,7 @@
 
   let sessions = $state<SearchSessionDto[]>([]);
   let activeId = $state<string>(router.current.params['id'] ?? '');
+  let viewMode = $state<'grouped' | 'flat'>('grouped');
 
   let queryInput = $state('');
   let modeInput = $state<NonNullable<StartSearchRequest['mode']>>('global');
@@ -49,14 +68,37 @@
   let showHistory = $state(false);
   let historyItems = $state<SearchHistoryDto[]>([]);
 
+  let filterQInput = $state('');
+  let filterExtInput = $state('');
+  let filterMinBitrateInput = $state('');
   let filterQ = $state('');
   let filterExt = $state('');
   let filterMinBitrate = $state('');
   let filterSlot = $state<'' | 'true' | 'false'>('');
+  let filterTimer: ReturnType<typeof setTimeout> | undefined;
+
   let sortBy = $state<SortCol>('quality');
   let sortDir = $state<'asc' | 'desc'>('desc');
   let offset = $state(0);
-  const limit = 100;
+
+  let collapsedUsers = $state<Record<string, boolean>>({});
+  let folderOverrides = $state<Record<string, boolean>>({});
+
+  let pageLimit = $derived(viewMode === 'grouped' ? 30 : 100);
+
+  function scheduleFilterApply(): void {
+    clearTimeout(filterTimer);
+    filterTimer = setTimeout(() => {
+      filterQ = filterQInput;
+      filterExt = filterExtInput;
+      filterMinBitrate = filterMinBitrateInput;
+      offset = 0;
+    }, 150);
+  }
+
+  $effect(() => {
+    return () => clearTimeout(filterTimer);
+  });
 
   async function loadSessions(): Promise<void> {
     try {
@@ -87,17 +129,42 @@
         void loadSessions();
       }
       if (ev.search_id === activeId) {
-        void resultsRes.refetch();
+        void groupedRes.refetch();
+        void flatRes.refetch();
       }
     });
     return off;
   });
 
-  const resultsRes = resource(
+  function buildQueryParams(params: {
+    offset: number;
+    limit: number;
+    sort: SortCol;
+    dir: 'asc' | 'desc';
+    q: string;
+    ext: string;
+    min_bitrate: number | undefined;
+    slot_available: '' | 'true' | 'false';
+  }) {
+    const query: NonNullable<Parameters<typeof listSearchResults>[0]['query']> = {
+      offset: params.offset,
+      limit: params.limit,
+      dir: params.dir,
+    };
+    if (params.sort) query.sort = params.sort;
+    if (params.q) query.q = params.q;
+    if (params.ext) query.ext = params.ext;
+    if (params.min_bitrate !== undefined) query.min_bitrate = params.min_bitrate;
+    if (params.slot_available) query.slot_available = params.slot_available;
+    return query;
+  }
+
+  const groupedRes = resource(
     () => ({
+      active: viewMode === 'grouped' && Boolean(activeId),
       id: activeId,
       offset,
-      limit,
+      limit: 30,
       sort: sortBy,
       dir: sortDir,
       q: filterQ.trim(),
@@ -105,37 +172,61 @@
       min_bitrate: Number(filterMinBitrate) > 0 ? Number(filterMinBitrate) : undefined,
       slot_available: filterSlot,
     }),
-    async (params, _prev, { signal }) => {
-      if (!params.id) {
+    async (params, _prev, { signal }): Promise<SearchGroupedResultsPage> => {
+      if (!params.active) {
+        return {
+          search_id: '',
+          revision: 0,
+          total_hits: 0,
+          total_users: 0,
+          total_folders: 0,
+          offset: 0,
+          limit: 30,
+          users: [],
+        };
+      }
+      return unwrap(
+        listSearchGroupedResults({
+          path: { id: params.id },
+          query: buildQueryParams(params),
+          signal,
+        }),
+      );
+    },
+  );
+
+  const flatRes = resource(
+    () => ({
+      active: viewMode === 'flat' && Boolean(activeId),
+      id: activeId,
+      offset,
+      limit: 100,
+      sort: sortBy,
+      dir: sortDir,
+      q: filterQ.trim(),
+      ext: filterExt.trim().replace(/^\./, ''),
+      min_bitrate: Number(filterMinBitrate) > 0 ? Number(filterMinBitrate) : undefined,
+      slot_available: filterSlot,
+    }),
+    async (params, _prev, { signal }): Promise<SearchResultsPage> => {
+      if (!params.active) {
         return {
           search_id: '',
           revision: 0,
           total: 0,
           offset: 0,
-          limit,
-          items: [] as SearchHitDto[],
+          limit: 100,
+          items: [],
         };
       }
-      const query: NonNullable<Parameters<typeof listSearchResults>[0]['query']> = {
-        offset: params.offset,
-        limit: params.limit,
-        dir: params.dir,
-      };
-      if (params.sort) query.sort = params.sort;
-      if (params.q) query.q = params.q;
-      if (params.ext) query.ext = params.ext;
-      if (params.min_bitrate !== undefined) query.min_bitrate = params.min_bitrate;
-      if (params.slot_available) query.slot_available = params.slot_available;
-
       return unwrap(
         listSearchResults({
           path: { id: params.id },
-          query,
+          query: buildQueryParams(params),
           signal,
         }),
       );
     },
-    { debounce: 150 },
   );
 
   async function handleStartSearch(event: SubmitEvent): Promise<void> {
@@ -175,7 +266,15 @@
   function selectTab(id: string): void {
     activeId = id;
     offset = 0;
+    collapsedUsers = {};
+    folderOverrides = {};
     router.navigate('search', id ? { id } : undefined, true);
+  }
+
+  function setViewMode(mode: 'grouped' | 'flat'): void {
+    if (viewMode === mode) return;
+    viewMode = mode;
+    offset = 0;
   }
 
   async function handleSaveWishlist(): Promise<void> {
@@ -220,9 +319,66 @@
     });
   }
 
-  let rows = $derived(resultsRes.current?.items ?? []);
-  let totalHits = $derived(resultsRes.current?.total ?? 0);
+  async function downloadSearchFolder(folder: SearchFolderGroupDto): Promise<void> {
+    const files = folder.files ?? [];
+    if (files.length === 0) return;
+    const reqs = files.map((f) => ({
+      username: f.username,
+      virt_path: f.virt_path,
+      size: f.size,
+    }));
+    const label = folder.dir.split(/[\\/]/).filter(Boolean).pop() ?? (folder.dir || 'folder');
+    await transfersStore.enqueueBatch(reqs, label);
+  }
+
+  function toggleUser(username: string): void {
+    collapsedUsers = { ...collapsedUsers, [username]: !collapsedUsers[username] };
+  }
+
+  function isFolderCollapsed(ug: SearchUserGroupDto, key: string): boolean {
+    if (key in folderOverrides) {
+      return !folderOverrides[key];
+    }
+    return ug.folder_count > 3 || ug.file_count > 30;
+  }
+
+  function toggleFolder(ug: SearchUserGroupDto, key: string): void {
+    const collapsedNow = isFolderCollapsed(ug, key);
+    folderOverrides = { ...folderOverrides, [key]: collapsedNow };
+  }
+
+  function folderGroupKey(username: string, dir: string): string {
+    return `${username}\0${dir}`;
+  }
+
+  function expandAllGroups(): void {
+    collapsedUsers = {};
+    const nextFolders: Record<string, boolean> = {};
+    for (const u of userGroups) {
+      for (const fg of u.folders ?? []) {
+        nextFolders[folderGroupKey(u.username, fg.dir)] = true;
+      }
+    }
+    folderOverrides = nextFolders;
+  }
+
+  function collapseAllGroups(): void {
+    const nextUsers: Record<string, boolean> = {};
+    for (const u of userGroups) {
+      nextUsers[u.username] = true;
+    }
+    collapsedUsers = nextUsers;
+    folderOverrides = {};
+  }
+
+  let flatRows = $derived(flatRes.current?.items ?? []);
+  let flatTotalHits = $derived(flatRes.current?.total ?? 0);
+  let userGroups = $derived(groupedRes.current?.users ?? []);
+  let totalUsers = $derived(groupedRes.current?.total_users ?? 0);
+  let totalFolders = $derived(groupedRes.current?.total_folders ?? 0);
+  let groupedTotalHits = $derived(groupedRes.current?.total_hits ?? 0);
   let activeSession = $derived(sessions.find((s) => s.id === activeId));
+  let activeTotal = $derived(viewMode === 'grouped' ? totalUsers : flatTotalHits);
 </script>
 
 <section class="search-page" aria-label="Search">
@@ -316,19 +472,38 @@
 
   {#if activeSession}
     <div class="filter-bar">
+      <div class="segmented" role="group" aria-label="Result layout">
+        <button
+          type="button"
+          class="btn btn-sm"
+          class:btn-primary={viewMode === 'grouped'}
+          onclick={() => setViewMode('grouped')}
+        >
+          Grouped
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          class:btn-primary={viewMode === 'flat'}
+          onclick={() => setViewMode('flat')}
+        >
+          Flat
+        </button>
+      </div>
+
       <input
         class="field"
         type="search"
-        bind:value={filterQ}
-        oninput={() => (offset = 0)}
+        bind:value={filterQInput}
+        oninput={scheduleFilterApply}
         placeholder="Filter hits..."
         aria-label="Filter results"
       />
       <input
         class="field ext-input"
         type="text"
-        bind:value={filterExt}
-        oninput={() => (offset = 0)}
+        bind:value={filterExtInput}
+        oninput={scheduleFilterApply}
         placeholder="ext (flac, mp3)"
         aria-label="Filter by extension"
       />
@@ -336,8 +511,8 @@
         class="field bitrate-input"
         type="number"
         min="0"
-        bind:value={filterMinBitrate}
-        oninput={() => (offset = 0)}
+        bind:value={filterMinBitrateInput}
+        oninput={scheduleFilterApply}
         placeholder="Min kbps"
         aria-label="Minimum bitrate"
       />
@@ -351,6 +526,42 @@
         <option value="true">Free slot only</option>
         <option value="false">Queued only</option>
       </select>
+
+      {#if viewMode === 'grouped'}
+        <select
+          class="field"
+          bind:value={sortBy}
+          onchange={() => (offset = 0)}
+          aria-label="Sort user groups"
+        >
+          <option value="quality">Sort: Quality</option>
+          <option value="speed">Sort: Speed</option>
+          <option value="queue">Sort: Queue</option>
+          <option value="user">Sort: User</option>
+          <option value="size">Sort: Size</option>
+          <option value="dir">Sort: Folder</option>
+          <option value="country">Sort: Country</option>
+        </select>
+        <button
+          type="button"
+          class="btn btn-sm"
+          title="Toggle sort direction"
+          onclick={() => {
+            sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+            offset = 0;
+          }}
+        >
+          {#if sortDir === 'asc'}
+            <ArrowUp size={13} />
+          {:else}
+            <ArrowDown size={13} />
+          {/if}
+        </button>
+        {#if userGroups.length > 0}
+          <button type="button" class="btn btn-sm" onclick={expandAllGroups}>Expand</button>
+          <button type="button" class="btn btn-sm" onclick={collapseAllGroups}>Collapse</button>
+        {/if}
+      {/if}
 
       <div class="filter-spacer"></div>
 
@@ -422,48 +633,203 @@
       </span>
     {/snippet}
 
-    {@const columns: Array<TableColumn<SearchHitDto>> = [
-      { key: 'filename', label: 'File', sortKey: 'filename', width: '24%', cell: filenameCell },
-      { key: 'dir', label: 'Folder', sortKey: 'dir', width: '22%', cell: dirCell },
-      { key: 'quality', label: 'Quality', sortKey: 'quality', width: '14%', cell: qualityCell },
-      { key: 'size', label: 'Size', sortKey: 'size', align: 'right', width: '8%', cell: sizeCell },
-      { key: 'duration', label: 'Length', sortKey: 'duration', align: 'right', width: '7%', cell: durationCell },
-      { key: 'username', label: 'User', sortKey: 'user', width: '11%', cell: userCell },
-      { key: 'speed', label: 'Speed', sortKey: 'speed', align: 'right', width: '8%', cell: speedCell },
-      { key: 'queue', label: 'Slot', sortKey: 'queue', width: '6%', cell: slotCell },
-      { key: 'actions', label: '', align: 'right', width: '78px', cell: actionsCell },
-    ]}
+    {#if viewMode === 'grouped'}
+      <div class="grouped-wrap">
+        {#if userGroups.length === 0}
+          <div class="empty-state">
+            {groupedRes.loading ? 'Searching peers...' : 'No results yet'}
+          </div>
+        {:else}
+          {#each userGroups as ug (ug.username)}
+            {@const userCollapsed = Boolean(collapsedUsers[ug.username])}
+            <section class="user-card">
+              <header class="user-header">
+                <button
+                  type="button"
+                  class="toggle-btn"
+                  aria-expanded={!userCollapsed}
+                  onclick={() => toggleUser(ug.username)}
+                >
+                  {#if userCollapsed}
+                    <ChevronRight size={14} />
+                  {:else}
+                    <ChevronDown size={14} />
+                  {/if}
+                </button>
 
-    <DataTable
-      {rows}
-      rowKey={(h) => `${h.username}:${h.virt_path}`}
-      {columns}
-      {sortBy}
-      {sortDir}
-      onSort={handleSort}
-      onRowDoubleClick={downloadHit}
-      emptyText={resultsRes.loading ? 'Searching peers...' : 'No results yet'}
-    />
+                <button
+                  type="button"
+                  class="user-link user-title"
+                  onclick={() => router.navigate('browse', { user: ug.username })}
+                >
+                  {ug.username}
+                </button>
+                {#if ug.country}
+                  <span class="badge">{ug.country}</span>
+                {/if}
+                {#if ug.slot_available}
+                  <span class="badge badge-ok">Free</span>
+                {:else}
+                  <span class="badge badge-warn tabular-nums">Q:{ug.queue_len}</span>
+                {/if}
+                <span class="badge tabular-nums">{formatSpeed(ug.upload_speed)}</span>
+                <span class="badge tabular-nums">{formatAudioQuality(ug)}</span>
+
+                <div class="filter-spacer"></div>
+
+                <span class="muted tabular-nums">
+                  {ug.folder_count} folder{ug.folder_count === 1 ? '' : 's'} · {ug.file_count}
+                  file{ug.file_count === 1 ? '' : 's'} · {formatBytes(ug.total_size)}
+                </span>
+
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  title="Browse user shares"
+                  onclick={() => router.navigate('browse', { user: ug.username })}
+                >
+                  <FolderSearch size={12} />
+                  Browse
+                </button>
+              </header>
+
+              {#if !userCollapsed}
+                <div class="folders-list">
+                  {#each ug.folders ?? [] as fg (fg.dir)}
+                    {@const fKey = folderGroupKey(ug.username, fg.dir)}
+                    {@const folderCollapsed = isFolderCollapsed(ug, fKey)}
+                    <div class="folder-block">
+                      <div class="folder-header">
+                        <button
+                          type="button"
+                          class="toggle-btn"
+                          aria-expanded={!folderCollapsed}
+                          onclick={() => toggleFolder(ug, fKey)}
+                        >
+                          {#if folderCollapsed}
+                            <ChevronRight size={13} />
+                          {:else}
+                            <ChevronDown size={13} />
+                          {/if}
+                        </button>
+                        <Folder size={13} />
+                        <span class="folder-path" title={fg.dir}>{fg.dir || '(root)'}</span>
+                        <span class="badge tabular-nums">{formatAudioQuality(fg)}</span>
+                        <span class="muted tabular-nums">
+                          {fg.file_count} file{fg.file_count === 1 ? '' : 's'} ·{' '}
+                          {formatBytes(fg.total_size)}
+                        </span>
+
+                        <div class="filter-spacer"></div>
+
+                        <span class="row-actions">
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-primary"
+                            title="Download all matching files in folder"
+                            onclick={() => downloadSearchFolder(fg)}
+                          >
+                            <FolderDown size={12} />
+                            Download Folder
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            title="Browse folder"
+                            onclick={() =>
+                              router.navigate('browse', { user: ug.username, path: fg.dir })}
+                          >
+                            <FolderSearch size={12} />
+                          </button>
+                        </span>
+                      </div>
+
+                      {#if !folderCollapsed}
+                        <table class="nested-table">
+                          <tbody>
+                            {#each fg.files ?? [] as hit (hit.virt_path)}
+                              <tr ondblclick={() => downloadHit(hit)}>
+                                <td class="col-file" title={hit.virt_path}>{hit.filename}</td>
+                                <td class="col-qual tabular-nums">{formatAudioQuality(hit)}</td>
+                                <td class="col-size tabular-nums">{formatBytes(hit.size)}</td>
+                                <td class="col-dur tabular-nums">{formatDuration(hit.duration)}</td>
+                                <td class="col-act">
+                                  <button
+                                    type="button"
+                                    class="btn btn-sm btn-primary"
+                                    title="Download file"
+                                    onclick={() => downloadHit(hit)}
+                                  >
+                                    <Download size={12} />
+                                  </button>
+                                </td>
+                              </tr>
+                            {/each}
+                          </tbody>
+                        </table>
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            </section>
+          {/each}
+        {/if}
+      </div>
+    {:else}
+      {@const columns: Array<TableColumn<SearchHitDto>> = [
+        { key: 'filename', label: 'File', sortKey: 'filename', width: '24%', cell: filenameCell },
+        { key: 'dir', label: 'Folder', sortKey: 'dir', width: '22%', cell: dirCell },
+        { key: 'quality', label: 'Quality', sortKey: 'quality', width: '14%', cell: qualityCell },
+        { key: 'size', label: 'Size', sortKey: 'size', align: 'right', width: '8%', cell: sizeCell },
+        { key: 'duration', label: 'Length', sortKey: 'duration', align: 'right', width: '7%', cell: durationCell },
+        { key: 'username', label: 'User', sortKey: 'user', width: '11%', cell: userCell },
+        { key: 'speed', label: 'Speed', sortKey: 'speed', align: 'right', width: '8%', cell: speedCell },
+        { key: 'queue', label: 'Slot', sortKey: 'queue', width: '6%', cell: slotCell },
+        { key: 'actions', label: '', align: 'right', width: '78px', cell: actionsCell },
+      ]}
+
+      <DataTable
+        rows={flatRows}
+        rowKey={(h) => `${h.username}:${h.virt_path}`}
+        {columns}
+        {sortBy}
+        {sortDir}
+        onSort={handleSort}
+        onRowDoubleClick={downloadHit}
+        emptyText={flatRes.loading ? 'Searching peers...' : 'No results yet'}
+      />
+    {/if}
 
     <footer class="pager">
       <span class="muted tabular-nums">
-        Showing {totalHits === 0 ? 0 : offset + 1}–{Math.min(offset + limit, totalHits)} of{' '}
-        {totalHits.toLocaleString()} hits ({activeSession.peer_count} peers)
+        {#if viewMode === 'grouped'}
+          Showing users {totalUsers === 0 ? 0 : offset + 1}–{Math.min(
+            offset + pageLimit,
+            totalUsers,
+          )} of {totalUsers.toLocaleString()} ({totalFolders.toLocaleString()} folders ·{' '}
+          {groupedTotalHits.toLocaleString()} hits)
+        {:else}
+          Showing {flatTotalHits === 0 ? 0 : offset + 1}–{Math.min(
+            offset + pageLimit,
+            flatTotalHits,
+          )} of {flatTotalHits.toLocaleString()} hits ({activeSession.peer_count} peers)
+        {/if}
       </span>
       <div class="pager-btns">
         <button
           type="button"
           class="btn btn-sm"
           disabled={offset === 0}
-          onclick={() => (offset = Math.max(0, offset - limit))}
+          onclick={() => (offset = Math.max(0, offset - pageLimit))}
         >
           Previous
         </button>
         <button
           type="button"
           class="btn btn-sm"
-          disabled={offset + limit >= totalHits}
-          onclick={() => (offset += limit)}
+          disabled={offset + pageLimit >= activeTotal}
+          onclick={() => (offset += pageLimit)}
         >
           Next
         </button>
@@ -487,6 +853,12 @@
   .query-input {
     flex: 1;
     min-width: 14rem;
+  }
+
+  .segmented {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
   }
 
   .history-bar {
@@ -585,6 +957,139 @@
     display: inline-flex;
     align-items: center;
     gap: 0.35rem;
+  }
+
+  .grouped-wrap {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding: 0.625rem 0.875rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.625rem;
+  }
+
+  .user-card {
+    flex-shrink: 0;
+    background-color: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+
+  .user-header,
+  .folder-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.45rem 0.625rem;
+  }
+
+  .user-header {
+    background-color: var(--color-surface-elevated);
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .folders-list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .folder-block + .folder-block {
+    border-top: 1px solid var(--color-border);
+  }
+
+  .folder-header {
+    padding-left: 1.5rem;
+    background-color: var(--color-surface);
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    background: transparent;
+    padding: 0.15rem;
+    color: var(--color-text-muted);
+  }
+
+  .toggle-btn:hover {
+    color: var(--color-text);
+  }
+
+  .user-link {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: var(--color-accent);
+  }
+
+  .user-link:hover {
+    text-decoration: underline;
+  }
+
+  .user-title {
+    font-weight: 600;
+  }
+
+  .folder-path {
+    max-width: 34rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+
+  .nested-table {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    font-size: 12.5px;
+  }
+
+  .nested-table td {
+    padding: 0.35rem 0.625rem;
+    border-bottom: 1px solid var(--color-border);
+    vertical-align: middle;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .nested-table tr:last-child td {
+    border-bottom: none;
+  }
+
+  .nested-table tr:hover {
+    background-color: var(--color-surface-hover);
+  }
+
+  .col-file {
+    padding-left: 2.75rem !important;
+    width: 56%;
+  }
+
+  .col-qual {
+    width: 18%;
+  }
+
+  .col-size {
+    width: 10%;
+    text-align: right;
+  }
+
+  .col-dur {
+    width: 8%;
+    text-align: right;
+  }
+
+  .col-act {
+    width: 8%;
+    text-align: right;
   }
 
   .pager {

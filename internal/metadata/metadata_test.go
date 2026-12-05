@@ -387,6 +387,36 @@ func TestParseOgg(t *testing.T) {
 			t.Fatalf("unexpected OggFLAC info: %+v", info)
 		}
 	})
+
+	t.Run("Opus_large_tail_seek", func(t *testing.T) {
+		headPkt := make([]byte, 19)
+		copy(headPkt[0:8], "OpusHead")
+		headPkt[8] = 1
+		headPkt[9] = 2
+		binary.LittleEndian.PutUint16(headPkt[10:12], 312)
+
+		tagsPkt := make([]byte, 48)
+		copy(tagsPkt[0:8], "OpusTags")
+
+		var buf bytes.Buffer
+		buf.Write(makeOggPage(0x02, 0, 500, headPkt))
+		buf.Write(makeOggPage(0x00, 0, 500, tagsPkt))
+		// 100 pages * 4000 bytes = 400,000 audio payload bytes (~401 KB > 256 KB threshold).
+		// 10.0s duration (480000 + 312 = 480312) => 400000*8/10/1000 = 320 kbps.
+		for i := range 99 {
+			buf.Write(makeOggPage(0x00, int64((i+1)*4800), 500, make([]byte, 4000)))
+		}
+		buf.Write(makeOggPage(0x04, 480312, 500, make([]byte, 4000)))
+
+		data := buf.Bytes()
+		info, err := Parse(bytes.NewReader(data), ".opus", int64(len(data)))
+		if err != nil {
+			t.Fatalf("Parse large Opus failed: %v", err)
+		}
+		if info.Duration != 10 || info.SampleRate != 48000 || info.Bitrate < 319 || info.Bitrate > 321 {
+			t.Fatalf("unexpected large Opus info: %+v", info)
+		}
+	})
 }
 
 func makeMP4Box(boxType string, payload []byte) []byte {
