@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2"
@@ -208,41 +209,48 @@ func TestEvaluateInboundMaxResultsCap(t *testing.T) {
 }
 
 func TestOutboundManagerTickerAndIdle(t *testing.T) {
-	broker := events.NewBroker()
-	ch, unsub := broker.Subscribe(16)
-	defer unsub()
+	synctest.Test(t, func(t *testing.T) {
+		broker := events.NewBroker()
+		defer broker.Close()
+		ch, unsub := broker.Subscribe(16)
+		defer unsub()
 
-	mgr := search.NewManagerWithOptions(search.ManagerOptions{
-		Publisher:   broker,
-		TickPeriod:  30 * time.Millisecond,
-		IdleTimeout: 80 * time.Millisecond,
-	})
+		mgr := search.NewManagerWithOptions(search.ManagerOptions{
+			Publisher:   broker,
+			TickPeriod:  500 * time.Millisecond,
+			IdleTimeout: 2 * time.Second,
+		})
 
-	sess, err := mgr.StartSession("miles davis", search.ModeGlobal)
-	if err != nil {
-		t.Fatal(err)
-	}
+		sess, err := mgr.StartSession("miles davis", search.ModeGlobal)
+		if err != nil {
+			t.Fatal(err)
+		}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go mgr.Run(ctx)
+		ctx, cancel := context.WithCancel(t.Context())
+		var runWG sync.WaitGroup
+		runWG.Go(func() { mgr.Run(ctx) })
+		defer func() {
+			cancel()
+			runWG.Wait()
+		}()
 
-	ok := mgr.AddResponse(sess.Token, search.PeerResponse{
-		Username:      "peer1",
-		Country:       "US",
-		UploadSpeed:   100000,
-		SlotAvailable: true,
-		Files: []search.ResponseFile{
-			{VirtPath: `Music\Miles\01.flac`, Size: 50000, SampleRate: 44100, BitDepth: 16},
-		},
-	})
-	if !ok {
-		t.Fatal("AddResponse returned false")
-	}
+		ok := mgr.AddResponse(sess.Token, search.PeerResponse{
+			Username:      "peer1",
+			Country:       "US",
+			UploadSpeed:   100000,
+			SlotAvailable: true,
+			Files: []search.ResponseFile{
+				{VirtPath: `Music\Miles\01.flac`, Size: 50000, SampleRate: 44100, BitDepth: 16},
+			},
+		})
+		if !ok {
+			t.Fatal("AddResponse returned false")
+		}
 
-	// Wait for dirty tick event.
-	select {
-	case ev := <-ch:
+		// Advance fake clock to emit dirty tick event.
+		time.Sleep(500 * time.Millisecond)
+		synctest.Wait()
+		ev := <-ch
 		if ev.Type != events.TypeSearchUpdated {
 			t.Fatalf("event type = %q, want %q", ev.Type, events.TypeSearchUpdated)
 		}
@@ -250,24 +258,20 @@ func TestOutboundManagerTickerAndIdle(t *testing.T) {
 		if !ok || payload.SessionID != sess.ID || payload.HitCount != 1 || payload.Idle {
 			t.Fatalf("unexpected payload: %+v", ev.Payload)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for search.updated event")
-	}
 
-	// Wait for idle transition event.
-	select {
-	case ev := <-ch:
-		payload, ok := ev.Payload.(search.UpdatedEvent)
-		if !ok || !payload.Idle {
-			t.Fatalf("expected Idle=true event, got %+v", ev.Payload)
+		// Advance fake clock past IdleTimeout to emit idle transition event.
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		ev2 := <-ch
+		payload2, ok := ev2.Payload.(search.UpdatedEvent)
+		if !ok || !payload2.Idle {
+			t.Fatalf("expected Idle=true event, got %+v", ev2.Payload)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for idle search.updated event")
-	}
 
-	if !mgr.Remove(sess.ID) || mgr.Count() != 0 {
-		t.Fatalf("Remove failed, count=%d", mgr.Count())
-	}
+		if !mgr.Remove(sess.ID) || mgr.Count() != 0 {
+			t.Fatalf("Remove failed, count=%d", mgr.Count())
+		}
+	})
 }
 
 func TestOutboundQueryFilterSortPaginateAndNoCap(t *testing.T) {

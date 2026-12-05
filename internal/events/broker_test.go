@@ -4,7 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
-	"time"
+	"testing/synctest"
 )
 
 func TestBrokerPublishSubscribeLifecycle(t *testing.T) {
@@ -97,61 +97,59 @@ func TestBrokerDropSemantics(t *testing.T) {
 }
 
 func TestBrokerSubscribeContextAndClose(t *testing.T) {
-	b := NewBroker()
-	ctx, cancel := context.WithCancel(context.Background())
+	synctest.Test(t, func(t *testing.T) {
+		b := NewBroker()
+		ctx, cancel := context.WithCancel(t.Context())
 
-	ch := b.SubscribeContext(ctx, SubscribeOptions{BufSize: 2})
-	if b.SubscriberCount() != 1 {
-		t.Fatalf("expected 1 subscriber, got %d", b.SubscriberCount())
-	}
+		ch := b.SubscribeContext(ctx, SubscribeOptions{BufSize: 2})
+		if b.SubscriberCount() != 1 {
+			t.Fatalf("expected 1 subscriber, got %d", b.SubscriberCount())
+		}
 
-	cancel()
-	select {
-	case _, ok := <-ch:
-		if ok {
+		cancel()
+		synctest.Wait()
+		if _, ok := <-ch; ok {
 			t.Fatal("expected channel close after context cancel")
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for context unsubscribe")
-	}
 
-	ch2, _ := b.Subscribe(2)
-	b.Close()
-	if _, ok := <-ch2; ok {
-		t.Fatal("expected ch2 closed after Broker.Close")
-	}
+		ch2, _ := b.Subscribe(2)
+		b.Close()
+		if _, ok := <-ch2; ok {
+			t.Fatal("expected ch2 closed after Broker.Close")
+		}
 
-	// Subscribing or publishing after Close must not panic.
-	b.Publish(TypeConnStatus, nil)
-	closedCh, unsub := b.Subscribe(2)
-	unsub()
-	if _, ok := <-closedCh; ok {
-		t.Fatal("expected closed channel after Broker.Close")
-	}
+		// Subscribing or publishing after Close must not panic.
+		b.Publish(TypeConnStatus, nil)
+		closedCh, unsub := b.Subscribe(2)
+		unsub()
+		if _, ok := <-closedCh; ok {
+			t.Fatal("expected closed channel after Broker.Close")
+		}
+	})
 }
 
 func TestBrokerConcurrentPublishAndUnsubscribe(t *testing.T) {
-	b := NewBroker()
-	defer b.Close()
+	synctest.Test(t, func(t *testing.T) {
+		b := NewBroker()
+		defer b.Close()
 
-	var wg sync.WaitGroup
-	for i := range 8 {
-		wg.Add(1)
-		go func(worker int) {
-			defer wg.Done()
-			for j := range 50 {
-				ch, unsub := b.SubscribeWithOptions(SubscribeOptions{
-					BufSize:    4,
-					DropPolicy: DropOldest,
-				})
-				b.Publish(TypeTransfersTick, worker*100+j)
-				select {
-				case <-ch:
-				default:
+		var wg sync.WaitGroup
+		for i := range 8 {
+			wg.Go(func() {
+				for j := range 50 {
+					ch, unsub := b.SubscribeWithOptions(SubscribeOptions{
+						BufSize:    4,
+						DropPolicy: DropOldest,
+					})
+					b.Publish(TypeTransfersTick, i*100+j)
+					select {
+					case <-ch:
+					default:
+					}
+					unsub()
 				}
-				unsub()
-			}
-		}(i)
-	}
-	wg.Wait()
+			})
+		}
+		wg.Wait()
+	})
 }

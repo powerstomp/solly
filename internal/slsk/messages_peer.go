@@ -297,18 +297,6 @@ func (sr *streamReader) readUint32() (uint32, error) {
 	return binary.LittleEndian.Uint32(b[:]), nil
 }
 
-func (sr *streamReader) readUint64() (uint64, error) {
-	var b [8]byte
-	if n, err := io.ReadFull(sr.br, b[:]); err != nil {
-		sr.consumed += int64(n)
-		return 0, sr.mapErr(err)
-	}
-	if err := sr.account(8); err != nil {
-		return 0, err
-	}
-	return binary.LittleEndian.Uint64(b[:]), nil
-}
-
 func (sr *streamReader) readFileSize() (uint64, error) {
 	var b [8]byte
 	if n, err := io.ReadFull(sr.br, b[:]); err != nil {

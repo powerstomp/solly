@@ -68,7 +68,7 @@ func (m *Manager) EnqueueDownload(ctx context.Context, req DownloadRequest) (Sna
 
 	m.byID[tr.ID] = tr
 	m.byKey[key] = tr
-	shouldDispatch := tr.State == StateQueued
+	shouldDispatch := tr.State == StateQueued && m.online
 	rec := tr.persistenceRecord()
 	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
@@ -179,15 +179,18 @@ func (m *Manager) ResumeDownload(ctx context.Context, id string) error {
 	tr.Err = ""
 	tr.QueuePos = 0
 	tr.UpdatedAt = time.Now()
+	shouldDispatch := m.online
 	rec := tr.persistenceRecord()
 	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
 	m.persistStateRecord(ctx, rec)
 	m.publishState(ev)
-	m.spawnAsync(func(bgCtx context.Context) {
-		m.dispatchDownloadRequest(bgCtx, tr)
-	})
+	if shouldDispatch {
+		m.spawnAsync(func(bgCtx context.Context) {
+			m.dispatchDownloadRequest(bgCtx, tr)
+		})
+	}
 	return nil
 }
 
