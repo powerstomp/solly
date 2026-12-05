@@ -1,0 +1,180 @@
+package search_test
+
+import (
+	"testing"
+
+	"github.com/powerstomp/sovlseek/internal/search"
+)
+
+func TestSearchRankPriorityAndLogCompanion(t *testing.T) {
+	mgr := search.NewManager()
+	sess, err := mgr.StartSession("koi no yokan", search.ModeGlobal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// User 1: 24-bit FLAC without log (fast, free slot)
+	sess.AddResponse(search.PeerResponse{
+		Username:      "hires_nolog",
+		UploadSpeed:   2_000_000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Music\Koi No Yokan\01.flac`, Size: 90_000_000, BitDepth: 24, SampleRate: 96000},
+		},
+	})
+	// User 2: 16-bit FLAC WITH .log + queued
+	sess.AddResponse(search.PeerResponse{
+		Username:      "cd_log_queued",
+		UploadSpeed:   500_000,
+		QueueLen:      3,
+		SlotAvailable: false,
+		Files: []search.ResponseFile{
+			{VirtPath: `Music\Koi No Yokan\01.flac`, Size: 30_000_000, BitDepth: 16, SampleRate: 44100},
+			{VirtPath: `Music\Koi No Yokan\rip.log`, Size: 4_000},
+		},
+	})
+	// User 3: 16-bit FLAC without .log (free slot)
+	sess.AddResponse(search.PeerResponse{
+		Username:      "cd_nolog_free",
+		UploadSpeed:   1_500_000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Music\Koi No Yokan\01.flac`, Size: 30_000_000, BitDepth: 16, SampleRate: 44100},
+		},
+	})
+	// User 4: MP3 320 WITH .log (free slot, ultra fast)
+	sess.AddResponse(search.PeerResponse{
+		Username:      "mp3_log",
+		UploadSpeed:   9_000_000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Music\Koi No Yokan\01.mp3`, Size: 9_000_000, Bitrate: 320},
+			{VirtPath: `Music\Koi No Yokan\rip.log`, Size: 3_000},
+		},
+	})
+
+	// Default rank: format:flac|lossless, bitdepth:16, log, slot, speed
+	// Also filter to Exts: ["flac"] to verify HasLog still detects rip.log before filtering!
+	res := sess.QueryGroupedResults(search.QueryParams{
+		Sort:  search.SortRank,
+		Exts:  []string{"flac"},
+		Limit: 10,
+	})
+	if len(res.Users) != 3 {
+		t.Fatalf("got %d users, want 3 FLAC peers: %+v", len(res.Users), res.Users)
+	}
+	wantOrder := []string{"cd_log_queued", "cd_nolog_free", "hires_nolog"}
+	for i, want := range wantOrder {
+		if res.Users[i].Username != want {
+			t.Fatalf("rank[%d] = %q, want %q (all: %+v)", i, res.Users[i].Username, want, res.Users)
+		}
+	}
+	if !res.Users[0].Folders[0].HasLog || res.Users[0].Folders[0].Ext != "flac" {
+		t.Fatalf("expected HasLog=true and Ext=flac on top folder: %+v", res.Users[0].Folders[0])
+	}
+	if res.Users[1].Folders[0].HasLog {
+		t.Fatalf("expected HasLog=false on cd_nolog_free")
+	}
+
+	// Hard filter RequireExts: ["log"] with no Ext filter keeps mp3_log & cd_log_queued only.
+	logOnly := sess.QueryGroupedResults(search.QueryParams{
+		Sort:        search.SortRank,
+		RequireExts: []string{"log"},
+		Limit:       10,
+	})
+	if len(logOnly.Users) != 2 {
+		t.Fatalf("log-only got %d users, want 2", len(logOnly.Users))
+	}
+	// FLAC + .log still beats MP3 + .log!
+	if logOnly.Users[0].Username != "cd_log_queued" || logOnly.Users[1].Username != "mp3_log" {
+		t.Fatalf("unexpected log-only ranking: %+v", logOnly.Users)
+	}
+}
+
+func TestSearchRankCustomOpusAndOrderSwap(t *testing.T) {
+	mgr := search.NewManager()
+	sess, err := mgr.StartSession("test", search.ModeGlobal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sess.AddResponse(search.PeerResponse{
+		Username:      "opus_peer",
+		UploadSpeed:   300_000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Album\01.opus`, Size: 4_000_000, Bitrate: 160},
+		},
+	})
+	sess.AddResponse(search.PeerResponse{
+		Username:      "flac24_log",
+		UploadSpeed:   900_000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Album\01.flac`, Size: 50_000_000, BitDepth: 24, SampleRate: 96000},
+			{VirtPath: `Album\01.log`, Size: 2_000},
+		},
+	})
+	sess.AddResponse(search.PeerResponse{
+		Username:      "flac16_nolog",
+		UploadSpeed:   900_000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Album\01.flac`, Size: 25_000_000, BitDepth: 16, SampleRate: 44100},
+		},
+	})
+
+	// Put log above bitdepth:16 -> flac24_log beats flac16_nolog.
+	swapRes := sess.QueryGroupedResults(search.QueryParams{
+		Sort:  search.SortRank,
+		Rank:  "format:flac,log,bitdepth:16,slot,speed",
+		Limit: 10,
+	})
+	if len(swapRes.Users) != 3 || swapRes.Users[0].Username != "flac24_log" || swapRes.Users[1].Username != "flac16_nolog" {
+		t.Fatalf("unexpected swapped rank order: %+v", swapRes.Users)
+	}
+
+	// Custom format preference: opus first! Verify flat mode respects SortRank too.
+	opusFlat := sess.QueryResults(search.QueryParams{
+		Sort:  search.SortRank,
+		Rank:  "format:opus|flac,slot,speed",
+		Dir:   search.OrderAsc, // SortRank ignores dir and stays best-first
+		Limit: 10,
+	})
+	if len(opusFlat.Items) == 0 || opusFlat.Items[0].Ext != "opus" {
+		t.Fatalf("expected opus first in flat custom rank, got: %+v", opusFlat.Items)
+	}
+}
+
+func TestSearchUserBestFolderFollowsRank(t *testing.T) {
+	mgr := search.NewManager()
+	sess, err := mgr.StartSession("album", search.ModeGlobal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// One user sharing BOTH 24-bit (no log) and 16-bit (with log).
+	sess.AddResponse(search.PeerResponse{
+		Username:      "collector",
+		UploadSpeed:   500_000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `HiRes\Album\01.flac`, Size: 80_000_000, BitDepth: 24, SampleRate: 96000},
+			{VirtPath: `CD\Album\01.flac`, Size: 25_000_000, BitDepth: 16, SampleRate: 44100},
+			{VirtPath: `CD\Album\eac.log`, Size: 4_000},
+		},
+	})
+
+	res := sess.QueryGroupedResults(search.QueryParams{
+		Sort:  search.SortRank,
+		Limit: 10,
+	})
+	if len(res.Users) != 1 || len(res.Users[0].Folders) != 2 {
+		t.Fatalf("unexpected groups: %+v", res.Users)
+	}
+	// Top folder for collector should be the 16-bit CD rip with .log, and user summary mirrors it.
+	if res.Users[0].Folders[0].Dir != `CD\Album` || res.Users[0].BitDepth != 16 {
+		t.Fatalf("expected CD\\Album (16b) first, got top folder %q, user bit_depth=%d",
+			res.Users[0].Folders[0].Dir, res.Users[0].BitDepth)
+	}
+}

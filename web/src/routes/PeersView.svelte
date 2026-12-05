@@ -2,6 +2,7 @@
   import { resource, watch } from 'runed';
   import { FolderOpen, Info, LoaderCircle, MessageSquare, Trash2, UserPlus } from '@lucide/svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
+  import PageFrame from '$lib/components/PageFrame.svelte';
   import { unwrap } from '$lib/api/client';
   import { deletePeer, listPeers, requestPeerInfo, updatePeer } from '$lib/api/generated/sdk.gen';
   import type { PeerDto } from '$lib/api/generated/types.gen';
@@ -120,8 +121,128 @@
   }
 </script>
 
-<section class="peers-page" aria-label="Peers">
-  <div class="toolbar">
+{#snippet userCell(p: PeerDto)}
+  <div class="user-cell">
+    <strong>{p.username}</strong>
+    {#if p.online}
+      <span class="badge badge-ok">{p.status || 'online'}</span>
+    {/if}
+  </div>
+{/snippet}
+
+{#snippet flagsCell(p: PeerDto)}
+  <div class="flag-btns">
+    <button
+      type="button"
+      class="btn btn-sm"
+      class:btn-primary={p.is_buddy}
+      onclick={() => toggleFlag(p, 'is_buddy')}
+    >
+      Buddy
+    </button>
+    <button
+      type="button"
+      class="btn btn-sm"
+      class:btn-danger={p.is_banned}
+      onclick={() => toggleFlag(p, 'is_banned')}
+    >
+      Ban
+    </button>
+    <button
+      type="button"
+      class="btn btn-sm"
+      class:badge-warn={p.is_ignored}
+      onclick={() => toggleFlag(p, 'is_ignored')}
+    >
+      Ignore
+    </button>
+  </div>
+{/snippet}
+
+{#snippet statsCell(p: PeerDto)}
+  <span class="peer-stats tabular-nums">
+    {#if (p.files_count ?? 0) > 0}
+      <span>{p.files_count?.toLocaleString()} files</span>
+    {/if}
+    {#if (p.upload_speed ?? 0) > 0}
+      <span class="muted">{formatSpeed(p.upload_speed ?? 0)}</span>
+    {/if}
+    {#if !(p.files_count ?? 0) && !(p.upload_speed ?? 0)}
+      <span class="muted">—</span>
+    {/if}
+  </span>
+{/snippet}
+
+{#snippet noteCell(p: PeerDto)}
+  {#if editingNoteUser === p.username}
+    <form
+      class="note-form"
+      onsubmit={(e) => {
+        e.preventDefault();
+        void saveNote(p.username);
+      }}
+    >
+      <input class="field field-sm note-input" type="text" bind:value={noteDraft} />
+      <button type="submit" class="btn btn-sm btn-primary">Save</button>
+    </form>
+  {:else}
+    <button
+      type="button"
+      class="note-btn"
+      onclick={() => {
+        editingNoteUser = p.username;
+        noteDraft = p.note;
+      }}
+    >
+      {p.note || 'Add note...'}
+    </button>
+  {/if}
+{/snippet}
+
+{#snippet actionsCell(p: PeerDto)}
+  <div class="row-actions">
+    <button
+      type="button"
+      class="btn btn-sm"
+      title="Browse shares"
+      onclick={() => router.navigate('browse', { user: p.username })}
+    >
+      <FolderOpen size={12} />
+    </button>
+    <button
+      type="button"
+      class="btn btn-sm"
+      title="Private message"
+      onclick={() => router.navigate('chat', { pm: p.username })}
+    >
+      <MessageSquare size={12} />
+    </button>
+    <button
+      type="button"
+      class="btn btn-sm"
+      title="Request peer info"
+      disabled={fetchingInfoUser === p.username}
+      onclick={() => fetchInfo(p.username)}
+    >
+      {#if fetchingInfoUser === p.username}
+        <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+      {:else}
+        <Info size={12} />
+      {/if}
+    </button>
+    <button
+      type="button"
+      class="btn btn-sm btn-danger"
+      title="Remove peer"
+      onclick={() => removePeer(p.username)}
+    >
+      <Trash2 size={12} />
+    </button>
+  </div>
+{/snippet}
+
+<PageFrame label="Peers">
+  {#snippet toolbar()}
     <div class="seg-group" role="group" aria-label="Filter peers">
       {#each [['', 'All'], ['buddy', 'Buddies'], ['banned', 'Banned'], ['ignored', 'Ignored']] as const as [val, label] (val)}
         <button
@@ -147,131 +268,11 @@
         placeholder="Add buddy username..."
         aria-label="Add buddy username"
       />
-      <button type="submit" class="btn btn-sm btn-primary" disabled={!usernameInput.trim()}>
-        <UserPlus size={13} />
+      <button type="submit" class="btn btn-primary" disabled={!usernameInput.trim()}>
+        <UserPlus size={14} />
         Add Buddy
       </button>
     </form>
-  </div>
-
-  {#snippet userCell(p: PeerDto)}
-    <div class="user-cell">
-      <strong>{p.username}</strong>
-      {#if p.online}
-        <span class="badge badge-ok">{p.status || 'online'}</span>
-      {/if}
-    </div>
-  {/snippet}
-
-  {#snippet flagsCell(p: PeerDto)}
-    <div class="flag-btns">
-      <button
-        type="button"
-        class="btn btn-sm"
-        class:btn-primary={p.is_buddy}
-        onclick={() => toggleFlag(p, 'is_buddy')}
-      >
-        Buddy
-      </button>
-      <button
-        type="button"
-        class="btn btn-sm"
-        class:btn-danger={p.is_banned}
-        onclick={() => toggleFlag(p, 'is_banned')}
-      >
-        Ban
-      </button>
-      <button
-        type="button"
-        class="btn btn-sm"
-        class:badge-warn={p.is_ignored}
-        onclick={() => toggleFlag(p, 'is_ignored')}
-      >
-        Ignore
-      </button>
-    </div>
-  {/snippet}
-
-  {#snippet statsCell(p: PeerDto)}
-    <span class="peer-stats tabular-nums">
-      {#if (p.files_count ?? 0) > 0}
-        <span>{p.files_count?.toLocaleString()} files</span>
-      {/if}
-      {#if (p.upload_speed ?? 0) > 0}
-        <span class="muted">{formatSpeed(p.upload_speed ?? 0)}</span>
-      {/if}
-      {#if !(p.files_count ?? 0) && !(p.upload_speed ?? 0)}
-        <span class="muted">—</span>
-      {/if}
-    </span>
-  {/snippet}
-
-  {#snippet noteCell(p: PeerDto)}
-    {#if editingNoteUser === p.username}
-      <form
-        class="note-form"
-        onsubmit={(e) => {
-          e.preventDefault();
-          void saveNote(p.username);
-        }}
-      >
-        <input class="field note-input" type="text" bind:value={noteDraft} />
-        <button type="submit" class="btn btn-sm btn-primary">Save</button>
-      </form>
-    {:else}
-      <button
-        type="button"
-        class="note-btn"
-        onclick={() => {
-          editingNoteUser = p.username;
-          noteDraft = p.note;
-        }}
-      >
-        {p.note || 'Add note...'}
-      </button>
-    {/if}
-  {/snippet}
-
-  {#snippet actionsCell(p: PeerDto)}
-    <div class="row-actions">
-      <button
-        type="button"
-        class="btn btn-sm"
-        title="Browse shares"
-        onclick={() => router.navigate('browse', { user: p.username })}
-      >
-        <FolderOpen size={12} />
-      </button>
-      <button
-        type="button"
-        class="btn btn-sm"
-        title="Private message"
-        onclick={() => router.navigate('chat', { pm: p.username })}
-      >
-        <MessageSquare size={12} />
-      </button>
-      <button
-        type="button"
-        class="btn btn-sm"
-        title="Request peer info"
-        disabled={fetchingInfoUser === p.username}
-        onclick={() => fetchInfo(p.username)}
-      >
-        {#if fetchingInfoUser === p.username}
-          <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
-        {:else}
-          <Info size={12} />
-        {/if}
-      </button>
-      <button
-        type="button"
-        class="btn btn-sm btn-danger"
-        title="Remove peer"
-        onclick={() => removePeer(p.username)}
-      >
-        <Trash2 size={12} />
-      </button>
-    </div>
   {/snippet}
 
   <DataTable
@@ -288,16 +289,9 @@
     ] satisfies Array<TableColumn<PeerDto>>}
     emptyText="No peers found"
   />
-</section>
+</PageFrame>
 
 <style>
-  .peers-page {
-    display: flex;
-    flex-direction: column;
-    height: 100%;
-    min-height: 0;
-  }
-
   .add-form,
   .flag-btns,
   .row-actions,
@@ -314,13 +308,8 @@
     font-size: 12px;
   }
 
-  .spacer {
-    flex: 1;
-  }
-
   .note-input {
     width: 12rem;
-    padding: 0.2rem 0.45rem;
   }
 
   .note-btn {

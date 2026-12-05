@@ -14,7 +14,9 @@
     RotateCcw,
   } from '@lucide/svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
+  import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
+  import PageFrame from '$lib/components/PageFrame.svelte';
   import { unwrap } from '$lib/api/client';
   import { browseUserChildren, downloadBrowseFolder } from '$lib/api/generated/sdk.gen';
   import type { RemoteFileDto } from '$lib/api/generated/types.gen';
@@ -337,8 +339,8 @@
   let currentFolderName = $derived(folderLeafName(currentPath));
 </script>
 
-<section class="browse-page" aria-label="Browse peer shares">
-  <form class="toolbar" onsubmit={openUser}>
+<PageFrame label="Browse peer shares" onSubmit={openUser}>
+  {#snippet toolbar()}
     <input
       class="field user-input"
       type="text"
@@ -394,7 +396,7 @@
         </button>
       {/if}
     {/if}
-  </form>
+  {/snippet}
 
   {#if activeUser}
     <nav class="path-bar" aria-label="Folder breadcrumbs">
@@ -620,7 +622,10 @@
             </div>
 
             {#snippet nameCell(f: RemoteFileDto)}
-              <span title={f.name}>{f.name}</span>
+              <span class="browse-file-cell" title={f.name}>
+                <FileTypeIcon ext={f.ext} name={f.name} />
+                <span class="browse-file-name">{f.name}</span>
+              </span>
             {/snippet}
 
             {#snippet qualCell(f: RemoteFileDto)}
@@ -677,22 +682,11 @@
       </p>
     </div>
   {/if}
-</section>
+</PageFrame>
 
 <style>
-  .browse-page {
-    display: flex;
-    flex-direction: column;
-    height: 100%;
-    min-height: 0;
-  }
-
   .user-input {
     width: 16rem;
-  }
-
-  .spacer {
-    flex: 1;
   }
 
   .path-bar {
@@ -1026,6 +1020,20 @@
     flex-direction: column;
     min-width: 0;
     min-height: 0;
+  }
+
+  .browse-file-cell {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .browse-file-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .files-head {

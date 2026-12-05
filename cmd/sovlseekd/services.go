@@ -401,21 +401,27 @@ func toSearchQueryParams(q api.SearchResultsQuery) search.QueryParams {
 	if q.Ext != "" {
 		exts = strings.Split(q.Ext, ",")
 	}
+	var requireExts []string
+	if q.RequireExt != "" {
+		requireExts = strings.Split(q.RequireExt, ",")
+	}
 	sortField := search.SortField(q.Sort)
 	if q.Sort == "username" {
 		sortField = search.SortUser
 	}
 	return search.QueryParams{
-		Offset:     q.Offset,
-		Limit:      q.Limit,
-		Sort:       sortField,
-		Dir:        search.SortOrder(q.Dir),
-		Include:    q.Query,
-		Exts:       exts,
-		MinBitrate: q.MinBitrate,
-		MinSize:    q.MinSize,
-		MaxSize:    q.MaxSize,
-		SlotOnly:   q.SlotAvailable != nil && *q.SlotAvailable,
+		Offset:      q.Offset,
+		Limit:       q.Limit,
+		Sort:        sortField,
+		Dir:         search.SortOrder(q.Dir),
+		Include:     q.Query,
+		Exts:        exts,
+		RequireExts: requireExts,
+		Rank:        q.Rank,
+		MinBitrate:  q.MinBitrate,
+		MinSize:     q.MinSize,
+		MaxSize:     q.MaxSize,
+		SlotOnly:    q.SlotAvailable != nil && *q.SlotAvailable,
 	}
 }
 
@@ -488,6 +494,7 @@ func (s searchService) GroupedResults(_ context.Context, id string, q api.Search
 				BitDepth:   fg.BitDepth,
 				IsVBR:      fg.IsVBR,
 				IsPrivate:  fg.IsPrivate,
+				HasLog:     fg.HasLog,
 				Files:      files,
 			}
 		}
@@ -738,16 +745,87 @@ func (s browseService) RefreshTree(ctx context.Context, username string) error {
 	return nm.SendPeer(ctx, username, &slsk.SharedFileListRequest{})
 }
 
-func (s browseService) DownloadFolder(ctx context.Context, username string, req api.DownloadFolderRequest) ([]transfers.Snapshot, error) {
-	tree, ok := s.d.browseMgr.Get(username)
-	if !ok || tree == nil {
-		return nil, api.ErrNotFound
+func (s browseService) fetchFolderContents(ctx context.Context, username, folderPath string) ([]browse.Folder, error) {
+	nm := s.d.currentNet()
+	if nm == nil {
+		return nil, fmt.Errorf("%w: not connected", api.ErrUnavailable)
 	}
-	folders := tree.ListFolders(req.FolderPath, req.Recursive)
+
+	key := folderWaiterKey(username, folderPath)
+	ch := make(chan *slsk.FolderContentsResponse, 1)
+	s.d.userMetaMu.Lock()
+	s.d.folderWaiters[key] = append(s.d.folderWaiters[key], ch)
+	s.d.userMetaMu.Unlock()
+	defer removeWaiter(&s.d.userMetaMu, s.d.folderWaiters, key, ch)
+
+	tok := s.d.folderTokenSeq.Add(1)
+	if err := nm.SendPeer(ctx, username, &slsk.FolderContentsRequest{
+		Token:      tok,
+		FolderPath: folderPath,
+	}); err != nil {
+		return nil, err
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	select {
+	case resp := <-ch:
+		if resp == nil || len(resp.Folders) == 0 {
+			return nil, nil
+		}
+		folders := make([]browse.Folder, 0, len(resp.Folders))
+		for _, sf := range resp.Folders {
+			f := shareFolderToBrowse(sf, false)
+			if f.Path == "" {
+				f.Path = folderPath
+			}
+			if len(f.Files) > 0 {
+				folders = append(folders, f)
+			}
+		}
+		return folders, nil
+	case <-waitCtx.Done():
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, nil
+	}
+}
+
+func (s browseService) DownloadFolder(ctx context.Context, username string, req api.DownloadFolderRequest) ([]transfers.Snapshot, error) {
+	var folders []browse.Folder
+	if tree, ok := s.d.browseMgr.Get(username); ok && tree != nil {
+		folders = tree.ListFolders(req.FolderPath, req.Recursive)
+	}
+
+	if len(folders) == 0 && !req.Recursive && req.FolderPath != "" {
+		var err error
+		folders, err = s.fetchFolderContents(ctx, username, req.FolderPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if len(folders) == 0 {
+		tree, err := s.ensureTree(ctx, username, false)
+		if err != nil {
+			return nil, err
+		}
+		folders = tree.ListFolders(req.FolderPath, req.Recursive)
+	}
 	if len(folders) == 0 {
 		return nil, api.ErrNotFound
 	}
 
+	return s.enqueueFolders(ctx, username, folders, req)
+}
+
+func (s browseService) enqueueFolders(
+	ctx context.Context,
+	username string,
+	folders []browse.Folder,
+	req api.DownloadFolderRequest,
+) ([]transfers.Snapshot, error) {
 	out := make([]transfers.Snapshot, 0)
 	for _, folder := range folders {
 		destDir := req.DestDir
@@ -759,7 +837,17 @@ func (s browseService) DownloadFolder(ctx context.Context, username string, req 
 			}
 		}
 		for _, f := range folder.Files {
-			virtPath := folder.Path + `\` + f.Name
+			virtPath := f.Name
+			if folder.Path != "" {
+				trimmed := strings.TrimRight(folder.Path, `\/`)
+				if !strings.HasPrefix(f.Name, trimmed+`\`) && !strings.HasPrefix(f.Name, trimmed+`/`) {
+					sep := `\`
+					if strings.ContainsRune(folder.Path, '/') && !strings.ContainsRune(folder.Path, '\\') {
+						sep = `/`
+					}
+					virtPath = trimmed + sep + f.Name
+				}
+			}
 			snap, err := s.d.transferMgr.EnqueueDownload(ctx, transfers.DownloadRequest{
 				Username: username,
 				VirtPath: virtPath,
@@ -779,7 +867,7 @@ type chatService struct {
 	d *daemon
 }
 
-func (s chatService) ListRooms(_ context.Context) (api.RoomsSnapshot, error) {
+func (s chatService) ListRooms(ctx context.Context) (api.RoomsSnapshot, error) {
 	s.d.roomsMu.RLock()
 	joined := make([]string, 0, len(s.d.joinedRooms))
 	for r := range s.d.joinedRooms {
@@ -791,9 +879,17 @@ func (s chatService) ListRooms(_ context.Context) (api.RoomsSnapshot, error) {
 	if avail == nil {
 		avail = []api.RoomInfo{}
 	}
+	pmPeers, err := s.d.db.ListPrivateMessagePeers(ctx)
+	if err != nil {
+		return api.RoomsSnapshot{}, err
+	}
+	if pmPeers == nil {
+		pmPeers = []string{}
+	}
 	return api.RoomsSnapshot{
 		Joined:    joined,
 		Available: avail,
+		PmPeers:   pmPeers,
 	}, nil
 }
 

@@ -1,6 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import { applyTickPayloads, upsertTransferPayload } from '../src/lib/stores/transferHelpers.ts';
-import { groupTransfersByUserAndFolder } from '../src/lib/stores/transferGrouping.ts';
+import {
+  groupTransfersByUserAndFolder,
+  isAllCompletedGroup,
+} from '../src/lib/stores/transferGrouping.ts';
 import type { Snapshot, TransferPayload } from '../src/lib/api/generated/types.gen.ts';
 
 const baseSnap: Snapshot = {
@@ -111,5 +114,7 @@ describe('transfer store helpers', () => {
     expect(alice.speedBps).toBe(50000);
     expect(alice.folders.map((f) => f.folder)).toEqual(['Music\\LP', 'Other']);
     expect(alice.folders[0]?.items.map((i) => i.id)).toEqual(['a1', 'a2']);
+    expect(isAllCompletedGroup(alice.counts)).toBe(false);
+    expect(isAllCompletedGroup(grouped[1]!.counts)).toBe(true);
   });
 });

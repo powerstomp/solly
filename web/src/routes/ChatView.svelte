@@ -55,6 +55,12 @@
     async (_v, _prev, { signal }) => {
       const res = await unwrap(listRooms({ signal }));
       const joined = res.joined ?? [];
+      const savedPms = res.pm_peers ?? [];
+      for (const peer of savedPms) {
+        if (peer && !pmPeers.includes(peer)) {
+          pmPeers = [...pmPeers, peer];
+        }
+      }
       if (!active) {
         const paramRoom = router.current.params['room'];
         const paramPm = router.current.params['pm'];
@@ -65,6 +71,8 @@
           openChannel({ kind: 'room', name: paramRoom });
         } else if (joined[0]) {
           openChannel({ kind: 'room', name: joined[0] });
+        } else if (pmPeers[0]) {
+          openChannel({ kind: 'pm', name: pmPeers[0] });
         }
       }
       return {
@@ -303,93 +311,107 @@
 
 <section class="chat-page" aria-label="Chat">
   <aside class="channels-pane">
-    <form class="pane-form" onsubmit={handleJoinRoom}>
-      <input
-        class="field field-sm grow"
-        type="text"
-        bind:value={joinInput}
-        placeholder="Join room..."
-        aria-label="Room name"
-      />
-      <button type="submit" class="btn btn-sm btn-icon btn-primary" disabled={!joinInput.trim()}>
-        <Plus size={13} />
-      </button>
-    </form>
+    <div class="pane-top">
+      <form class="pane-form" onsubmit={handleJoinRoom}>
+        <input
+          class="field grow"
+          type="text"
+          bind:value={joinInput}
+          placeholder="Join room..."
+          aria-label="Room name"
+        />
+        <button
+          type="submit"
+          class="btn btn-icon btn-primary"
+          disabled={!joinInput.trim()}
+          aria-label="Join room"
+        >
+          <Plus size={14} />
+        </button>
+      </form>
+    </div>
 
-    <div class="group-title">Joined Rooms</div>
-    <ul class="ch-list">
-      {#each joinedRooms as room (room)}
-        <li class="ch-item">
-          <button
-            type="button"
-            class="ch-btn"
-            class:active={active?.kind === 'room' && active.name === room}
-            onclick={() => openChannel({ kind: 'room', name: room })}
-          >
-            #{room}
-          </button>
-          <button
-            type="button"
-            class="icon-btn"
-            title="Leave room"
-            onclick={() => handleLeaveRoom(room)}
-          >
-            <LogOut size={12} />
-          </button>
-        </li>
-      {/each}
-    </ul>
-
-    <form class="pane-form" onsubmit={handleOpenPm}>
-      <input
-        class="field field-sm grow"
-        type="text"
-        bind:value={pmInput}
-        placeholder="DM username..."
-        aria-label="Direct message username"
-      />
-      <button type="submit" class="btn btn-sm btn-icon" disabled={!pmInput.trim()}>
-        <MessageSquare size={13} />
-      </button>
-    </form>
-
-    <div class="group-title">Private Messages</div>
-    <ul class="ch-list">
-      {#each pmPeers as peer (peer)}
-        <li class="ch-item">
-          <button
-            type="button"
-            class="ch-btn"
-            class:active={active?.kind === 'pm' && active.name === peer}
-            onclick={() => openChannel({ kind: 'pm', name: peer })}
-          >
-            @{peer}
-          </button>
-        </li>
-      {/each}
-    </ul>
-
-    {#if availableRooms.length > 0}
-      <div class="group-title">Popular Rooms</div>
+    <div class="pane-scroll">
+      <div class="group-title">Joined Rooms</div>
       <ul class="ch-list">
-        {#each availableRooms.slice(0, 15) as r (r.name)}
+        {#each joinedRooms as room (room)}
           <li class="ch-item">
             <button
               type="button"
-              class="ch-btn muted"
-              onclick={async () => {
-                await unwrap(joinRoom({ path: { room: r.name } }));
-                await roomsRes.refetch();
-                openChannel({ kind: 'room', name: r.name });
-              }}
+              class="ch-btn"
+              class:active={active?.kind === 'room' && active.name === room}
+              onclick={() => openChannel({ kind: 'room', name: room })}
             >
-              <span>#{r.name}</span>
-              <span class="badge tabular-nums">{r.users}</span>
+              #{room}
+            </button>
+            <button
+              type="button"
+              class="icon-btn"
+              title="Leave room"
+              onclick={() => handleLeaveRoom(room)}
+            >
+              <LogOut size={13} />
             </button>
           </li>
         {/each}
       </ul>
-    {/if}
+
+      <form class="pane-form" onsubmit={handleOpenPm}>
+        <input
+          class="field grow"
+          type="text"
+          bind:value={pmInput}
+          placeholder="DM username..."
+          aria-label="Direct message username"
+        />
+        <button
+          type="submit"
+          class="btn btn-icon"
+          disabled={!pmInput.trim()}
+          aria-label="Start direct message"
+        >
+          <MessageSquare size={14} />
+        </button>
+      </form>
+
+      <div class="group-title">Private Messages</div>
+      <ul class="ch-list">
+        {#each pmPeers as peer (peer)}
+          <li class="ch-item">
+            <button
+              type="button"
+              class="ch-btn"
+              class:active={active?.kind === 'pm' && active.name === peer}
+              onclick={() => openChannel({ kind: 'pm', name: peer })}
+            >
+              @{peer}
+            </button>
+          </li>
+        {/each}
+      </ul>
+
+      {#if availableRooms.length > 0}
+        <div class="group-title">Popular Rooms</div>
+        <ul class="ch-list">
+          {#each availableRooms.slice(0, 15) as r (r.name)}
+            <li class="ch-item">
+              <button
+                type="button"
+                class="ch-btn muted"
+                onclick={async () => {
+                  await unwrap(joinRoom({ path: { room: r.name } }));
+                  await roomsRes.refetch();
+                  openChannel({ kind: 'room', name: r.name });
+                }}
+              >
+                <span>#{r.name}</span>
+                <span class="badge tabular-nums">{r.users}</span>
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
   </aside>
 
   <div class="thread-pane">
@@ -405,16 +427,16 @@
       {#if active?.kind === 'pm'}
         <button
           type="button"
-          class="btn btn-sm"
+          class="btn"
           title="Browse user shares"
           onclick={() => router.navigate('browse', { user: active!.name })}
         >
-          <FolderOpen size={13} />
+          <FolderOpen size={14} />
           Browse Shares
         </button>
       {/if}
-      <button type="button" class="btn btn-sm" onclick={() => (searchOpen = !searchOpen)}>
-        <Search size={13} />
+      <button type="button" class="btn" onclick={() => (searchOpen = !searchOpen)}>
+        <Search size={14} />
         Search History
       </button>
     </div>
@@ -429,7 +451,7 @@
             placeholder="Full-text search across chat logs..."
             aria-label="Search chat messages"
           />
-          <button type="submit" class="btn btn-sm btn-primary">Search</button>
+          <button type="submit" class="btn btn-primary">Search</button>
         </form>
         {#if searchResults.length > 0}
           <ul class="search-results">
@@ -495,7 +517,7 @@
           aria-label="Message body"
         />
         <button type="submit" class="btn btn-primary" disabled={sending || !composer.trim()}>
-          <Send size={13} />
+          <Send size={14} />
           Send
         </button>
       </form>
@@ -506,7 +528,7 @@
 <style>
   .chat-page {
     display: grid;
-    grid-template-columns: 16rem 1fr;
+    grid-template-columns: 18rem 1fr;
     height: 100%;
     min-height: 0;
   }
@@ -514,25 +536,39 @@
   .channels-pane {
     border-right: 1px solid var(--color-border);
     background-color: var(--color-surface);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .pane-top {
+    min-height: 3.7rem;
+    padding: 0.45rem 0.65rem;
+    border-bottom: 1px solid var(--color-border);
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .pane-scroll {
+    flex: 1;
+    min-height: 0;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 0.35rem;
-    padding: 0.5rem;
+    gap: 0.45rem;
+    padding: 0.65rem;
   }
 
   .pane-form {
+    width: 100%;
     display: flex;
-    gap: 0.3rem;
+    gap: 0.35rem;
   }
 
   .grow {
     flex: 1;
     min-width: 0;
-  }
-
-  .spacer {
-    flex: 1;
   }
 
   .group-title {
@@ -565,12 +601,12 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0.35rem 0.5rem;
+    padding: 0.42rem 0.55rem;
     border: none;
     border-radius: 5px;
     background: transparent;
     text-align: left;
-    font-size: 12.5px;
+    font-size: 13px;
   }
 
   .ch-btn:hover {

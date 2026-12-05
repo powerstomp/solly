@@ -90,6 +90,8 @@ type daemon struct {
 	userInfo        map[string]*slsk.UserInfoResponse
 	userInfoWaiters map[string][]chan *slsk.UserInfoResponse
 	browseWaiters   map[string][]chan *browse.Tree
+	folderWaiters   map[string][]chan *slsk.FolderContentsResponse
+	folderTokenSeq  atomic.Uint32
 
 	shuttingDown   atomic.Bool
 	searchReplyCh  chan searchReplyTask
@@ -150,6 +152,7 @@ func newDaemon(ctx context.Context, logger *slog.Logger, cfgPath string, cfg con
 		userInfo:        make(map[string]*slsk.UserInfoResponse),
 		userInfoWaiters: make(map[string][]chan *slsk.UserInfoResponse),
 		browseWaiters:   make(map[string][]chan *browse.Tree),
+		folderWaiters:   make(map[string][]chan *slsk.FolderContentsResponse),
 		searchReplyCh:   make(chan searchReplyTask, searchReplyQueueSize),
 	}
 	d.searchMgr = search.NewManagerWithOptions(search.ManagerOptions{
@@ -888,6 +891,20 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 			})
 		},
 
+		OnFolderContentsResponse: func(username string, msg *slsk.FolderContentsResponse) {
+			if msg == nil {
+				return
+			}
+			key := folderWaiterKey(username, msg.FolderPath)
+			d.userMetaMu.Lock()
+			waiters := d.folderWaiters[key]
+			delete(d.folderWaiters, key)
+			d.userMetaMu.Unlock()
+			for _, ch := range waiters {
+				ch <- msg
+			}
+		},
+
 		OnFolderContentsRequest: func(_ context.Context, username string, _ netip.AddrPort, msg *slsk.FolderContentsRequest) (*slsk.FolderContentsResponse, error) {
 			tier := d.policy.TierFor(username)
 			if tier == shares.PermBanned {
@@ -1127,6 +1144,10 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 			d.transferMgr.SetPrivilegedUsers(usernames)
 		},
 	}
+}
+
+func folderWaiterKey(username, folderPath string) string {
+	return username + "\x00" + folderPath
 }
 
 func readUserInfoPicture(path string, maxBytes int64) ([]byte, error) {

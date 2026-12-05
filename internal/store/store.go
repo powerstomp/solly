@@ -803,6 +803,31 @@ func (d *DB) ListChatMessages(ctx context.Context, q ChatListQuery) ([]ChatMessa
 	return d.scanChatMessages(ctx, b.String(), args...)
 }
 
+// ListPrivateMessagePeers returns distinct DM peer usernames sorted by most recent activity.
+func (d *DB) ListPrivateMessagePeers(ctx context.Context) ([]string, error) {
+	rows, err := d.reader.QueryContext(
+		ctx,
+		`SELECT channel FROM chat_messages WHERE kind = ? GROUP BY channel ORDER BY MAX(timestamp) DESC, MAX(id) DESC`,
+		int64(ChatPrivate),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []string
+	for rows.Next() {
+		var peer string
+		if err := rows.Scan(&peer); err != nil {
+			return nil, err
+		}
+		if peer != "" {
+			out = append(out, peer)
+		}
+	}
+	return out, rows.Err()
+}
+
 // SearchChatMessages queries chat_messages_fts using FTS5 MATCH, ordered newest-first.
 func (d *DB) SearchChatMessages(ctx context.Context, q ChatSearchQuery) ([]ChatMessage, error) {
 	trimmed := strings.TrimSpace(q.Query)

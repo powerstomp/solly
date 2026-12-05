@@ -13,6 +13,7 @@ type SortField string
 
 const (
 	SortDefault  SortField = ""
+	SortRank     SortField = "rank"
 	SortFilename SortField = "filename"
 	SortDir      SortField = "dir"
 	SortSize     SortField = "size"
@@ -44,6 +45,8 @@ type QueryParams struct {
 	Exclude       string
 	Exts          []string
 	ExcludeExts   []string
+	RequireExts   []string
+	Rank          string
 	MinSize       uint64
 	MaxSize       uint64
 	MinBitrate    uint32
@@ -261,8 +264,14 @@ func makeResultItem(h Hit, p Peer) ResultItem {
 // case-insensitive comparisons and bounded top-K selection for small pages.
 func (s *Session) QueryResults(params QueryParams) QueryResult {
 	cf := compileFilter(params)
+	useRank := params.Sort == SortRank
+	var ranker compiledRanker
+	if useRank {
+		ranker = compileRanker(params.Rank)
+	}
 	snap := s.snapshot()
 	totalHits := len(snap.hits)
+	companions := scanFolderCompanions(&snap, params.RequireExts, useRank && ranker.needsLog)
 
 	matched := make([]uint32, 0, min(totalHits, 1024))
 	for i := range snap.hits {
@@ -270,7 +279,7 @@ func (s *Session) QueryResults(params QueryParams) QueryResult {
 		if int(h.PeerID) >= len(snap.peers) {
 			continue
 		}
-		if cf.matches(h, snap.peers[h.PeerID]) {
+		if cf.matches(h, snap.peers[h.PeerID]) && companions.matchesRequiredExt(h.PeerID, h.Dir) {
 			matched = append(matched, uint32(i))
 		}
 	}
@@ -309,26 +318,26 @@ func (s *Session) QueryResults(params QueryParams) QueryResult {
 	} else {
 		desc := params.Dir == OrderDesc
 		cmpID := func(ia, ib uint32) int {
+			if useRank {
+				a, b := snap.hits[ia], snap.hits[ib]
+				pa, pb := snap.peers[a.PeerID], snap.peers[b.PeerID]
+				if c := ranker.compareCandidates(
+					a, pa, companions.folderHasLog(a.PeerID, a.Dir),
+					b, pb, companions.folderHasLog(b.PeerID, b.Dir),
+				); c != 0 {
+					return c
+				}
+				if c := compareFold(a.Dir, b.Dir); c != 0 {
+					return c
+				}
+				if c := compareFold(a.Filename, b.Filename); c != 0 {
+					return c
+				}
+				return strings.Compare(pa.Username, pb.Username)
+			}
 			return compareHitsAt(params.Sort, desc, &snap, ia, ib)
 		}
-		if limit > 0 && end <= 2048 && end < filteredTotal/4 {
-			// Keep only the top k=end elements using a max-heap rooted at the worst kept item.
-			top := slices.Clone(matched[:end])
-			for i := end/2 - 1; i >= 0; i-- {
-				siftDownMax(top, i, cmpID)
-			}
-			for _, idx := range matched[end:] {
-				if cmpID(idx, top[0]) < 0 {
-					top[0] = idx
-					siftDownMax(top, 0, cmpID)
-				}
-			}
-			slices.SortFunc(top, cmpID)
-			pageIDs = top[offset:end]
-		} else {
-			slices.SortFunc(matched, cmpID)
-			pageIDs = matched[offset:end]
-		}
+		pageIDs = selectTopPage(matched, offset, end, 2048, cmpID)
 	}
 
 	items := make([]ResultItem, len(pageIDs))

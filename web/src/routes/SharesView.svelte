@@ -3,6 +3,7 @@
   import { LoaderCircle, RefreshCw, Settings } from '@lucide/svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
+  import PageFrame from '$lib/components/PageFrame.svelte';
   import { unwrap } from '$lib/api/client';
   import { listShares, rescanShares } from '$lib/api/generated/sdk.gen';
   import type { ShareDir, SharesSummary } from '$lib/api/generated/types.gen';
@@ -58,8 +59,8 @@
   }
 </script>
 
-<section class="shares-page" aria-label="Shared folders">
-  <div class="toolbar">
+<PageFrame label="Shared folders">
+  {#snippet toolbar()}
     <strong>Local Shares</strong>
     {#if summary.scanning}
       <span class="badge badge-accent">
@@ -70,33 +71,33 @@
     <div class="spacer"></div>
     <button
       type="button"
-      class="btn btn-sm"
+      class="btn"
       onclick={() => router.navigate('settings')}
       title="Edit shared folders in Settings"
     >
-      <Settings size={13} />
+      <Settings size={14} />
       Manage Folders
     </button>
     <button
       type="button"
-      class="btn btn-sm"
+      class="btn"
       disabled={triggerBusy || summary.scanning}
       onclick={() => triggerRescan(false)}
     >
       <span class:spin={triggerBusy || summary.scanning}>
-        <RefreshCw size={13} />
+        <RefreshCw size={14} />
       </span>
       Rescan
     </button>
     <button
       type="button"
-      class="btn btn-sm btn-primary"
+      class="btn btn-primary"
       disabled={triggerBusy || summary.scanning}
       onclick={() => triggerRescan(true)}
     >
       Force Rescan
     </button>
-  </div>
+  {/snippet}
 
   {#if summary.scanning}
     <div class="loading-bar" aria-hidden="true"></div>
@@ -145,20 +146,9 @@
       emptyText="No share directories configured yet. Click Manage Folders to add shared directories."
     />
   {/if}
-</section>
+</PageFrame>
 
 <style>
-  .shares-page {
-    display: flex;
-    flex-direction: column;
-    height: 100%;
-    min-height: 0;
-  }
-
-  .spacer {
-    flex: 1;
-  }
-
   .stats-row {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -185,5 +175,11 @@
   .mono {
     font-family: var(--font-mono);
     font-size: 12px;
+  }
+
+  @media (max-width: 680px) {
+    .stats-row {
+      grid-template-columns: 1fr;
+    }
   }
 </style>

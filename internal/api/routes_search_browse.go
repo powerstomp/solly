@@ -27,18 +27,51 @@ type searchSessionOutput struct {
 	Body SearchSessionDTO
 }
 
-type searchResultsInput struct {
-	ID            string `path:"id" minLength:"1"`
-	Offset        int    `query:"offset" minimum:"0" default:"0"`
-	Limit         int    `query:"limit" minimum:"1" maximum:"500" default:"100"`
-	Sort          string `query:"sort" enum:",size,bitrate,quality,duration,filename,dir,ext,username,user,country,speed,queue" default:""`
-	Dir           string `query:"dir" enum:",asc,desc" default:"asc"`
+// SearchFilterParams defines shared query filters for flat and grouped search results.
+type SearchFilterParams struct {
+	Sort          string `query:"sort" enum:",rank,size,bitrate,quality,duration,filename,dir,ext,username,user,country,speed,queue" default:""`
 	Ext           string `query:"ext"`
+	RequireExt    string `query:"require_ext"`
+	Rank          string `query:"rank"`
 	Query         string `query:"q"`
 	MinBitrate    uint32 `query:"min_bitrate"`
 	MinSize       uint64 `query:"min_size"`
 	MaxSize       uint64 `query:"max_size"`
 	SlotAvailable string `query:"slot_available" enum:",true,false"`
+}
+
+func (p SearchFilterParams) toQuery(offset, limit int, dir string) SearchResultsQuery {
+	var slotPtr *bool
+	switch p.SlotAvailable {
+	case "true":
+		v := true
+		slotPtr = &v
+	case "false":
+		v := false
+		slotPtr = &v
+	}
+	return SearchResultsQuery{
+		Offset:        offset,
+		Limit:         limit,
+		Sort:          p.Sort,
+		Dir:           dir,
+		Ext:           p.Ext,
+		RequireExt:    p.RequireExt,
+		Rank:          p.Rank,
+		Query:         p.Query,
+		MinBitrate:    p.MinBitrate,
+		MinSize:       p.MinSize,
+		MaxSize:       p.MaxSize,
+		SlotAvailable: slotPtr,
+	}
+}
+
+type searchResultsInput struct {
+	ID     string `path:"id" minLength:"1"`
+	Offset int    `query:"offset" minimum:"0" default:"0"`
+	Limit  int    `query:"limit" minimum:"1" maximum:"500" default:"100"`
+	Dir    string `query:"dir" enum:",asc,desc" default:"asc"`
+	SearchFilterParams
 }
 
 type searchResultsOutput struct {
@@ -46,17 +79,11 @@ type searchResultsOutput struct {
 }
 
 type searchGroupedResultsInput struct {
-	ID            string `path:"id" minLength:"1"`
-	Offset        int    `query:"offset" minimum:"0" default:"0"`
-	Limit         int    `query:"limit" minimum:"1" maximum:"200" default:"30"`
-	Sort          string `query:"sort" enum:",size,bitrate,quality,duration,filename,dir,ext,username,user,country,speed,queue" default:""`
-	Dir           string `query:"dir" enum:",asc,desc" default:"desc"`
-	Ext           string `query:"ext"`
-	Query         string `query:"q"`
-	MinBitrate    uint32 `query:"min_bitrate"`
-	MinSize       uint64 `query:"min_size"`
-	MaxSize       uint64 `query:"max_size"`
-	SlotAvailable string `query:"slot_available" enum:",true,false"`
+	ID     string `path:"id" minLength:"1"`
+	Offset int    `query:"offset" minimum:"0" default:"0"`
+	Limit  int    `query:"limit" minimum:"1" maximum:"200" default:"30"`
+	Dir    string `query:"dir" enum:",asc,desc" default:"desc"`
+	SearchFilterParams
 }
 
 type searchGroupedResultsOutput struct {
@@ -205,27 +232,7 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 		if deps.Search == nil {
 			return nil, mapErr(ErrUnavailable)
 		}
-		var slotPtr *bool
-		switch in.SlotAvailable {
-		case "true":
-			v := true
-			slotPtr = &v
-		case "false":
-			v := false
-			slotPtr = &v
-		}
-		page, err := deps.Search.Results(ctx, in.ID, SearchResultsQuery{
-			Offset:        in.Offset,
-			Limit:         in.Limit,
-			Sort:          in.Sort,
-			Dir:           in.Dir,
-			Ext:           in.Ext,
-			Query:         in.Query,
-			MinBitrate:    in.MinBitrate,
-			MinSize:       in.MinSize,
-			MaxSize:       in.MaxSize,
-			SlotAvailable: slotPtr,
-		})
+		page, err := deps.Search.Results(ctx, in.ID, in.toQuery(in.Offset, in.Limit, in.Dir))
 		if err != nil {
 			return nil, mapErr(err)
 		}
@@ -245,27 +252,7 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 		if deps.Search == nil {
 			return nil, mapErr(ErrUnavailable)
 		}
-		var slotPtr *bool
-		switch in.SlotAvailable {
-		case "true":
-			v := true
-			slotPtr = &v
-		case "false":
-			v := false
-			slotPtr = &v
-		}
-		page, err := deps.Search.GroupedResults(ctx, in.ID, SearchResultsQuery{
-			Offset:        in.Offset,
-			Limit:         in.Limit,
-			Sort:          in.Sort,
-			Dir:           in.Dir,
-			Ext:           in.Ext,
-			Query:         in.Query,
-			MinBitrate:    in.MinBitrate,
-			MinSize:       in.MinSize,
-			MaxSize:       in.MaxSize,
-			SlotAvailable: slotPtr,
-		})
+		page, err := deps.Search.GroupedResults(ctx, in.ID, in.toQuery(in.Offset, in.Limit, in.Dir))
 		if err != nil {
 			return nil, mapErr(err)
 		}

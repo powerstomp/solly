@@ -372,6 +372,9 @@ func registerChatRoutes(api huma.API, deps Dependencies) {
 		if rooms.Available == nil {
 			rooms.Available = []RoomInfo{}
 		}
+		if rooms.PmPeers == nil {
+			rooms.PmPeers = []string{}
+		}
 		return &listRoomsOutput{Body: rooms}, nil
 	})
 

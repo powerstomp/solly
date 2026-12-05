@@ -413,6 +413,7 @@ export type RoomsSnapshot = {
     readonly $schema?: string;
     available: Array<RoomInfo> | null;
     joined: Array<string> | null;
+    pm_peers: Array<string> | null;
 };
 
 export type SayRoomInputBody = {
@@ -430,6 +431,7 @@ export type SearchFolderGroupDto = {
     ext: string;
     file_count: number;
     files: Array<SearchHitDto> | null;
+    has_log: boolean;
     is_private: boolean;
     is_vbr: boolean;
     sample_rate: number;
@@ -902,6 +904,7 @@ export type RescanSharesInputBodyWritable = {
 export type RoomsSnapshotWritable = {
     available: Array<RoomInfo> | null;
     joined: Array<string> | null;
+    pm_peers: Array<string> | null;
 };
 
 export type SayRoomInputBodyWritable = {
@@ -2131,9 +2134,11 @@ export type ListSearchGroupedResultsData = {
     query?: {
         offset?: number;
         limit?: number;
-        sort?: '' | 'size' | 'bitrate' | 'quality' | 'duration' | 'filename' | 'dir' | 'ext' | 'username' | 'user' | 'country' | 'speed' | 'queue';
         dir?: '' | 'asc' | 'desc';
+        sort?: '' | 'rank' | 'size' | 'bitrate' | 'quality' | 'duration' | 'filename' | 'dir' | 'ext' | 'username' | 'user' | 'country' | 'speed' | 'queue';
         ext?: string;
+        require_ext?: string;
+        rank?: string;
         q?: string;
         min_bitrate?: number;
         min_size?: number;
@@ -2169,9 +2174,11 @@ export type ListSearchResultsData = {
     query?: {
         offset?: number;
         limit?: number;
-        sort?: '' | 'size' | 'bitrate' | 'quality' | 'duration' | 'filename' | 'dir' | 'ext' | 'username' | 'user' | 'country' | 'speed' | 'queue';
         dir?: '' | 'asc' | 'desc';
+        sort?: '' | 'rank' | 'size' | 'bitrate' | 'quality' | 'duration' | 'filename' | 'dir' | 'ext' | 'username' | 'user' | 'country' | 'speed' | 'queue';
         ext?: string;
+        require_ext?: string;
+        rank?: string;
         q?: string;
         min_bitrate?: number;
         min_size?: number;

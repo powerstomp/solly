@@ -1,0 +1,331 @@
+<script lang="ts">
+  import { GripVertical, RotateCcw } from '@lucide/svelte';
+  import { uiPrefs } from '$lib/stores/preferences.svelte';
+  import type { BitDepthPreference, RankRuleId } from '$lib/stores/rankHelpers';
+
+  interface Props {
+    compact?: boolean;
+  }
+
+  let { compact = false }: Props = $props();
+
+  const RULE_LABELS: Record<RankRuleId, { title: string; hint: string }> = {
+    format: {
+      title: 'Format order',
+      hint: 'Comma list of extensions (supports "lossless")',
+    },
+    bitdepth: {
+      title: 'Bit depth',
+      hint: 'Preference among lossless files',
+    },
+    log: {
+      title: 'Folder has .log',
+      hint: 'Prefer folders with a .log companion file',
+    },
+    slot: {
+      title: 'Free upload slot',
+      hint: 'Prefer peers without a transfer queue',
+    },
+    speed: {
+      title: 'Upload speed',
+      hint: 'Prefer faster peer upload speeds',
+    },
+    queue: {
+      title: 'Shorter queue',
+      hint: 'Prefer smaller queue lengths',
+    },
+  };
+
+  let listEl = $state<HTMLDivElement | null>(null);
+  let dragIndex = $state<number | null>(null);
+  let dropIndex = $state<number | null>(null);
+
+  function targetIndexForY(clientY: number): number {
+    if (!listEl) return dragIndex ?? 0;
+    const rows = listEl.querySelectorAll<HTMLElement>('.rank-row');
+    for (let idx = 0; idx < rows.length; idx++) {
+      const rect = rows[idx]!.getBoundingClientRect();
+      if (clientY < rect.bottom) {
+        return idx;
+      }
+    }
+    return Math.max(0, rows.length - 1);
+  }
+
+  function handleHandlePointerDown(event: PointerEvent, index: number): void {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const pointerId = event.pointerId;
+    dragIndex = index;
+    dropIndex = index;
+
+    const onMove = (moveEv: PointerEvent) => {
+      if (moveEv.pointerId !== pointerId) return;
+      dropIndex = targetIndexForY(moveEv.clientY);
+    };
+
+    const finish = (endEv: PointerEvent) => {
+      if (endEv.pointerId !== pointerId) return;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      if (dragIndex !== null && dropIndex !== null && dragIndex !== dropIndex) {
+        uiPrefs.reorderRule(dragIndex, dropIndex);
+      }
+      dragIndex = null;
+      dropIndex = null;
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+  }
+
+  function handleHandleKeyDown(event: KeyboardEvent, index: number): void {
+    if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      uiPrefs.moveRule(index, -1);
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      uiPrefs.moveRule(index, 1);
+    }
+  }
+</script>
+
+<div class="rank-editor" class:compact class:dragging-active={dragIndex !== null}>
+  <div class="rank-head">
+    <span class="rank-caption">
+      Drag handles to set tie-breaker priority when <strong>Recommended</strong> sort is active.
+    </span>
+    <button
+      type="button"
+      class="btn btn-sm btn-ghost"
+      onclick={() => uiPrefs.resetRankDefaults()}
+      title="Restore default ranking order"
+    >
+      <RotateCcw size={12} />
+      Reset
+    </button>
+  </div>
+
+  <div class="rank-list" role="list" bind:this={listEl}>
+    {#each uiPrefs.searchRank.rules as rule, i (rule.id)}
+      {@const meta = RULE_LABELS[rule.id]}
+      {@const isDragging = dragIndex === i}
+      {@const dropBefore = dragIndex !== null && dropIndex === i && dragIndex > i}
+      {@const dropAfter = dragIndex !== null && dropIndex === i && dragIndex < i}
+      <div
+        class="rank-row"
+        role="listitem"
+        class:disabled={!rule.enabled}
+        class:is-dragging={isDragging}
+        class:drop-before={dropBefore}
+        class:drop-after={dropAfter}
+      >
+        <div class="rank-main">
+          <button
+            type="button"
+            class="drag-handle"
+            aria-label="Reorder {meta.title} (drag or use Up/Down arrow keys)"
+            title="Drag to reorder"
+            onpointerdown={(e) => handleHandlePointerDown(e, i)}
+            onkeydown={(e) => handleHandleKeyDown(e, i)}
+          >
+            <GripVertical size={14} />
+          </button>
+
+          <label class="rank-toggle">
+            <input
+              type="checkbox"
+              checked={rule.enabled}
+              onchange={() => uiPrefs.toggleRule(rule.id)}
+            />
+            <span class="rank-info">
+              <span class="rank-title">{meta.title}</span>
+              {#if !compact}
+                <span class="rank-hint">{meta.hint}</span>
+              {/if}
+            </span>
+          </label>
+        </div>
+
+        {#if rule.id === 'format' || rule.id === 'bitdepth'}
+          <div class="rank-controls">
+            {#if rule.id === 'format'}
+              <input
+                type="text"
+                class="field field-sm format-input"
+                value={uiPrefs.searchRank.formats}
+                oninput={(e) => uiPrefs.setFormats(e.currentTarget.value)}
+                placeholder="flac, lossless"
+                aria-label="Preferred formats in priority order"
+                disabled={!rule.enabled}
+              />
+            {:else if rule.id === 'bitdepth'}
+              <select
+                class="field field-sm depth-select"
+                value={uiPrefs.searchRank.bitDepth}
+                onchange={(e) => uiPrefs.setBitDepth(e.currentTarget.value as BitDepthPreference)}
+                aria-label="Preferred bit depth"
+                disabled={!rule.enabled}
+              >
+                <option value="16">16-bit first</option>
+                <option value="24">24-bit first</option>
+              </select>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    {/each}
+  </div>
+</div>
+
+<style>
+  .rank-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .rank-editor.dragging-active {
+    user-select: none;
+  }
+
+  .rank-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+
+  .rank-caption {
+    font-size: 12px;
+    color: var(--color-text-dim);
+  }
+
+  .rank-caption strong {
+    color: var(--color-text-muted);
+    font-weight: 600;
+  }
+
+  .rank-list {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--color-border);
+    border-radius: 6px;
+    overflow: hidden;
+    background-color: var(--color-surface);
+  }
+
+  .rank-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem;
+    padding: 0.45rem 0.6rem 0.45rem 0.4rem;
+    border-bottom: 1px solid var(--color-border);
+    transition:
+      background-color 110ms ease,
+      opacity 110ms ease;
+  }
+
+  .rank-row:last-child {
+    border-bottom: none;
+  }
+
+  .rank-row:hover {
+    background-color: var(--color-surface-elevated);
+  }
+
+  .rank-row.disabled {
+    opacity: 0.55;
+  }
+
+  .rank-row.is-dragging {
+    opacity: 0.4;
+    background-color: var(--color-accent-soft);
+  }
+
+  .rank-row.drop-before {
+    box-shadow: inset 0 2px 0 var(--color-accent);
+  }
+
+  .rank-row.drop-after {
+    box-shadow: inset 0 -2px 0 var(--color-accent);
+  }
+
+  .rank-main {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .drag-handle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0.15rem 0.1rem;
+    border: none;
+    background: transparent;
+    color: var(--color-text-dim);
+    cursor: grab;
+    touch-action: none;
+    flex-shrink: 0;
+  }
+
+  .drag-handle:hover {
+    color: var(--color-text-muted);
+  }
+
+  .dragging-active .drag-handle {
+    cursor: grabbing;
+  }
+
+  .rank-toggle {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    min-width: 0;
+    flex: 1;
+    cursor: pointer;
+  }
+
+  .rank-info {
+    display: flex;
+    flex-direction: column;
+    gap: 0.08rem;
+    min-width: 0;
+  }
+
+  .rank-title {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--color-text);
+  }
+
+  .rank-hint {
+    font-size: 11px;
+    color: var(--color-text-dim);
+  }
+
+  .rank-controls {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-shrink: 0;
+  }
+
+  .format-input {
+    width: 11rem;
+  }
+
+  .compact .format-input {
+    width: 9.25rem;
+  }
+
+  .depth-select {
+    width: 7.75rem;
+  }
+</style>

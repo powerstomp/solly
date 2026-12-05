@@ -334,6 +334,8 @@ type SearchResultsQuery struct {
 	Sort          string
 	Dir           string
 	Ext           string
+	RequireExt    string
+	Rank          string
 	Query         string
 	MinBitrate    uint32
 	MinSize       uint64
@@ -382,6 +384,7 @@ type SearchFolderGroupDTO struct {
 	BitDepth   uint8          `json:"bit_depth"`
 	IsVBR      bool           `json:"is_vbr"`
 	IsPrivate  bool           `json:"is_private"`
+	HasLog     bool           `json:"has_log"`
 	Files      []SearchHitDTO `json:"files"`
 }
 
@@ -497,10 +500,11 @@ type ChatMessageDTO struct {
 	Timestamp  time.Time `json:"timestamp"`
 }
 
-// RoomsSnapshot lists joined and known server chatrooms.
+// RoomsSnapshot lists joined and known server chatrooms plus persisted DM peers.
 type RoomsSnapshot struct {
 	Joined    []string   `json:"joined"`
 	Available []RoomInfo `json:"available"`
+	PmPeers   []string   `json:"pm_peers"`
 }
 
 // RoomInfo summarizes a Soulseek chatroom.

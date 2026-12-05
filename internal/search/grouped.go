@@ -17,6 +17,7 @@ type FolderGroup struct {
 	BitDepth   uint8        `json:"bit_depth"`
 	IsVBR      bool         `json:"is_vbr"`
 	IsPrivate  bool         `json:"is_private"`
+	HasLog     bool         `json:"has_log"`
 	Files      []ResultItem `json:"files"`
 }
 
@@ -51,16 +52,12 @@ type GroupedQueryResult struct {
 	Users        []UserGroup `json:"users"`
 }
 
-type peerDirKey struct {
-	peerID uint32
-	dir    string
-}
-
 type folderNode struct {
 	dir        string
 	totalSize  uint64
 	bestHit    uint32
 	isPrivate  bool
+	hasLog     bool
 	hitHead    int32
 	fileCount  int32
 	nextFolder int32
@@ -70,6 +67,7 @@ type userNode struct {
 	peerID      uint32
 	folderHead  int32
 	lastFolder  int32
+	bestFolder  int32
 	folderCount int
 	fileCount   int
 	totalSize   uint64
@@ -85,7 +83,13 @@ const linearFolderScanCap = 12
 // group with minimal allocations.
 func (s *Session) QueryGroupedResults(params QueryParams) GroupedQueryResult {
 	cf := compileFilter(params)
+	useRank := params.Sort == SortRank
+	var ranker compiledRanker
+	if useRank {
+		ranker = compileRanker(params.Rank)
+	}
 	snap := s.snapshot()
+	companions := scanFolderCompanions(&snap, params.RequireExts, true)
 
 	userIndex := make([]int32, len(snap.peers))
 	for i := range userIndex {
@@ -105,7 +109,7 @@ func (s *Session) QueryGroupedResults(params QueryParams) GroupedQueryResult {
 			continue
 		}
 		p := snap.peers[h.PeerID]
-		if !cf.matches(h, p) {
+		if !cf.matches(h, p) || !companions.matchesRequiredExt(h.PeerID, h.Dir) {
 			continue
 		}
 		totalHits++
@@ -118,37 +122,43 @@ func (s *Session) QueryGroupedResults(params QueryParams) GroupedQueryResult {
 				peerID:     h.PeerID,
 				folderHead: -1,
 				lastFolder: -1,
+				bestFolder: -1,
 			})
 		}
 
 		u := &users[ui]
 		u.fileCount++
 		u.totalSize += h.Size
-		if u.fileCount == 1 {
-			u.bestHit = uint32(i)
+		if h.Duration > u.bestDur {
 			u.bestDur = h.Duration
-		} else {
-			if compareHitQuality(h, snap.hits[u.bestHit]) > 0 {
-				u.bestHit = uint32(i)
-			}
-			if h.Duration > u.bestDur {
-				u.bestDur = h.Duration
-			}
 		}
 
-		fi := findOrAddFolder(u, h, uint32(i), &folderSlab, &bigFolders)
+		fi := findOrAddFolder(u, h, uint32(i), &folderSlab, &bigFolders, companions.folderHasLog(h.PeerID, h.Dir))
 		u.lastFolder = fi
 		fg := &folderSlab[fi]
 		fg.totalSize += h.Size
 		if h.IsPrivate {
 			fg.isPrivate = true
 		}
-		if fg.fileCount == 0 || compareHitQuality(h, snap.hits[fg.bestHit]) > 0 {
+		if fg.fileCount == 0 || isBetterFolderHit(useRank, ranker, h, snap.hits[fg.bestHit]) {
 			fg.bestHit = uint32(i)
 		}
 		fg.fileCount++
 		nextHit[i] = fg.hitHead
 		fg.hitHead = int32(i)
+	}
+
+	for ui := range users {
+		u := &users[ui]
+		p := snap.peers[u.peerID]
+		bestFi := u.folderHead
+		for cur := folderSlab[bestFi].nextFolder; cur >= 0; cur = folderSlab[cur].nextFolder {
+			if compareFolderNodes(useRank, ranker, &snap, folderSlab[cur], folderSlab[bestFi], p) < 0 {
+				bestFi = cur
+			}
+		}
+		u.bestFolder = bestFi
+		u.bestHit = folderSlab[bestFi].bestHit
 	}
 
 	totalUsers := len(users)
@@ -189,38 +199,21 @@ func (s *Session) QueryGroupedResults(params QueryParams) GroupedQueryResult {
 	} else {
 		desc := params.Dir == OrderDesc
 		cmpUsers := func(ia, ib uint32) int {
+			if useRank {
+				return compareRankedUsers(ranker, &snap, &users[ia], &users[ib], folderSlab)
+			}
 			return compareUserNodes(params.Sort, desc, &snap, &users[ia], &users[ib], folderSlab)
 		}
-		if limit > 0 && end <= 512 && end < totalUsers/4 {
-			top := make([]uint32, end)
-			for i := range end {
-				top[i] = uint32(i)
-			}
-			for i := end/2 - 1; i >= 0; i-- {
-				siftDownMax(top, i, cmpUsers)
-			}
-			for i := end; i < totalUsers; i++ {
-				idx := uint32(i)
-				if cmpUsers(idx, top[0]) < 0 {
-					top[0] = idx
-					siftDownMax(top, 0, cmpUsers)
-				}
-			}
-			slices.SortFunc(top, cmpUsers)
-			pageIDs = top[offset:end]
-		} else {
-			userOrder := make([]uint32, totalUsers)
-			for i := range totalUsers {
-				userOrder[i] = uint32(i)
-			}
-			slices.SortFunc(userOrder, cmpUsers)
-			pageIDs = userOrder[offset:end]
+		userOrder := make([]uint32, totalUsers)
+		for i := range totalUsers {
+			userOrder[i] = uint32(i)
 		}
+		pageIDs = selectTopPage(userOrder, offset, end, 512, cmpUsers)
 	}
 
 	out := make([]UserGroup, len(pageIDs))
 	for i, ui := range pageIDs {
-		out[i] = buildUserGroupFromSlabs(&snap, &users[ui], folderSlab, nextHit)
+		out[i] = buildUserGroupFromSlabs(useRank, ranker, &snap, &users[ui], folderSlab, nextHit)
 	}
 
 	return GroupedQueryResult{
@@ -242,6 +235,7 @@ func findOrAddFolder(
 	hitIdx uint32,
 	slab *[]folderNode,
 	bigFolders *map[peerDirKey]int32,
+	hasLog bool,
 ) int32 {
 	if u.lastFolder >= 0 && (*slab)[u.lastFolder].dir == h.Dir {
 		return u.lastFolder
@@ -251,7 +245,7 @@ func findOrAddFolder(
 		if fi, ok := (*bigFolders)[key]; ok {
 			return fi
 		}
-		fi := appendFolderNode(u, h, hitIdx, slab)
+		fi := appendFolderNode(u, h, hitIdx, slab, hasLog)
 		(*bigFolders)[key] = fi
 		return fi
 	}
@@ -270,26 +264,80 @@ func findOrAddFolder(
 			(*bigFolders)[peerDirKey{peerID: u.peerID, dir: (*slab)[cur].dir}] = cur
 		}
 		u.useMap = true
-		fi := appendFolderNode(u, h, hitIdx, slab)
+		fi := appendFolderNode(u, h, hitIdx, slab, hasLog)
 		(*bigFolders)[peerDirKey{peerID: u.peerID, dir: h.Dir}] = fi
 		return fi
 	}
 
-	return appendFolderNode(u, h, hitIdx, slab)
+	return appendFolderNode(u, h, hitIdx, slab, hasLog)
 }
 
-func appendFolderNode(u *userNode, h Hit, hitIdx uint32, slab *[]folderNode) int32 {
+func appendFolderNode(u *userNode, h Hit, hitIdx uint32, slab *[]folderNode, hasLog bool) int32 {
 	fi := int32(len(*slab))
 	*slab = append(*slab, folderNode{
 		dir:        h.Dir,
 		bestHit:    hitIdx,
 		isPrivate:  h.IsPrivate,
+		hasLog:     hasLog,
 		hitHead:    -1,
 		nextFolder: u.folderHead,
 	})
 	u.folderHead = fi
 	u.folderCount++
 	return fi
+}
+
+func isBetterFolderHit(useRank bool, ranker compiledRanker, cand, cur Hit) bool {
+	if useRank {
+		return ranker.compareWithinFolder(cand, cur) < 0
+	}
+	candAudio := isLikelyAudioHit(cand)
+	curAudio := isLikelyAudioHit(cur)
+	if candAudio != curAudio {
+		return candAudio
+	}
+	return compareHitQuality(cand, cur) > 0
+}
+
+func compareFolderNodes(
+	useRank bool,
+	ranker compiledRanker,
+	snap *sessionSnapshot,
+	fa, fb folderNode,
+	p Peer,
+) int {
+	if useRank {
+		if c := ranker.compareCandidates(
+			snap.hits[fa.bestHit], p, fa.hasLog,
+			snap.hits[fb.bestHit], p, fb.hasLog,
+		); c != 0 {
+			return c
+		}
+		return compareFold(fa.dir, fb.dir)
+	}
+	if c := compareHitQuality(snap.hits[fb.bestHit], snap.hits[fa.bestHit]); c != 0 {
+		return c
+	}
+	return compareFold(fa.dir, fb.dir)
+}
+
+func compareRankedUsers(
+	ranker compiledRanker,
+	snap *sessionSnapshot,
+	a, b *userNode,
+	slab []folderNode,
+) int {
+	pa := snap.peers[a.peerID]
+	pb := snap.peers[b.peerID]
+	fa := slab[a.bestFolder]
+	fb := slab[b.bestFolder]
+	if c := ranker.compareCandidates(
+		snap.hits[fa.bestHit], pa, fa.hasLog,
+		snap.hits[fb.bestHit], pb, fb.hasLog,
+	); c != 0 {
+		return c
+	}
+	return compareFold(pa.Username, pb.Username)
 }
 
 func compareUserNodes(
@@ -356,6 +404,8 @@ func compareUserNodes(
 }
 
 func buildUserGroupFromSlabs(
+	useRank bool,
+	ranker compiledRanker,
 	snap *sessionSnapshot,
 	u *userNode,
 	slab []folderNode,
@@ -370,11 +420,7 @@ func buildUserGroupFromSlabs(
 	}
 
 	slices.SortFunc(folderIndices, func(ia, ib int32) int {
-		fa, fb := slab[ia], slab[ib]
-		if c := compareHitQuality(snap.hits[fb.bestHit], snap.hits[fa.bestHit]); c != 0 {
-			return c
-		}
-		return compareFold(fa.dir, fb.dir)
+		return compareFolderNodes(useRank, ranker, snap, slab[ia], slab[ib], p)
 	})
 
 	folders := make([]FolderGroup, len(folderIndices))
@@ -405,6 +451,7 @@ func buildUserGroupFromSlabs(
 			BitDepth:   fBest.BitDepth,
 			IsVBR:      fBest.IsVBR,
 			IsPrivate:  fg.isPrivate,
+			HasLog:     fg.hasLog,
 			Files:      files,
 		}
 	}

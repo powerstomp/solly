@@ -2,6 +2,7 @@
   import { resource, watch } from 'runed';
   import { LoaderCircle, Play, Plus, Trash2 } from '@lucide/svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
+  import PageFrame from '$lib/components/PageFrame.svelte';
   import { unwrap } from '$lib/api/client';
   import {
     deleteSearchHistory,
@@ -122,8 +123,8 @@
   }
 </script>
 
-<section class="wishlists-page" aria-label="Wishlists and search history">
-  <form class="toolbar" onsubmit={addWishlist}>
+<PageFrame label="Wishlists and search history" onSubmit={addWishlist}>
+  {#snippet toolbar()}
     <input
       class="field grow"
       type="text"
@@ -139,7 +140,7 @@
       <Plus size={14} />
       Add Wishlist
     </button>
-  </form>
+  {/snippet}
 
   <div class="split-grid">
     <section class="panel list-panel" aria-label="Saved wishlists">
@@ -251,16 +252,9 @@
       {/if}
     </section>
   </div>
-</section>
+</PageFrame>
 
 <style>
-  .wishlists-page {
-    display: flex;
-    flex-direction: column;
-    height: 100%;
-    min-height: 0;
-  }
-
   .grow {
     flex: 1;
   }

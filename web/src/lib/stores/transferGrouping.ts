@@ -48,8 +48,21 @@ function recordState(counts: TransferStateCounts, state: string): void {
   else if (state === 'errored') counts.errored++;
 }
 
-function isActiveGroup(counts: TransferStateCounts): boolean {
-  return counts.transferring > 0 || counts.queued > 0;
+function groupPriority(counts: TransferStateCounts): number {
+  if (counts.transferring > 0) return 3;
+  if (counts.queued > 0) return 2;
+  if (counts.errored > 0 || counts.paused > 0) return 1;
+  return 0;
+}
+
+export function isAllCompletedGroup(counts: TransferStateCounts): boolean {
+  return (
+    counts.completed > 0 &&
+    counts.transferring === 0 &&
+    counts.queued === 0 &&
+    counts.paused === 0 &&
+    counts.errored === 0
+  );
 }
 
 export function folderKey(username: string, folder: string): string {
@@ -122,8 +135,8 @@ export function groupTransfersByUserAndFolder(items: ReadonlyArray<Snapshot>): T
       fg.items.sort((a, b) => a.virt_path.localeCompare(b.virt_path, undefined, { numeric: true }));
     }
     folders.sort((a, b) => {
-      const activeDiff = Number(isActiveGroup(b.counts)) - Number(isActiveGroup(a.counts));
-      if (activeDiff !== 0) return activeDiff;
+      const prioDiff = groupPriority(b.counts) - groupPriority(a.counts);
+      if (prioDiff !== 0) return prioDiff;
       return a.folder.localeCompare(b.folder, undefined, { numeric: true });
     });
     out.push({
@@ -138,8 +151,8 @@ export function groupTransfersByUserAndFolder(items: ReadonlyArray<Snapshot>): T
   }
 
   out.sort((a, b) => {
-    const activeDiff = Number(isActiveGroup(b.counts)) - Number(isActiveGroup(a.counts));
-    if (activeDiff !== 0) return activeDiff;
+    const prioDiff = groupPriority(b.counts) - groupPriority(a.counts);
+    if (prioDiff !== 0) return prioDiff;
     return a.username.localeCompare(b.username);
   });
 

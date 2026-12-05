@@ -265,6 +265,14 @@ func TestChatMessagesPaginationAndFTS5Triggers(t *testing.T) {
 		t.Fatalf("unexpected FTS hits for Miles: %+v", hits)
 	}
 
+	peers, err := db.ListPrivateMessagePeers(ctx)
+	if err != nil {
+		t.Fatalf("ListPrivateMessagePeers failed: %v", err)
+	}
+	if len(peers) != 1 || peers[0] != "alice" {
+		t.Fatalf("ListPrivateMessagePeers = %v, want [alice]", peers)
+	}
+
 	roomKind := ChatRoom
 	roomHits, err := db.SearchChatMessages(ctx, ChatSearchQuery{Query: "Miles", Kind: &roomKind, Channel: "jazz"})
 	if err != nil {

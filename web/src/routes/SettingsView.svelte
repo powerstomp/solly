@@ -2,9 +2,12 @@
   import { resource, watch } from 'runed';
   import { LoaderCircle, Plus, Save, Trash2 } from '@lucide/svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
+  import PageFrame from '$lib/components/PageFrame.svelte';
+  import RankingEditor from '$lib/components/RankingEditor.svelte';
   import { unwrap } from '$lib/api/client';
   import { getConfig, patchConfig } from '$lib/api/generated/sdk.gen';
   import type { ConfigPatchRequest, ConfigView, ShareDir } from '$lib/api/generated/types.gen';
+  import { uiPrefs } from '$lib/stores/preferences.svelte';
   import { daemonStatus } from '$lib/stores/status.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
 
@@ -127,286 +130,362 @@
   }
 </script>
 
-<section class="settings-page" aria-label="Settings">
-  {#if draft}
-    <form class="settings-form" onsubmit={handleSave}>
-      <div class="toolbar sticky-bar">
-        <strong>Daemon Configuration</strong>
-        <div class="spacer"></div>
-        <button
-          type="button"
-          class="btn btn-sm"
-          onclick={() => {
-            if (configRes.current) hydrate(configRes.current);
-          }}
-        >
-          Reset
-        </button>
-        <button type="submit" class="btn btn-sm btn-primary" disabled={saving}>
-          {#if saving}
-            <span class="spin" aria-hidden="true"><LoaderCircle size={13} /></span>
-            Saving...
-          {:else}
-            <Save size={13} />
-            Save & Apply
-          {/if}
-        </button>
-      </div>
+<PageFrame label="Settings">
+  {#snippet toolbar()}
+    <strong>Daemon Configuration</strong>
+    <span class="hint">Display preferences save in browser automatically</span>
+    <div class="spacer"></div>
+    <button
+      type="button"
+      class="btn btn-ghost"
+      disabled={!draft}
+      onclick={() => {
+        if (configRes.current) hydrate(configRes.current);
+      }}
+    >
+      Reset
+    </button>
+    <button
+      type="submit"
+      form="daemon-config-form"
+      class="btn btn-primary"
+      disabled={!draft || saving}
+    >
+      {#if saving}
+        <span class="spin" aria-hidden="true"><LoaderCircle size={14} /></span>
+        Saving...
+      {:else}
+        <Save size={14} />
+        Save & Apply
+      {/if}
+    </button>
+  {/snippet}
 
-      <div class="sections">
-        <fieldset class="panel sec">
-          <legend>Soulseek Account & Network</legend>
-          <div class="grid-2">
-            <label class="fg">
-              <span>Username</span>
-              <input class="field" type="text" bind:value={draft.username} />
-            </label>
-            <label class="fg">
-              <span>
-                Password
-                {#if draft.password_set}
-                  <em class="hint">(configured)</em>
-                {/if}
-              </span>
-              <input
-                class="field"
-                type="password"
-                bind:value={passwordDraft}
-                disabled={clearPassword}
-                placeholder={draft.password_set ? 'Leave blank to keep existing' : 'Enter password'}
-              />
-            </label>
-            <label class="fg">
-              <span>Server Address</span>
-              <input class="field" type="text" bind:value={draft.server_addr} />
-            </label>
-            <label class="fg">
-              <span>Peer Listen Port</span>
-              <input
-                class="field"
-                type="number"
-                min="1"
-                max="65535"
-                bind:value={draft.listen_port}
-              />
-            </label>
-          </div>
-          <div class="checks">
-            <label class="chk">
-              <input type="checkbox" bind:checked={draft.auto_connect} />
-              Auto-connect on startup
-            </label>
-            <label class="chk">
-              <input type="checkbox" bind:checked={clearPassword} />
-              Clear stored password
-            </label>
-          </div>
-          <label class="fg">
-            <span>Auto-join Rooms (comma-separated)</span>
-            <input class="field" type="text" bind:value={autoJoinText} />
-          </label>
-        </fieldset>
+  <div class="settings-scroll">
+    <div class="sections">
+      <fieldset class="panel sec">
+        <legend>
+          Interface & Display Preferences
+          <span class="badge">Saved in browser</span>
+        </legend>
 
-        <fieldset class="panel sec">
-          <legend>Directories</legend>
-          <div class="grid-2">
-            <label class="fg">
-              <span>Download Directory</span>
-              <input class="field" type="text" bind:value={draft.download_dir} />
-            </label>
-            <label class="fg">
-              <span>Incomplete Directory</span>
-              <input class="field" type="text" bind:value={draft.incomplete_dir} />
-            </label>
-            <label class="fg">
-              <span>Data Directory (SQLite)</span>
-              <input class="field" type="text" bind:value={draft.data_dir} />
-            </label>
-            <label class="fg">
-              <span>Share Ignore Filters (comma-separated)</span>
-              <input class="field" type="text" bind:value={filtersText} />
-            </label>
-          </div>
-          <div class="checks">
-            <label class="chk">
-              <input type="checkbox" bind:checked={draft.username_subfolders} />
-              Group downloads in username subfolders
-            </label>
-            <label class="chk">
-              <input type="checkbox" bind:checked={draft.rescan_on_startup} />
-              Rescan shares on startup
-            </label>
-          </div>
-        </fieldset>
-
-        <fieldset class="panel sec">
-          <legend>
-            Shared Directories
-            <button type="button" class="btn btn-sm" onclick={addShareRow}>
-              <Plus size={12} />
-              Add Share
-            </button>
-          </legend>
-          {#if (draft.shares ?? []).length === 0}
-            <p class="hint">No shared directories configured.</p>
-          {:else}
-            <div class="shares-list">
-              {#each draft.shares ?? [] as share, idx (idx)}
-                <div class="share-row">
-                  <input
-                    class="field"
-                    type="text"
-                    bind:value={share.virtual_name}
-                    placeholder="Virtual name"
-                    aria-label="Virtual share name"
-                  />
-                  <input
-                    class="field grow"
-                    type="text"
-                    bind:value={share.path}
-                    placeholder="Filesystem path"
-                    aria-label="Share disk path"
-                  />
-                  <label class="chk">
-                    <input type="checkbox" bind:checked={share.buddy_only} />
-                    Buddy only
-                  </label>
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-danger"
-                    onclick={() => removeShareRow(idx)}
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                </div>
-              {/each}
+        <div class="grid-2">
+          <div class="fg">
+            <span>Search Results Display</span>
+            <div class="seg-group" role="group" aria-label="Search results display layout">
+              <button
+                type="button"
+                class="seg-btn"
+                class:active={uiPrefs.searchLayout === 'grouped'}
+                onclick={() => uiPrefs.setSearchLayout('grouped')}
+              >
+                Grouped
+              </button>
+              <button
+                type="button"
+                class="seg-btn"
+                class:active={uiPrefs.searchLayout === 'flat'}
+                onclick={() => uiPrefs.setSearchLayout('flat')}
+              >
+                Flat
+              </button>
             </div>
-          {/if}
-        </fieldset>
+          </div>
 
-        <fieldset class="panel sec">
-          <legend>Transfers, Search & Limits</legend>
-          <div class="grid-3">
-            <label class="fg">
-              <span>Upload Slots</span>
-              <input class="field" type="number" min="0" bind:value={draft.upload_slots} />
-            </label>
-            <label class="fg">
-              <span>Max Download (KB/s, 0=unlim)</span>
-              <input
-                class="field"
-                type="number"
-                min="0"
-                bind:value={draft.max_download_speed_kbps}
-              />
-            </label>
-            <label class="fg">
-              <span>Max Upload (KB/s, 0=unlim)</span>
-              <input class="field" type="number" min="0" bind:value={draft.max_upload_speed_kbps} />
-            </label>
-            <label class="fg">
-              <span>Max Queue Size</span>
-              <input class="field" type="number" min="0" bind:value={draft.max_queue_size} />
-            </label>
-            <label class="fg">
-              <span>Max User Queue Files</span>
-              <input class="field" type="number" min="0" bind:value={draft.max_user_queue_files} />
-            </label>
-            <label class="fg">
-              <span>Max Search Results</span>
-              <input class="field" type="number" min="1" bind:value={draft.max_search_results} />
-            </label>
-            <label class="fg">
-              <span>Min Search Chars</span>
-              <input class="field" type="number" min="1" bind:value={draft.min_search_chars} />
-            </label>
-            <label class="fg">
-              <span>Max Peers</span>
-              <input class="field" type="number" min="1" bind:value={draft.max_peers} />
-            </label>
-            <label class="fg">
-              <span>Transfer Idle Timeout (s)</span>
-              <input
-                class="field"
-                type="number"
-                min="1"
-                bind:value={draft.transfer_idle_timeout_sec}
-              />
-            </label>
+          <div class="fg">
+            <span>Transfers Display (Downloads & Uploads)</span>
+            <div class="seg-group" role="group" aria-label="Transfers display layout">
+              <button
+                type="button"
+                class="seg-btn"
+                class:active={uiPrefs.transfersLayout === 'grouped'}
+                onclick={() => uiPrefs.setTransfersLayout('grouped')}
+              >
+                Grouped
+              </button>
+              <button
+                type="button"
+                class="seg-btn"
+                class:active={uiPrefs.transfersLayout === 'flat'}
+                onclick={() => uiPrefs.setTransfersLayout('flat')}
+              >
+                Flat
+              </button>
+            </div>
           </div>
-          <div class="checks">
-            <label class="chk">
-              <input type="checkbox" bind:checked={draft.search_enabled} />
-              Respond to inbound searches
-            </label>
-            <label class="chk">
-              <input type="checkbox" bind:checked={draft.reveal_buddy_shares} />
-              Reveal buddy shares as locked to public
-            </label>
-            <label class="chk">
-              <input type="checkbox" bind:checked={draft.prefer_buddies} />
-              Prioritize buddies in upload queue
-            </label>
-            <label class="chk">
-              <input type="checkbox" bind:checked={draft.buddies_no_limits} />
-              Bypass upload speed/queue limits for buddies
-            </label>
-          </div>
-        </fieldset>
+        </div>
 
-        <fieldset class="panel sec">
-          <legend>HTTP Control Plane & Profile</legend>
-          <div class="grid-2">
+        <div class="fg">
+          <span>Default Search Ranking</span>
+          <RankingEditor />
+        </div>
+      </fieldset>
+
+      {#if draft}
+        <form id="daemon-config-form" class="daemon-sections" onsubmit={handleSave}>
+          <fieldset class="panel sec">
+            <legend>Soulseek Account & Network</legend>
+            <div class="grid-2">
+              <label class="fg">
+                <span>Username</span>
+                <input class="field" type="text" bind:value={draft.username} />
+              </label>
+              <label class="fg">
+                <span>
+                  Password
+                  {#if draft.password_set}
+                    <em class="hint">(configured)</em>
+                  {/if}
+                </span>
+                <input
+                  class="field"
+                  type="password"
+                  bind:value={passwordDraft}
+                  disabled={clearPassword}
+                  placeholder={draft.password_set
+                    ? 'Leave blank to keep existing'
+                    : 'Enter password'}
+                />
+              </label>
+              <label class="fg">
+                <span>Server Address</span>
+                <input class="field" type="text" bind:value={draft.server_addr} />
+              </label>
+              <label class="fg">
+                <span>Peer Listen Port</span>
+                <input
+                  class="field"
+                  type="number"
+                  min="1"
+                  max="65535"
+                  bind:value={draft.listen_port}
+                />
+              </label>
+            </div>
+            <div class="checks">
+              <label class="chk">
+                <input type="checkbox" bind:checked={draft.auto_connect} />
+                Auto-connect on startup
+              </label>
+              <label class="chk">
+                <input type="checkbox" bind:checked={clearPassword} />
+                Clear stored password
+              </label>
+            </div>
             <label class="fg">
-              <span>HTTP Listen Address</span>
-              <input class="field" type="text" bind:value={draft.http_listen_addr} />
+              <span>Auto-join Rooms (comma-separated)</span>
+              <input class="field" type="text" bind:value={autoJoinText} />
+            </label>
+          </fieldset>
+
+          <fieldset class="panel sec">
+            <legend>Directories</legend>
+            <div class="grid-2">
+              <label class="fg">
+                <span>Download Directory</span>
+                <input class="field" type="text" bind:value={draft.download_dir} />
+              </label>
+              <label class="fg">
+                <span>Incomplete Directory</span>
+                <input class="field" type="text" bind:value={draft.incomplete_dir} />
+              </label>
+              <label class="fg">
+                <span>Data Directory (SQLite)</span>
+                <input class="field" type="text" bind:value={draft.data_dir} />
+              </label>
+              <label class="fg">
+                <span>Share Ignore Filters (comma-separated)</span>
+                <input class="field" type="text" bind:value={filtersText} />
+              </label>
+            </div>
+            <div class="checks">
+              <label class="chk">
+                <input type="checkbox" bind:checked={draft.username_subfolders} />
+                Group downloads in username subfolders
+              </label>
+              <label class="chk">
+                <input type="checkbox" bind:checked={draft.rescan_on_startup} />
+                Rescan shares on startup
+              </label>
+            </div>
+          </fieldset>
+
+          <fieldset class="panel sec">
+            <legend>
+              Shared Directories
+              <button type="button" class="btn btn-sm" onclick={addShareRow}>
+                <Plus size={12} />
+                Add Share
+              </button>
+            </legend>
+            {#if (draft.shares ?? []).length === 0}
+              <p class="hint">No shared directories configured.</p>
+            {:else}
+              <div class="shares-list">
+                {#each draft.shares ?? [] as share, idx (idx)}
+                  <div class="share-row">
+                    <input
+                      class="field"
+                      type="text"
+                      bind:value={share.virtual_name}
+                      placeholder="Virtual name"
+                      aria-label="Virtual share name"
+                    />
+                    <input
+                      class="field grow"
+                      type="text"
+                      bind:value={share.path}
+                      placeholder="Filesystem path"
+                      aria-label="Share disk path"
+                    />
+                    <label class="chk">
+                      <input type="checkbox" bind:checked={share.buddy_only} />
+                      Buddy only
+                    </label>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-danger"
+                      onclick={() => removeShareRow(idx)}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </fieldset>
+
+          <fieldset class="panel sec">
+            <legend>Transfers, Search & Limits</legend>
+            <div class="grid-3">
+              <label class="fg">
+                <span>Upload Slots</span>
+                <input class="field" type="number" min="0" bind:value={draft.upload_slots} />
+              </label>
+              <label class="fg">
+                <span>Max Download (KB/s, 0=unlim)</span>
+                <input
+                  class="field"
+                  type="number"
+                  min="0"
+                  bind:value={draft.max_download_speed_kbps}
+                />
+              </label>
+              <label class="fg">
+                <span>Max Upload (KB/s, 0=unlim)</span>
+                <input
+                  class="field"
+                  type="number"
+                  min="0"
+                  bind:value={draft.max_upload_speed_kbps}
+                />
+              </label>
+              <label class="fg">
+                <span>Max Queue Size</span>
+                <input class="field" type="number" min="0" bind:value={draft.max_queue_size} />
+              </label>
+              <label class="fg">
+                <span>Max User Queue Files</span>
+                <input
+                  class="field"
+                  type="number"
+                  min="0"
+                  bind:value={draft.max_user_queue_files}
+                />
+              </label>
+              <label class="fg">
+                <span>Max Search Results</span>
+                <input class="field" type="number" min="1" bind:value={draft.max_search_results} />
+              </label>
+              <label class="fg">
+                <span>Min Search Chars</span>
+                <input class="field" type="number" min="1" bind:value={draft.min_search_chars} />
+              </label>
+              <label class="fg">
+                <span>Max Peers</span>
+                <input class="field" type="number" min="1" bind:value={draft.max_peers} />
+              </label>
+              <label class="fg">
+                <span>Transfer Idle Timeout (s)</span>
+                <input
+                  class="field"
+                  type="number"
+                  min="1"
+                  bind:value={draft.transfer_idle_timeout_sec}
+                />
+              </label>
+            </div>
+            <div class="checks">
+              <label class="chk">
+                <input type="checkbox" bind:checked={draft.search_enabled} />
+                Respond to inbound searches
+              </label>
+              <label class="chk">
+                <input type="checkbox" bind:checked={draft.reveal_buddy_shares} />
+                Reveal buddy shares as locked to public
+              </label>
+              <label class="chk">
+                <input type="checkbox" bind:checked={draft.prefer_buddies} />
+                Prioritize buddies in upload queue
+              </label>
+              <label class="chk">
+                <input type="checkbox" bind:checked={draft.buddies_no_limits} />
+                Bypass upload speed/queue limits for buddies
+              </label>
+            </div>
+          </fieldset>
+
+          <fieldset class="panel sec">
+            <legend>HTTP Control Plane & Profile</legend>
+            <div class="grid-2">
+              <label class="fg">
+                <span>HTTP Listen Address</span>
+                <input class="field" type="text" bind:value={draft.http_listen_addr} />
+              </label>
+              <label class="fg">
+                <span>HTTP Auth Token</span>
+                <input class="field" type="password" bind:value={draft.http_auth_token} />
+              </label>
+            </div>
+            <label class="fg">
+              <span>Allowed Origins (comma-separated)</span>
+              <input class="field" type="text" bind:value={originsText} />
             </label>
             <label class="fg">
-              <span>HTTP Auth Token</span>
-              <input class="field" type="password" bind:value={draft.http_auth_token} />
+              <span>User Info Description</span>
+              <textarea class="field" rows="3" bind:value={draft.user_info_description}></textarea>
             </label>
-          </div>
-          <label class="fg">
-            <span>Allowed Origins (comma-separated)</span>
-            <input class="field" type="text" bind:value={originsText} />
-          </label>
-          <label class="fg">
-            <span>User Info Description</span>
-            <textarea class="field" rows="3" bind:value={draft.user_info_description}></textarea>
-          </label>
-        </fieldset>
-      </div>
-    </form>
-  {:else}
-    <LoadingState title="Loading daemon configuration..." />
-  {/if}
-</section>
+          </fieldset>
+        </form>
+      {:else}
+        <LoadingState title="Loading daemon configuration..." />
+      {/if}
+    </div>
+  </div>
+</PageFrame>
 
 <style>
-  .settings-page {
-    height: 100%;
+  .settings-scroll {
+    flex: 1;
+    min-height: 0;
     overflow-y: auto;
   }
 
-  .sticky-bar {
-    position: sticky;
-    top: 0;
-    z-index: 5;
-  }
-
-  .spacer {
-    flex: 1;
-  }
-
-  .sections {
+  .sections,
+  .daemon-sections {
     display: flex;
     flex-direction: column;
     gap: 0.875rem;
+  }
+
+  .sections {
     padding: 0.875rem;
     max-width: 64rem;
   }
 
   .sec {
+    margin: 0;
+    min-width: 0;
     padding: 0.875rem;
     display: flex;
     flex-direction: column;

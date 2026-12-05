@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/powerstomp/sovlseek/internal/api"
+	"github.com/powerstomp/sovlseek/internal/browse"
 	"github.com/powerstomp/sovlseek/internal/config"
 	"github.com/powerstomp/sovlseek/internal/events"
 	"github.com/powerstomp/sovlseek/internal/search"
@@ -657,5 +659,79 @@ func TestRescanSharesPublishesScanningTrueThenFalse(t *testing.T) {
 	}
 	if !states[0] || states[1] {
 		t.Fatalf("scanning event transition = %v, want [true false]", states)
+	}
+}
+
+func TestBrowseDownloadFolderCachedAndOfflineError(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.ListenPort = 0
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DownloadDir = filepath.Join(tmp, "dl")
+	cfg.IncompleteDir = filepath.Join(tmp, "inc")
+	cfg.AutoConnect = false
+	cfg.RescanOnStartup = false
+
+	ctx := context.Background()
+	d, err := newDaemon(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Start(ctx, true, true)
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = d.Shutdown(shutCtx)
+	}()
+
+	d.browseMgr.Set(browse.NewTree("halofan", []browse.Folder{
+		{
+			Path: `Music\SA-002`,
+			Files: []browse.RemoteFile{
+				{Name: "01 - intro.flac", Size: 100},
+				{Name: "07 - plaza Blue age.flac", Size: 200},
+				{Name: "SA-002.log", Size: 50},
+			},
+		},
+	}))
+
+	svc := browseService{d: d}
+	snaps, err := svc.DownloadFolder(ctx, "halofan", api.DownloadFolderRequest{
+		FolderPath: `Music\SA-002`,
+	})
+	if err != nil {
+		t.Fatalf("DownloadFolder cached failed: %v", err)
+	}
+	if len(snaps) != 3 {
+		t.Fatalf("queued %d files, want 3 (full folder)", len(snaps))
+	}
+
+	if _, err := svc.DownloadFolder(ctx, "uncached_peer", api.DownloadFolderRequest{
+		FolderPath: `Music\Unknown`,
+	}); !errors.Is(err, api.ErrUnavailable) {
+		t.Fatalf("expected ErrUnavailable when offline & uncached, got %v", err)
+	}
+
+	// Verify OnFolderContentsResponse wakes waiting folder fetches.
+	ch := make(chan *slsk.FolderContentsResponse, 1)
+	wKey := folderWaiterKey("peer1", `Music\SA-002`)
+	d.userMetaMu.Lock()
+	d.folderWaiters[wKey] = append(d.folderWaiters[wKey], ch)
+	d.userMetaMu.Unlock()
+	d.slskHandlers().OnFolderContentsResponse("peer1", &slsk.FolderContentsResponse{
+		Token:      42,
+		FolderPath: `Music\SA-002`,
+		Folders: []slsk.ShareFolder{{
+			Path:  `Music\SA-002`,
+			Files: []slsk.SharedFile{{Path: "01.flac", Size: 123}},
+		}},
+	})
+	select {
+	case resp := <-ch:
+		if len(resp.Folders) != 1 || len(resp.Folders[0].Files) != 1 {
+			t.Fatalf("unexpected folder response: %+v", resp)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for folder contents waiter delivery")
 	}
 }

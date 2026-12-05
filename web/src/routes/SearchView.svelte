@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Debounced, resource, watch } from 'runed';
+  import { Debounced, onClickOutside, resource, watch } from 'runed';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import {
     ArrowDown,
@@ -13,14 +13,20 @@
     Heart,
     History,
     LoaderCircle,
+    RefreshCw,
     RotateCcw,
     Search as SearchIcon,
+    SlidersHorizontal,
     X,
   } from '@lucide/svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
+  import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
+  import PageFrame from '$lib/components/PageFrame.svelte';
+  import RankingEditor from '$lib/components/RankingEditor.svelte';
   import { unwrap } from '$lib/api/client';
   import {
+    downloadBrowseFolder,
     listSearchGroupedResults,
     listSearchHistory,
     listSearchResults,
@@ -34,10 +40,10 @@
     SearchGroupedResultsPage,
     SearchHitDto,
     SearchResultsPage,
-    SearchSessionDto,
     SearchUserGroupDto,
     StartSearchRequest,
   } from '$lib/api/generated/types.gen';
+  import { uiPrefs } from '$lib/stores/preferences.svelte';
   import { router } from '$lib/stores/router.svelte';
   import { sse } from '$lib/stores/sse.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
@@ -46,6 +52,7 @@
 
   type SortCol =
     | ''
+    | 'rank'
     | 'size'
     | 'bitrate'
     | 'quality'
@@ -59,8 +66,18 @@
     | 'speed'
     | 'queue';
 
+  type FilterPreset = '' | 'lossless' | 'flac' | 'mp3-hq' | 'mp3' | 'other-lossy';
+
+  const FORMAT_PRESETS: Record<FilterPreset, { ext: string; minBitrate?: number }> = {
+    '': { ext: '' },
+    lossless: { ext: 'flac,wav,alac,aiff,ape,wv,dsf,dff' },
+    flac: { ext: 'flac' },
+    'mp3-hq': { ext: 'mp3', minBitrate: 320 },
+    mp3: { ext: 'mp3' },
+    'other-lossy': { ext: 'opus,ogg,aac,m4a' },
+  };
+
   let activeId = $state<string>(router.current.params['id'] ?? '');
-  let viewMode = $state<'grouped' | 'flat'>('grouped');
 
   let queryInput = $state('');
   let modeInput = $state<NonNullable<StartSearchRequest['mode']>>('global');
@@ -69,30 +86,56 @@
   let downloadingFolderKey = $state('');
 
   let showHistory = $state(false);
+  let showRankPopover = $state(false);
+  let rankBox = $state<HTMLElement | undefined>();
+  let rankToggleBtn = $state<HTMLButtonElement | undefined>();
+  let hasPendingUpdates = $state(false);
+  let autoRefreshUntil = $state(0);
 
   let filterQInput = $state('');
-  let filterFormat = $state('');
-  let filterMinBitrate = $state('');
+  let filterPreset = $state<FilterPreset>('');
   let freeSlotOnly = $state(false);
+  let requireLogOnly = $state(false);
 
   const debouncedFilterQ = new Debounced(() => filterQInput.trim(), 150);
   let filterQ = $derived(filterQInput.trim() ? debouncedFilterQ.current : '');
-  let filterMinBitrateNum = $derived(filterMinBitrate ? Number(filterMinBitrate) : undefined);
+  let filterFormat = $derived(FORMAT_PRESETS[filterPreset].ext);
+  let filterMinBitrateNum = $derived(FORMAT_PRESETS[filterPreset].minBitrate);
   let filterSlot = $derived<'' | 'true'>(freeSlotOnly ? 'true' : '');
+  let filterRequireExt = $derived(requireLogOnly ? 'log' : '');
 
-  let sortBy = $state<SortCol>('quality');
+  let sortBy = $state<SortCol>('rank');
   let sortDir = $state<'asc' | 'desc'>('desc');
   let offset = $state(0);
 
   const collapsedUsers = new SvelteSet<string>();
   const folderOverrides = new SvelteMap<string, boolean>();
 
-  let pageLimit = $derived(viewMode === 'grouped' ? 30 : 100);
+  let pageLimit = $derived(uiPrefs.searchLayout === 'grouped' ? 30 : 100);
+
+  onClickOutside(
+    () => rankBox,
+    (event) => {
+      if (rankToggleBtn && event.target instanceof Node && rankToggleBtn.contains(event.target)) {
+        return;
+      }
+      showRankPopover = false;
+    },
+  );
 
   watch(
-    () => [filterQ, filterFormat, filterMinBitrateNum, filterSlot] as const,
+    () =>
+      [
+        filterQ,
+        filterPreset,
+        filterSlot,
+        filterRequireExt,
+        uiPrefs.searchLayout,
+        uiPrefs.rankSpec,
+      ] as const,
     () => {
       offset = 0;
+      hasPendingUpdates = false;
     },
     { lazy: true },
   );
@@ -141,22 +184,40 @@
         void sessionsRes.refetch();
       }
       if (ev.search_id === activeId) {
-        if (viewMode === 'grouped') {
-          void groupedRes.refetch();
+        const isEmpty =
+          uiPrefs.searchLayout === 'grouped' ? userGroups.length === 0 : flatRows.length === 0;
+        if (isEmpty || Date.now() < autoRefreshUntil) {
+          hasPendingUpdates = false;
+          if (uiPrefs.searchLayout === 'grouped') {
+            void groupedRes.refetch();
+          } else {
+            void flatRes.refetch();
+          }
         } else {
-          void flatRes.refetch();
+          hasPendingUpdates = true;
         }
       }
     });
   });
+
+  function applyPendingUpdates(): void {
+    hasPendingUpdates = false;
+    if (uiPrefs.searchLayout === 'grouped') {
+      void groupedRes.refetch();
+    } else {
+      void flatRes.refetch();
+    }
+  }
 
   function buildQueryParams(params: {
     offset: number;
     limit: number;
     sort: SortCol;
     dir: 'asc' | 'desc';
+    rank: string;
     q: string;
     ext: string;
+    require_ext: string;
     min_bitrate: number | undefined;
     slot_available: '' | 'true' | 'false';
   }) {
@@ -166,8 +227,10 @@
       dir: params.dir,
     };
     if (params.sort) query.sort = params.sort;
+    if (params.sort === 'rank' && params.rank) query.rank = params.rank;
     if (params.q) query.q = params.q;
     if (params.ext) query.ext = params.ext;
+    if (params.require_ext) query.require_ext = params.require_ext;
     if (params.min_bitrate !== undefined) query.min_bitrate = params.min_bitrate;
     if (params.slot_available) query.slot_available = params.slot_available;
     return query;
@@ -175,14 +238,16 @@
 
   const groupedRes = resource(
     () => ({
-      active: viewMode === 'grouped' && Boolean(activeId),
+      active: uiPrefs.searchLayout === 'grouped' && Boolean(activeId),
       id: activeId,
       offset,
       limit: 30,
       sort: sortBy,
       dir: sortDir,
+      rank: sortBy === 'rank' ? uiPrefs.rankSpec : '',
       q: filterQ,
       ext: filterFormat,
+      require_ext: filterRequireExt,
       min_bitrate: filterMinBitrateNum,
       slot_available: filterSlot,
     }),
@@ -211,14 +276,16 @@
 
   const flatRes = resource(
     () => ({
-      active: viewMode === 'flat' && Boolean(activeId),
+      active: uiPrefs.searchLayout === 'flat' && Boolean(activeId),
       id: activeId,
       offset,
       limit: 100,
       sort: sortBy,
       dir: sortDir,
+      rank: sortBy === 'rank' ? uiPrefs.rankSpec : '',
       q: filterQ,
       ext: filterFormat,
+      require_ext: filterRequireExt,
       min_bitrate: filterMinBitrateNum,
       slot_available: filterSlot,
     }),
@@ -255,6 +322,7 @@
 
       const sess = await unwrap(startSearch({ body }));
       sessionsRes.mutate([sess, ...sessions.filter((s) => s.id !== sess.id)]);
+      autoRefreshUntil = Date.now() + 2000;
       selectTab(sess.id);
       queryInput = '';
       showHistory = false;
@@ -281,15 +349,10 @@
   function selectTab(id: string): void {
     activeId = id;
     offset = 0;
+    hasPendingUpdates = false;
     collapsedUsers.clear();
     folderOverrides.clear();
     router.navigate('search', id ? { id } : undefined, true);
-  }
-
-  function setViewMode(mode: 'grouped' | 'flat'): void {
-    if (viewMode === mode) return;
-    viewMode = mode;
-    offset = 0;
   }
 
   async function handleSaveWishlist(): Promise<void> {
@@ -322,18 +385,30 @@
     });
   }
 
-  async function downloadSearchFolder(folder: SearchFolderGroupDto, key: string): Promise<void> {
-    const files = folder.files ?? [];
-    if (files.length === 0 || downloadingFolderKey) return;
+  async function downloadSearchFolder(
+    username: string,
+    folder: SearchFolderGroupDto,
+    key: string,
+  ): Promise<void> {
+    if (!username || !folder.dir || downloadingFolderKey) return;
     downloadingFolderKey = key;
     try {
-      const reqs = files.map((f) => ({
-        username: f.username,
-        virt_path: f.virt_path,
-        size: f.size,
-      }));
-      const label = folder.dir.split(/[\\/]/).filter(Boolean).pop() ?? (folder.dir || 'folder');
-      await transfersStore.enqueueBatch(reqs, label);
+      const res = await unwrap(
+        downloadBrowseFolder({
+          path: { username },
+          body: { folder_path: folder.dir, recursive: false },
+        }),
+      );
+      await transfersStore.refresh();
+      const items = res.items ?? [];
+      if (items.length === 0) {
+        toasts.error('Remote folder is empty or unavailable');
+        return;
+      }
+      const label = folder.dir.split(/[\\/]/).filter(Boolean).pop() ?? folder.dir;
+      toasts.success(`Queued ${items.length} file${items.length === 1 ? '' : 's'} from ${label}`);
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Folder download failed');
     } finally {
       downloadingFolderKey = '';
     }
@@ -342,9 +417,9 @@
   function clearFilters(): void {
     filterQInput = '';
     debouncedFilterQ.setImmediately('');
-    filterFormat = '';
-    filterMinBitrate = '';
+    filterPreset = '';
     freeSlotOnly = false;
+    requireLogOnly = false;
     offset = 0;
   }
 
@@ -401,18 +476,21 @@
   let flatRows = $derived(flatRes.current?.items ?? []);
   let flatTotalHits = $derived(flatRes.current?.total ?? 0);
   let userGroups = $derived(groupedRes.current?.users ?? []);
+  let allUsersCollapsed = $derived(
+    userGroups.length > 0 && userGroups.every((ug) => collapsedUsers.has(ug.username)),
+  );
   let totalUsers = $derived(groupedRes.current?.total_users ?? 0);
   let totalFolders = $derived(groupedRes.current?.total_folders ?? 0);
   let groupedTotalHits = $derived(groupedRes.current?.total_hits ?? 0);
   let activeSession = $derived(sessions.find((s) => s.id === activeId));
-  let activeTotal = $derived(viewMode === 'grouped' ? totalUsers : flatTotalHits);
+  let activeTotal = $derived(uiPrefs.searchLayout === 'grouped' ? totalUsers : flatTotalHits);
   let hasActiveFilters = $derived(
-    Boolean(filterQ || filterFormat || filterMinBitrate || freeSlotOnly),
+    Boolean(filterQ || filterPreset || freeSlotOnly || requireLogOnly),
   );
 </script>
 
-<section class="search-page" aria-label="Search">
-  <form class="toolbar" onsubmit={handleStartSearch}>
+<PageFrame label="Search" onSubmit={handleStartSearch}>
+  {#snippet toolbar()}
     <input
       class="field query-input"
       type="search"
@@ -453,7 +531,7 @@
       <History size={14} />
       History
     </button>
-  </form>
+  {/snippet}
 
   {#if showHistory}
     <div class="history-bar">
@@ -522,137 +600,164 @@
   {/if}
 
   {#if activeSession}
-    <div class="filter-bar">
-      <div class="seg-group" role="group" aria-label="Result layout">
+    <div class="filter-shell">
+      <div class="filter-bar">
+        <input
+          class="field field-sm filter-text-input"
+          type="search"
+          bind:value={filterQInput}
+          placeholder="Filter file, folder, or user..."
+          aria-label="Filter results"
+        />
+
+        <select
+          class="field field-sm filter-select"
+          bind:value={filterPreset}
+          onchange={() => (offset = 0)}
+          aria-label="Format and quality filter"
+        >
+          <option value="">All formats</option>
+          <option value="lossless">Lossless</option>
+          <option value="flac">FLAC</option>
+          <option value="mp3-hq">MP3 320+</option>
+          <option value="mp3">All MP3</option>
+          <option value="other-lossy">Opus / OGG / AAC</option>
+        </select>
+
         <button
           type="button"
-          class="seg-btn"
-          class:active={viewMode === 'grouped'}
-          onclick={() => setViewMode('grouped')}
+          class="btn btn-sm filter-chip"
+          class:active={freeSlotOnly}
+          aria-pressed={freeSlotOnly}
+          onclick={() => {
+            freeSlotOnly = !freeSlotOnly;
+            offset = 0;
+          }}
+          title="Show only peers with an open upload slot"
         >
-          Grouped
+          Free slot
         </button>
+
         <button
           type="button"
-          class="seg-btn"
-          class:active={viewMode === 'flat'}
-          onclick={() => setViewMode('flat')}
+          class="btn btn-sm filter-chip"
+          class:active={requireLogOnly}
+          aria-pressed={requireLogOnly}
+          onclick={() => {
+            requireLogOnly = !requireLogOnly;
+            offset = 0;
+          }}
+          title="Only show folders containing a .log file"
         >
-          Flat
+          Has .log
         </button>
-      </div>
 
-      <input
-        class="field field-sm filter-text-input"
-        type="search"
-        bind:value={filterQInput}
-        placeholder="Filter file, folder, or user..."
-        aria-label="Filter results"
-      />
+        {#if hasActiveFilters}
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            onclick={clearFilters}
+            title="Clear active filters"
+          >
+            <RotateCcw size={12} />
+            Clear
+          </button>
+        {/if}
 
-      <select
-        class="field field-sm filter-select"
-        bind:value={filterFormat}
-        onchange={() => (offset = 0)}
-        aria-label="Audio format"
-      >
-        <option value="">All formats</option>
-        <option value="flac,wav,alac,aiff,ape,wv,dsf,dff">Lossless</option>
-        <option value="flac">FLAC</option>
-        <option value="mp3">MP3</option>
-        <option value="opus,ogg,aac,m4a">OGG / AAC / Opus</option>
-      </select>
+        {#if hasPendingUpdates}
+          <button
+            type="button"
+            class="btn btn-sm refresh-pill"
+            onclick={applyPendingUpdates}
+            title="New search results arrived — click to refresh view"
+          >
+            <RefreshCw size={12} />
+            New results
+          </button>
+        {/if}
 
-      <select
-        class="field field-sm filter-select"
-        bind:value={filterMinBitrate}
-        onchange={() => (offset = 0)}
-        aria-label="Minimum quality"
-      >
-        <option value="">Any quality</option>
-        <option value="128">128+ kbps</option>
-        <option value="192">192+ kbps</option>
-        <option value="256">256+ kbps</option>
-        <option value="320">320+ kbps</option>
-        <option value="700">CD+ (Lossless)</option>
-      </select>
+        <div class="filter-spacer"></div>
 
-      <button
-        type="button"
-        class="btn btn-sm filter-chip"
-        class:active={freeSlotOnly}
-        aria-pressed={freeSlotOnly}
-        onclick={() => {
-          freeSlotOnly = !freeSlotOnly;
-          offset = 0;
-        }}
-        title="Show only peers with an open upload slot"
-      >
-        Free slot
-      </button>
-
-      {#if hasActiveFilters}
-        <button
-          type="button"
-          class="btn btn-sm btn-ghost"
-          onclick={clearFilters}
-          title="Clear active filters"
-        >
-          <RotateCcw size={12} />
-          Clear
-        </button>
-      {/if}
-
-      <div class="filter-spacer"></div>
-
-      {#if viewMode === 'grouped'}
         <div class="sort-pair">
           <select
             class="field field-sm filter-select"
             bind:value={sortBy}
             onchange={() => (offset = 0)}
-            aria-label="Sort user groups"
+            aria-label="Sort results"
           >
-            <option value="quality">Sort: Quality</option>
+            <option value="rank">Sort: Recommended</option>
             <option value="speed">Sort: Speed</option>
             <option value="queue">Sort: Queue</option>
-            <option value="user">Sort: User</option>
             <option value="size">Sort: Size</option>
-            <option value="dir">Sort: Folder</option>
-            <option value="country">Sort: Country</option>
           </select>
+          {#if sortBy !== 'rank'}
+            <button
+              type="button"
+              class="btn btn-sm btn-icon"
+              title="Toggle sort direction"
+              aria-label="Toggle sort direction"
+              onclick={() => {
+                sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+                offset = 0;
+              }}
+            >
+              {#if sortDir === 'asc'}
+                <ArrowUp size={13} />
+              {:else}
+                <ArrowDown size={13} />
+              {/if}
+            </button>
+          {/if}
           <button
             type="button"
-            class="btn btn-sm btn-icon"
-            title="Toggle sort direction"
-            aria-label="Toggle sort direction"
-            onclick={() => {
-              sortDir = sortDir === 'asc' ? 'desc' : 'asc';
-              offset = 0;
-            }}
+            bind:this={rankToggleBtn}
+            class="btn btn-sm btn-ghost btn-icon"
+            class:rank-btn-active={showRankPopover}
+            title="Configure ranking priority"
+            aria-label="Configure ranking priority"
+            aria-expanded={showRankPopover}
+            onclick={() => (showRankPopover = !showRankPopover)}
           >
-            {#if sortDir === 'asc'}
-              <ArrowUp size={13} />
-            {:else}
-              <ArrowDown size={13} />
-            {/if}
+            <SlidersHorizontal size={13} />
           </button>
         </div>
-        {#if userGroups.length > 0}
-          <div class="group-toggle-pair">
-            <button type="button" class="btn btn-sm btn-ghost" onclick={expandAllGroups}>
-              Expand
-            </button>
-            <button type="button" class="btn btn-sm btn-ghost" onclick={collapseAllGroups}>
-              Collapse
+
+        {#if uiPrefs.searchLayout === 'grouped' && userGroups.length > 0}
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            onclick={() => (allUsersCollapsed ? expandAllGroups() : collapseAllGroups())}
+          >
+            {allUsersCollapsed ? 'Expand all' : 'Collapse all'}
+          </button>
+        {/if}
+      </div>
+
+      {#if showRankPopover}
+        <div class="rank-popover panel" bind:this={rankBox}>
+          <div class="rank-popover-head">
+            <strong>Search Ranking Rules</strong>
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              onclick={() => {
+                showRankPopover = false;
+                router.navigate('settings');
+              }}
+            >
+              All display settings
             </button>
           </div>
-        {/if}
+          <RankingEditor compact />
+        </div>
       {/if}
     </div>
 
     {#snippet filenameCell(hit: SearchHitDto)}
-      <span title={hit.virt_path}>{hit.filename}</span>
+      <span class="search-file-cell" title={hit.virt_path}>
+        <FileTypeIcon ext={hit.ext} name={hit.filename} />
+        <span class="search-file-name">{hit.filename}</span>
+      </span>
     {/snippet}
 
     {#snippet dirCell(hit: SearchHitDto)}
@@ -675,7 +780,7 @@
       <span class="user-cell">
         <span>{hit.username}</span>
         {#if hit.country}
-          <span class="badge">{hit.country}</span>
+          <span class="muted">{hit.country}</span>
         {/if}
       </span>
     {/snippet}
@@ -715,7 +820,7 @@
       </span>
     {/snippet}
 
-    {#if viewMode === 'grouped'}
+    {#if uiPrefs.searchLayout === 'grouped'}
       <div class="results-stage">
         {#if groupedRes.loading && userGroups.length > 0}
           <div class="loading-bar" aria-hidden="true"></div>
@@ -784,23 +889,26 @@
                   >
                     {ug.username}
                   </button>
-                  {#if ug.country}
-                    <span class="badge">{ug.country}</span>
-                  {/if}
                   {#if ug.slot_available}
                     <span class="badge badge-ok">Free</span>
                   {:else}
                     <span class="badge badge-warn tabular-nums">Q:{ug.queue_len}</span>
                   {/if}
-                  <span class="badge tabular-nums">{formatSpeed(ug.upload_speed)}</span>
-                  <span class="badge tabular-nums">{formatAudioQuality(ug)}</span>
+                  <span class="muted tabular-nums">
+                    {ug.country ? `${ug.country} · ` : ''}{formatSpeed(ug.upload_speed)}
+                  </span>
+                  {#if userCollapsed}
+                    <span class="muted tabular-nums">· {formatAudioQuality(ug)}</span>
+                  {/if}
 
                   <div class="filter-spacer"></div>
 
-                  <span class="muted tabular-nums">
-                    {ug.folder_count} folder{ug.folder_count === 1 ? '' : 's'} · {ug.file_count}
-                    file{ug.file_count === 1 ? '' : 's'} · {formatBytes(ug.total_size)}
-                  </span>
+                  {#if ug.folder_count > 1 || userCollapsed}
+                    <span class="muted tabular-nums">
+                      {ug.folder_count} folder{ug.folder_count === 1 ? '' : 's'} · {ug.file_count}
+                      file{ug.file_count === 1 ? '' : 's'} · {formatBytes(ug.total_size)}
+                    </span>
+                  {/if}
 
                   <button
                     type="button"
@@ -822,6 +930,7 @@
                       {@const fKey = folderGroupKey(ug.username, fg.dir)}
                       {@const folderCollapsed = isFolderCollapsed(ug, fKey)}
                       {@const parts = folderParts(fg.dir)}
+                      {@const folderQual = formatAudioQuality(fg)}
                       <div class="folder-block">
                         <div
                           class="folder-header clickable"
@@ -843,30 +952,42 @@
                               <ChevronDown size={13} />
                             {/if}
                           </span>
-                          <Folder size={13} />
+                          <span class="folder-icon" aria-hidden="true">
+                            <Folder size={13} />
+                          </span>
                           <span class="folder-label" title={fg.dir || '(root)'}>
                             <strong class="folder-name">{parts.name}</strong>
                             {#if parts.parent}
                               <span class="folder-parent">{parts.parent}</span>
                             {/if}
                           </span>
-                          <span class="badge tabular-nums">{formatAudioQuality(fg)}</span>
-                          <span class="muted tabular-nums">
-                            {fg.file_count} file{fg.file_count === 1 ? '' : 's'} ·{' '}
-                            {formatBytes(fg.total_size)}
-                          </span>
 
-                          <div class="filter-spacer"></div>
+                          <span class="folder-meta tabular-nums">
+                            {#if folderQual}
+                              <span class="folder-qual">{folderQual}</span>
+                              <span class="meta-sep" aria-hidden="true">·</span>
+                            {/if}
+                            {#if fg.has_log}
+                              <span class="badge badge-ok" title="Folder contains a .log file"
+                                >.log</span
+                              >
+                              <span class="meta-sep" aria-hidden="true">·</span>
+                            {/if}
+                            <span class="muted">
+                              {fg.file_count} file{fg.file_count === 1 ? '' : 's'} ·{' '}
+                              {formatBytes(fg.total_size)}
+                            </span>
+                          </span>
 
                           <span class="row-actions">
                             <button
                               type="button"
-                              class="btn btn-sm btn-primary"
-                              title="Download all matching files in folder"
+                              class="btn btn-sm btn-accent-soft"
+                              title="Download entire folder from peer"
                               disabled={downloadingFolderKey === fKey}
                               onclick={(e) => {
                                 e.stopPropagation();
-                                void downloadSearchFolder(fg, fKey);
+                                void downloadSearchFolder(ug.username, fg, fKey);
                               }}
                             >
                               {#if downloadingFolderKey === fKey}
@@ -899,7 +1020,12 @@
                             <tbody>
                               {#each fg.files ?? [] as hit (hit.virt_path)}
                                 <tr ondblclick={() => downloadHit(hit)}>
-                                  <td class="col-file" title={hit.virt_path}>{hit.filename}</td>
+                                  <td class="col-file" title={hit.virt_path}>
+                                    <span class="search-file-cell">
+                                      <FileTypeIcon ext={hit.ext} name={hit.filename} />
+                                      <span class="search-file-name">{hit.filename}</span>
+                                    </span>
+                                  </td>
                                   <td class="col-qual tabular-nums">{formatAudioQuality(hit)}</td>
                                   <td class="col-size tabular-nums">{formatBytes(hit.size)}</td>
                                   <td class="col-dur tabular-nums"
@@ -961,7 +1087,7 @@
 
     <footer class="pager">
       <span class="muted tabular-nums">
-        {#if viewMode === 'grouped'}
+        {#if uiPrefs.searchLayout === 'grouped'}
           Showing users {totalUsers === 0 ? 0 : offset + 1}–{Math.min(
             offset + pageLimit,
             totalUsers,
@@ -1005,16 +1131,9 @@
       </p>
     </div>
   {/if}
-</section>
+</PageFrame>
 
 <style>
-  .search-page {
-    display: flex;
-    flex-direction: column;
-    height: 100%;
-    min-height: 0;
-  }
-
   .query-input {
     flex: 1;
     min-width: 14rem;
@@ -1106,6 +1225,10 @@
     color: var(--color-text);
   }
 
+  .filter-shell {
+    position: relative;
+  }
+
   .filter-bar {
     display: flex;
     flex-wrap: nowrap;
@@ -1139,8 +1262,45 @@
     color: var(--color-accent);
   }
 
-  .sort-pair,
-  .group-toggle-pair {
+  .refresh-pill {
+    background-color: var(--color-accent-soft);
+    border-color: rgb(91 140 255 / 0.4);
+    color: var(--color-accent);
+    flex-shrink: 0;
+  }
+
+  .refresh-pill:hover {
+    background-color: rgb(91 140 255 / 0.24);
+  }
+
+  .rank-btn-active {
+    background-color: var(--color-accent-soft);
+    color: var(--color-accent);
+  }
+
+  .rank-popover {
+    position: absolute;
+    top: calc(100% + 0.35rem);
+    right: 0.875rem;
+    z-index: 30;
+    width: min(30rem, calc(100vw - 2rem));
+    padding: 0.75rem;
+    box-shadow: 0 12px 32px rgb(0 0 0 / 0.55);
+  }
+
+  .rank-popover-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-bottom: 0.5rem;
+  }
+
+  .rank-popover-head strong {
+    font-size: 13px;
+  }
+
+  .sort-pair {
     display: inline-flex;
     align-items: center;
     gap: 0.25rem;
@@ -1195,17 +1355,23 @@
     overflow: hidden;
   }
 
-  .user-header,
-  .folder-header {
+  .user-header {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 0.45rem;
     padding: 0.45rem 0.625rem;
+    background-color: var(--color-surface-elevated);
+    border-bottom: 1px solid var(--color-border);
   }
 
-  .user-header {
-    background-color: var(--color-surface-elevated);
+  .folder-header {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.45rem 0.625rem 0.45rem 1.5rem;
+    background-color: var(--color-surface);
     border-bottom: 1px solid var(--color-border);
   }
 
@@ -1229,18 +1395,19 @@
     border-top: 1px solid var(--color-border);
   }
 
-  .folder-header {
-    padding-left: 1.5rem;
-    background-color: var(--color-surface);
-    border-bottom: 1px solid var(--color-border);
-  }
-
   .toggle-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     padding: 0.15rem;
     color: var(--color-text-muted);
+    flex-shrink: 0;
+  }
+
+  .folder-icon {
+    display: inline-flex;
+    color: var(--color-text-muted);
+    flex-shrink: 0;
   }
 
   .user-link {
@@ -1259,15 +1426,17 @@
   }
 
   .folder-label {
+    flex: 1 1 16rem;
     display: inline-flex;
     align-items: baseline;
-    gap: 0.45rem;
+    gap: 0.5rem;
     min-width: 0;
-    max-width: 36rem;
     overflow: hidden;
   }
 
   .folder-name {
+    flex: 0 1 auto;
+    min-width: 0;
     font-size: 12.5px;
     font-weight: 600;
     white-space: nowrap;
@@ -1275,13 +1444,63 @@
     text-overflow: ellipsis;
   }
 
+  .folder-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    flex-shrink: 0;
+  }
+
+  .meta-sep {
+    color: var(--color-text-dim);
+    font-size: 12px;
+  }
+
+  .folder-qual {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--color-text-muted);
+  }
+
+  .search-file-cell {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .search-file-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .folder-parent {
+    flex: 0 8 auto;
+    min-width: 0;
+    max-width: 18rem;
     font-family: var(--font-mono);
     font-size: 11px;
     color: var(--color-text-dim);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  @media (max-width: 820px) {
+    .folder-header {
+      flex-wrap: wrap;
+      padding-left: 0.75rem;
+    }
+
+    .folder-label {
+      flex: 1 1 calc(100% - 3rem);
+    }
+
+    .folder-meta {
+      flex: 1 1 auto;
+    }
   }
 
   .nested-table {

@@ -1,0 +1,57 @@
+import { describe, expect, test } from 'bun:test';
+import {
+  createDefaultRankConfig,
+  moveRankRule,
+  normalizeRankConfig,
+  normalizeUiPreferences,
+  parsePreferredFormats,
+  reorderRankRule,
+  serializeRankSpec,
+} from '../src/lib/stores/rankHelpers';
+
+describe('rankHelpers', () => {
+  test('parses formats cleanly without hardcoding codecs', () => {
+    expect(parsePreferredFormats('.opus, FLAC lossless;opus')).toEqual([
+      'opus',
+      'flac',
+      'lossless',
+    ]);
+  });
+
+  test('serializes default rank spec in order', () => {
+    const cfg = createDefaultRankConfig();
+    expect(serializeRankSpec(cfg)).toBe('format:flac|lossless,bitdepth:16,log,slot,speed');
+  });
+
+  test('serializes custom order and bit depth', () => {
+    const cfg = createDefaultRankConfig();
+    cfg.formats = 'opus, flac';
+    cfg.bitDepth = '24';
+    // Move 'log' (index 2) up above 'bitdepth' (index 1)
+    cfg.rules = moveRankRule(cfg.rules, 2, -1);
+    expect(serializeRankSpec(cfg)).toBe('format:opus|flac,log,bitdepth:24,slot,speed');
+
+    // Drag 'speed' (index 4) to top (index 0)
+    cfg.rules = reorderRankRule(cfg.rules, 4, 0);
+    expect(serializeRankSpec(cfg)).toBe('speed,format:opus|flac,log,bitdepth:24,slot');
+  });
+
+  test('normalizes incomplete persisted preferences safely', () => {
+    const prefs = normalizeUiPreferences({
+      searchLayout: 'flat',
+      searchRank: normalizeRankConfig({
+        rules: [{ id: 'log', enabled: true }],
+      }),
+    });
+    expect(prefs.searchLayout).toBe('flat');
+    expect(prefs.transfersLayout).toBe('grouped');
+    expect(prefs.searchRank.rules.map((r) => r.id)).toEqual([
+      'log',
+      'format',
+      'bitdepth',
+      'slot',
+      'speed',
+      'queue',
+    ]);
+  });
+});
