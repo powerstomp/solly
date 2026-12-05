@@ -37,6 +37,7 @@ const (
 
 type searchReplyTask struct {
 	nm       *slsk.NetManager
+	source   slsk.MessageType
 	username string
 	token    uint32
 	query    string
@@ -217,6 +218,7 @@ func (d *daemon) Shutdown(ctx context.Context) error {
 	d.shuttingDown.Store(true)
 
 	// 2. Cancel background tickers/scans and flush active transfer checkpoints.
+	d.log.Info("disconnecting from Soulseek")
 	d.setWishlistInterval(0)
 	if d.bgCancel != nil {
 		d.bgCancel()
@@ -419,26 +421,47 @@ func (d *daemon) runSearchReplyWorker(ctx context.Context) {
 			if d.shuttingDown.Load() || task.nm == nil {
 				continue
 			}
+			debugEnabled := d.log.Enabled(ctx, slog.LevelDebug)
+			var evalStart time.Time
+			if debugEnabled {
+				evalStart = time.Now()
+			}
 			cfg := d.readSearchEvalConfig()
 			if !cfg.enabled {
+				if debugEnabled {
+					d.log.Debug("inbound search query", "src", task.source, "user", task.username, "token", task.token, "query", task.query, "skipped", "disabled")
+				}
 				continue
 			}
 			tier := d.policy.TierFor(task.username)
 			if tier == shares.PermBanned {
+				if debugEnabled {
+					d.log.Debug("inbound search query", "src", task.source, "user", task.username, "token", task.token, "query", task.query, "skipped", "banned")
+				}
 				continue
 			}
 			cat := d.sharesStore.Current()
-			if cat == nil {
-				continue
+			var res search.EvalResult
+			if cat != nil {
+				res = search.EvaluateInbound(cat, task.query, search.EvalOptions{
+					Tier:              tier,
+					RevealBuddyShares: cfg.revealBuddyShares,
+					MaxResults:        cfg.maxResults,
+					MinSearchChars:    cfg.minSearchChars,
+					ExcludedIndex:     d.excludedIndex.Load(),
+				})
 			}
-
-			res := search.EvaluateInbound(cat, task.query, search.EvalOptions{
-				Tier:              tier,
-				RevealBuddyShares: cfg.revealBuddyShares,
-				MaxResults:        cfg.maxResults,
-				MinSearchChars:    cfg.minSearchChars,
-				ExcludedIndex:     d.excludedIndex.Load(),
-			})
+			if debugEnabled {
+				d.log.Debug("inbound search query",
+					"src", task.source,
+					"user", task.username,
+					"token", task.token,
+					"query", task.query,
+					"hits", res.Total(),
+					"shared", cat != nil,
+					"eval_us", time.Since(evalStart).Microseconds(),
+				)
+			}
 			if res.Total() == 0 {
 				continue
 			}
@@ -454,8 +477,13 @@ func (d *daemon) runSearchReplyWorker(ctx context.Context) {
 				PrivateFiles:     entriesToSharedFiles(res.Private),
 			}
 			sendCtx, cancel := context.WithTimeout(ctx, searchReplyTimeout)
-			_ = task.nm.SendPeer(sendCtx, task.username, resp)
+			sendErr := task.nm.SendPeer(sendCtx, task.username, resp)
 			cancel()
+			if sendErr != nil {
+				d.log.Debug("failed to send inbound search reply", "user", task.username, "hits", res.Total(), "err", sendErr)
+			} else {
+				d.log.Debug("sent inbound search reply", "src", task.source, "user", task.username, "query", task.query, "public", len(res.Public), "private", len(res.Private))
+			}
 		}
 	}
 }
@@ -522,6 +550,7 @@ func (d *daemon) connectNet() error {
 	d.netErr = ""
 	d.netMu.Unlock()
 
+	d.log.Info("connecting to Soulseek", "server", cfg.ServerAddr, "slsk_port", cfg.ListenPort)
 	if err := nm.Start(d.lifecycleContext()); err != nil {
 		d.netMu.Lock()
 		if d.netMgr == nm {
@@ -544,6 +573,7 @@ func (d *daemon) disconnectNet() error {
 	if nm == nil {
 		return nil
 	}
+	d.log.Info("disconnecting from Soulseek")
 	d.setWishlistInterval(0)
 	d.transferMgr.SetOnline(context.Background(), false)
 	return nm.Close()
@@ -671,6 +701,7 @@ func (d *daemon) rescanShares(ctx context.Context, force bool) error {
 		scanner = d.scanner
 	}
 
+	scanStart := time.Now()
 	cat, err := scanner.RescanAndSwap(ctx, d.sharesStore, shares.ScanOptions{
 		Roots:   shareRootsFromConfig(cfg),
 		Filters: cfg.ShareFilters,
@@ -678,6 +709,8 @@ func (d *daemon) rescanShares(ctx context.Context, force bool) error {
 	if err != nil {
 		return err
 	}
+	numFolders, numFiles := cat.Stats(cfg.RevealBuddyShares)
+	d.log.Info("share scan finished", "files", numFiles, "folders", numFolders, "duration_ms", time.Since(scanStart).Milliseconds())
 	d.rebuildBrowseCache(cat, cfg.RevealBuddyShares)
 	d.rebuildExcludedIndex(cat)
 
@@ -720,6 +753,11 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 			if nm := d.currentNet(); nm != nil {
 				lp = nm.ListenPort()
 			}
+			if err != nil {
+				d.log.Warn("Soulseek state transition", "state", state.String(), "slsk_port", lp, "err", err)
+			} else {
+				d.log.Info("Soulseek state transition", "state", state.String(), "slsk_port", lp)
+			}
 			d.broker.Publish(events.TypeConnStatus, events.ConnStatusPayload{
 				State:      state.String(),
 				Username:   cfg.Username,
@@ -759,15 +797,8 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 			})
 		},
 
-		OnFileSearchRequest: func(_ context.Context, _ slsk.MessageType, username string, token uint32, query string) {
+		OnFileSearchRequest: func(ctx context.Context, source slsk.MessageType, username string, token uint32, query string) {
 			if d.shuttingDown.Load() {
-				return
-			}
-			cfg := d.readSearchEvalConfig()
-			if !cfg.enabled {
-				return
-			}
-			if d.policy.TierFor(username) == shares.PermBanned {
 				return
 			}
 			nm := d.currentNet()
@@ -775,9 +806,9 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 				return
 			}
 			select {
-			case d.searchReplyCh <- searchReplyTask{nm: nm, username: username, token: token, query: query}:
+			case d.searchReplyCh <- searchReplyTask{nm: nm, source: source, username: username, token: token, query: query}:
 			default:
-				// Drop inbound search task if worker queue is saturated.
+				d.log.Debug("inbound search query dropped", "src", source, "user", username, "token", token, "query", query, "reason", "queue_full")
 			}
 		},
 
@@ -785,6 +816,7 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 			if d.shuttingDown.Load() {
 				return
 			}
+			d.log.Debug("received outbound search response", "user", username, "token", msg.Token, "public", len(msg.PublicFiles), "private", len(msg.PrivateFiles), "slot_available", msg.SlotAvailable)
 			files := make([]search.ResponseFile, 0, len(msg.PublicFiles)+len(msg.PrivateFiles))
 			for _, f := range msg.PublicFiles {
 				files = append(files, sharedFileToSearchFile(f, false))
@@ -868,14 +900,17 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 		},
 
 		OnExcludedSearchPhrases: func(phrases []string) {
+			d.log.Debug("excluded search phrases updated", "count", len(phrases), "phrases", phrases)
 			d.setExcludedPhrases(phrases)
 		},
 
 		OnWishlistInterval: func(seconds uint32) {
+			d.log.Debug("wishlist search interval updated", "seconds", seconds)
 			d.setWishlistInterval(time.Duration(seconds) * time.Second)
 		},
 
 		OnQueueUpload: func(username string, addr netip.AddrPort, msg *slsk.QueueUpload) {
+			d.log.Debug("inbound queue upload request", "user", username, "file", msg.FilePath)
 			d.transferMgr.HandleQueueUpload(context.Background(), username, addr.Addr().String(), msg.FilePath)
 		},
 
@@ -893,6 +928,7 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 				dir = transfers.DirUpload
 			}
 			allowed, reason := d.transferMgr.HandleTransferRequest(context.Background(), username, "", dir, msg.Token, msg.FilePath, msg.FileSize)
+			d.log.Debug("inbound transfer request", "user", username, "dir", msg.Direction, "file", msg.FilePath, "size", msg.FileSize, "allowed", allowed, "reason", reason)
 			d.dispatchAsync(5*time.Second, func(ctx context.Context) {
 				if nm := d.currentNet(); nm != nil {
 					_ = nm.SendPeer(ctx, username, &slsk.TransferResponse{
@@ -1033,6 +1069,7 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 		},
 
 		OnRoomList: func(msg *slsk.RoomList) {
+			d.log.Debug("received room list", "count", len(msg.Rooms))
 			rooms := make([]api.RoomInfo, 0, len(msg.Rooms))
 			for _, r := range msg.Rooms {
 				rooms = append(rooms, api.RoomInfo{Name: r.Name, Users: r.NumUsers})

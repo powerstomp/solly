@@ -400,6 +400,7 @@ func (m *NetManager) adoptParentIfReady(dc *distribConn) {
 	if acceptMore {
 		_ = m.sendServerRaw(&AcceptChildren{Accept: true})
 	}
+	m.log.Debug("slsk: distrib parent adopted", "parent", dc.username, "branch_level", bl, "branch_root", br, "children", len(children))
 
 	lvlBytes, _ := (&DistribBranchLevel{Level: bl}).Pack()
 	rootBytes, _ := (&DistribBranchRoot{RootUsername: br}).Pack()
@@ -440,6 +441,9 @@ func (m *NetManager) handleServerEmbeddedMessage(ctx context.Context, msg *Embed
 	if becameServerParent && acceptMore {
 		_ = m.sendServerRaw(&AcceptChildren{Accept: true})
 	}
+	if becameServerParent {
+		m.log.Debug("slsk: promoted to distrib server parent", "accept_children", acceptMore)
+	}
 
 	frame := EncodeUint8Frame(CodeDistribSearch, msg.DistribMessage)
 	for _, ch := range children {
@@ -465,6 +469,9 @@ func (m *NetManager) onDistribClosed(dc *distribConn) {
 	}
 	m.distribMu.Unlock()
 
+	if wasParent || wasChild {
+		m.log.Debug("slsk: distrib connection closed", "user", dc.username, "was_parent", wasParent, "was_child", wasChild)
+	}
 	if wasParent && m.State() == StateOnline {
 		m.sendHaveNoParent()
 	}

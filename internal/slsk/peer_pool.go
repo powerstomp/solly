@@ -389,6 +389,7 @@ func (m *NetManager) handleConnectToPeer(ctx context.Context, msg *ConnectToPeer
 		var d net.Dialer
 		c, err := d.DialContext(dialCtx, "tcp", msg.Addr.String())
 		if err != nil {
+			m.log.Debug("slsk: ConnectToPeer dial failed", "user", msg.Username, "type", msg.ConnType, "addr", msg.Addr.String(), "err", err)
 			_ = m.sendServerRaw(&CantConnectToPeer{Token: msg.Token, Username: msg.Username})
 			return
 		}
@@ -424,6 +425,7 @@ func (m *NetManager) acceptLoop(ctx context.Context, ln net.Listener) {
 		total := len(m.peers) + len(m.secondaryPeers)
 		m.peerMu.Unlock()
 		if total >= m.cfg.MaxPeers {
+			m.log.Debug("slsk: peer capacity reached; rejecting incoming conn", "remote", conn.RemoteAddr().String(), "max_peers", m.cfg.MaxPeers)
 			_ = conn.Close()
 			continue
 		}

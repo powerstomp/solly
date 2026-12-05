@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -153,6 +154,7 @@ func (m *NetManager) serverLoop(ctx context.Context) {
 			_ = tc.SetKeepAlive(true)
 			_ = tc.SetKeepAlivePeriod(10 * time.Second)
 		}
+		m.log.Info("slsk: server TCP connected", "addr", m.cfg.ServerAddr)
 
 		authFailed, relogged, sessionErr := m.runServerSession(ctx, conn)
 		m.cleanupAfterServerDisconnect()
@@ -167,6 +169,9 @@ func (m *NetManager) serverLoop(ctx context.Context) {
 		if relogged {
 			m.setState(StateDisconnected, errors.New("slsk: relogged elsewhere"))
 			return
+		}
+		if sessionErr != nil {
+			m.log.Warn("slsk: server session disconnected", "err", sessionErr)
 		}
 
 		// Reset backoff if we had reached online previously (sessionErr != nil on drop).
@@ -259,7 +264,11 @@ func (m *NetManager) runServerSession(ctx context.Context, conn net.Conn) (authF
 			continue
 		}
 		if msg == nil {
+			m.log.Debug("slsk: ignored unhandled server message", "code", code, "bytes", len(payload))
 			continue
+		}
+		if m.log.Enabled(ctx, slog.LevelDebug) && code != CodeEmbeddedMessage && code != CodeFileSearch {
+			m.log.Debug("slsk: server message received", "code", code)
 		}
 
 		authErr, rl := m.handleServerMessage(ctx, msg, listenPort)
@@ -299,11 +308,13 @@ func (m *NetManager) handleServerMessage(ctx context.Context, msg ServerMessage,
 	switch v := msg.(type) {
 	case *Login:
 		if !v.Success {
+			m.log.Warn("slsk: login rejected", "reason", v.RejectionReason, "detail", v.RejectionDetail)
 			if m.handlers.OnLogin != nil {
 				m.handlers.OnLogin(v)
 			}
 			return formatLoginRejectError(v), false
 		}
+		m.log.Info("slsk: logged in", "ip", v.IPAddress, "supporter", v.IsSupporter)
 		m.setState(StateOnline, nil)
 		if v.IPAddress.IsValid() {
 			m.addrMu.Lock()
@@ -320,6 +331,7 @@ func (m *NetManager) handleServerMessage(ctx context.Context, msg ServerMessage,
 		}
 
 	case *Relogged:
+		m.log.Warn("slsk: relogged elsewhere")
 		if m.handlers.OnRelogged != nil {
 			m.handlers.OnRelogged()
 		}
@@ -375,15 +387,19 @@ func (m *NetManager) handleServerMessage(ctx context.Context, msg ServerMessage,
 		m.handleServerEmbeddedMessage(ctx, v)
 
 	case *PossibleParents:
+		m.log.Debug("slsk: received PossibleParents", "count", len(v.Candidates))
 		m.handlePossibleParents(ctx, v.Candidates)
 
 	case *ParentMinSpeed:
+		m.log.Debug("slsk: received ParentMinSpeed", "speed", v.Speed)
 		m.updateDistribMinSpeed(v.Speed)
 
 	case *ParentSpeedRatio:
+		m.log.Debug("slsk: received ParentSpeedRatio", "ratio", v.Ratio)
 		m.updateDistribSpeedRatio(v.Ratio)
 
 	case *ResetDistributed:
+		m.log.Debug("slsk: received ResetDistributed")
 		m.resetDistributed()
 
 	case *SayChatroom:

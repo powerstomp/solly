@@ -206,7 +206,8 @@ func (s configService) apply(ctx context.Context, prev, next config.Config) (con
 
 	s.d.transferMgr.UpdateConfig(transfersConfigFromApp(next))
 
-	if !slices.Equal(prev.Shares, next.Shares) || !slices.Equal(prev.ShareFilters, next.ShareFilters) {
+	sharesChanged := !slices.Equal(prev.Shares, next.Shares) || !slices.Equal(prev.ShareFilters, next.ShareFilters)
+	if sharesChanged {
 		s.d.spawnBackground(func(bgCtx context.Context) {
 			_ = s.d.rescanShares(bgCtx, false)
 		})
@@ -229,6 +230,9 @@ func (s configService) apply(ctx context.Context, prev, next config.Config) (con
 		prev.MaxPeers != next.MaxPeers ||
 		prev.MaxBrowseFrameMB != next.MaxBrowseFrameMB ||
 		prev.MaxBrowseDecompressedMB != next.MaxBrowseDecompressedMB
+	if netChanged || sharesChanged {
+		s.d.log.Info("configuration updated", "net_changed", netChanged, "shares_changed", sharesChanged, "server", next.ServerAddr, "slsk_port", next.ListenPort)
+	}
 	if netChanged {
 		if s.d.currentNet() != nil {
 			_ = s.d.disconnectNet()
@@ -370,7 +374,11 @@ func (s searchService) StartSearch(ctx context.Context, req api.StartSearchReque
 		}
 		if sendErr != nil {
 			s.d.log.Warn("send outbound search", "err", sendErr)
+		} else {
+			s.d.log.Debug("outbound search sent", "id", sess.ID, "mode", mode, "token", sess.Token, "query", sess.Query)
 		}
+	} else {
+		s.d.log.Debug("outbound search created while offline", "id", sess.ID, "mode", mode, "query", sess.Query)
 	}
 
 	return toSearchSessionDTO(sess.Summary()), nil

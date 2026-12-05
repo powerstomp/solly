@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -93,10 +94,10 @@ func run(args []string) error {
 }
 
 func parseLogLevel(lvl string) slog.Level {
-	switch lvl {
+	switch strings.ToLower(strings.TrimSpace(lvl)) {
 	case "debug":
 		return slog.LevelDebug
-	case "warn":
+	case "warn", "warning":
 		return slog.LevelWarn
 	case "error":
 		return slog.LevelError

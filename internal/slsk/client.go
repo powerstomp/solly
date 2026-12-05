@@ -382,6 +382,7 @@ func (m *NetManager) Start(ctx context.Context) error {
 	m.wg.Go(func() { m.acceptLoop(runCtx, ln) })
 	m.wg.Go(func() { m.peerReapLoop(runCtx) })
 	m.wg.Go(func() { m.serverLoop(runCtx) })
+	m.log.Debug("slsk: NetManager started", "listen_addr", ln.Addr().String(), "server", m.cfg.ServerAddr)
 	return nil
 }
 
