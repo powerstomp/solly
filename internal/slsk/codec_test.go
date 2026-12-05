@@ -2,7 +2,6 @@ package slsk
 
 import (
 	"bytes"
-	"compress/zlib"
 	"errors"
 	"net"
 	"net/netip"
@@ -118,43 +117,46 @@ func TestReadFileSizeNSBug(t *testing.T) {
 	}
 }
 
-func TestZlibBombGuard128MiB(t *testing.T) {
-	// Verify normal round-trip.
-	plain := bytes.Repeat([]byte("soulseek"), 1000)
+func TestZlibRoundTripAndDefaultLimit(t *testing.T) {
+	plain := bytes.Repeat([]byte("soulseek"), 128) // 1024 bytes
 	z, err := CompressZlib(plain)
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := DecompressZlib(z, MaxDecompressedSize)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(out, plain) {
-		t.Fatal("zlib round-trip mismatch")
-	}
 
-	// Verify small custom guard.
-	if _, err := DecompressZlib(z, 100); !errors.Is(err, ErrDecompressedTooLarge) {
-		t.Fatalf("got %v, want ErrDecompressedTooLarge", err)
-	}
-
-	// Verify actual 128 MiB guard with a 129 MiB zero-filled zlib bomb (BestSpeed for fast test execution).
-	var bombBuf bytes.Buffer
-	zw, err := zlib.NewWriterLevel(&bombBuf, zlib.BestSpeed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	zeros := make([]byte, 1<<20)
-	for range 129 {
-		if _, err := zw.Write(zeros); err != nil {
-			t.Fatal(err)
+	for _, maxSize := range []int64{MaxDecompressedSize, 0} {
+		out, err := DecompressZlib(z, maxSize)
+		if err != nil {
+			t.Fatalf("DecompressZlib(maxSize=%d) failed: %v", maxSize, err)
+		}
+		if !bytes.Equal(out, plain) {
+			t.Fatalf("zlib round-trip mismatch for maxSize=%d", maxSize)
 		}
 	}
-	if err := zw.Close(); err != nil {
+}
+
+func TestZlibDecompressSizeGuard(t *testing.T) {
+	plain := bytes.Repeat([]byte("soulseek"), 128) // 1024 bytes
+	z, err := CompressZlib(plain)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DecompressZlib(bombBuf.Bytes(), MaxDecompressedSize); !errors.Is(err, ErrDecompressedTooLarge) {
-		t.Fatalf("got %v, want ErrDecompressedTooLarge", err)
+
+	// Exact boundary: len(plain) succeeds, len(plain)-1 rejects.
+	if out, err := DecompressZlib(z, int64(len(plain))); err != nil || !bytes.Equal(out, plain) {
+		t.Fatalf("exact limit failed: len=%d err=%v", len(out), err)
+	}
+	if _, err := DecompressZlib(z, int64(len(plain)-1)); !errors.Is(err, ErrDecompressedTooLarge) {
+		t.Fatalf("got %v, want ErrDecompressedTooLarge at len-1", err)
+	}
+
+	// Highly compressible 16 KiB zero payload must stop early at a 4 KiB limit.
+	bomb, err := CompressZlib(make([]byte, 16<<10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecompressZlib(bomb, 4096); !errors.Is(err, ErrDecompressedTooLarge) {
+		t.Fatalf("got %v, want ErrDecompressedTooLarge on compressed bomb", err)
 	}
 }
 

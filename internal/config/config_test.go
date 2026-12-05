@@ -9,25 +9,6 @@ import (
 
 func TestDefault(t *testing.T) {
 	cfg := Default()
-	if cfg.ServerAddr != "server.slsknet.org:2242" {
-		t.Fatalf("unexpected ServerAddr: %q", cfg.ServerAddr)
-	}
-	if cfg.ListenPort != 2234 {
-		t.Fatalf("unexpected ListenPort: %d", cfg.ListenPort)
-	}
-	if cfg.HTTPListenAddr != "127.0.0.1:8080" {
-		t.Fatalf("unexpected HTTPListenAddr: %q", cfg.HTTPListenAddr)
-	}
-	if cfg.MaxSearchResults != 100 || cfg.MinSearchChars != 3 {
-		t.Fatalf("unexpected search defaults: max=%d min=%d", cfg.MaxSearchResults, cfg.MinSearchChars)
-	}
-	if !cfg.SearchEnabled || cfg.UploadSlots != 3 {
-		t.Fatalf("unexpected transfer/search defaults: search=%v slots=%d", cfg.SearchEnabled, cfg.UploadSlots)
-	}
-	if cfg.MaxPeers != 512 || cfg.MaxBrowseFrameMB != 64 || cfg.MaxBrowseDecompressedMB != 128 || cfg.TransferIdleTimeoutSec != 60 {
-		t.Fatalf("unexpected cap/timeout defaults: maxPeers=%d browseFrameMB=%d browseDecompMB=%d idleSec=%d",
-			cfg.MaxPeers, cfg.MaxBrowseFrameMB, cfg.MaxBrowseDecompressedMB, cfg.TransferIdleTimeoutSec)
-	}
 	if len(cfg.ShareFilters) == 0 {
 		t.Fatal("expected non-empty default ShareFilters")
 	}

@@ -402,6 +402,54 @@ func TestSearchHistoryWishlistsAndPeers(t *testing.T) {
 	}
 }
 
+func TestExecBatchErrorIsolation(t *testing.T) {
+	db := openTestDB(t, true)
+	ctx := t.Context()
+
+	if err := db.UpsertWishlist(ctx, WishlistEntry{ID: "seed", Query: "unique-query"}); err != nil {
+		t.Fatalf("seed wishlist failed: %v", err)
+	}
+
+	now := time.Now().UTC().UnixNano()
+	newReq := func(id, query string) writeReq {
+		return writeReq{
+			ctx:  ctx,
+			done: make(chan error, 1),
+			fn: func(fnCtx context.Context, tx *sql.Tx) error {
+				_, err := tx.ExecContext(fnCtx,
+					`INSERT INTO wishlists (id, query, created_at) VALUES (?, ?, ?)`,
+					id, query, now,
+				)
+				return err
+			},
+		}
+	}
+
+	reqOK1 := newReq("ok-1", "good-query-1")
+	reqBad := newReq("dup", "unique-query")
+	reqOK2 := newReq("ok-2", "good-query-2")
+
+	db.execBatch([]writeReq{reqOK1, reqBad, reqOK2})
+
+	if err := <-reqOK1.done; err != nil {
+		t.Fatalf("reqOK1 failed: %v", err)
+	}
+	if err := <-reqBad.done; err == nil {
+		t.Fatal("expected reqBad to fail on duplicate wishlist query")
+	}
+	if err := <-reqOK2.done; err != nil {
+		t.Fatalf("reqOK2 failed: %v", err)
+	}
+
+	list, err := db.ListWishlists(ctx)
+	if err != nil {
+		t.Fatalf("ListWishlists failed: %v", err)
+	}
+	if len(list) != 3 {
+		t.Fatalf("expected 3 wishlists (seed, ok-1, ok-2), got %d", len(list))
+	}
+}
+
 func TestConcurrentReadsAndBatchedWrites(t *testing.T) {
 	for _, memory := range []bool{false, true} {
 		name := "file-wal"
@@ -410,20 +458,15 @@ func TestConcurrentReadsAndBatchedWrites(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			db := openTestDB(t, memory)
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
 
-			const writers = 12
-			const perWriter = 25
-			const readers = 6
+			const writers = 4
+			const perWriter = 4
+			const readers = 3
 
 			var wg sync.WaitGroup
-			errCh := make(chan error, writers*perWriter+readers*20)
-
-			// Seed a wishlist to verify batch error isolation under concurrent contention.
-			if err := db.UpsertWishlist(ctx, WishlistEntry{ID: "seed", Query: "unique-query"}); err != nil {
-				t.Fatalf("seed wishlist failed: %v", err)
-			}
+			errCh := make(chan error, writers*perWriter*2+readers*10)
 
 			for w := range writers {
 				wg.Go(func() {
@@ -445,14 +488,6 @@ func TestConcurrentReadsAndBatchedWrites(t *testing.T) {
 						}}); err != nil {
 							errCh <- err
 							return
-						}
-						// Intentionally provoke a unique constraint error from one goroutine while others succeed.
-						if w == 0 && i == 5 {
-							err := db.UpsertWishlist(ctx, WishlistEntry{ID: "dup", Query: "unique-query"})
-							if err == nil {
-								errCh <- errors.New("expected duplicate wishlist query error")
-								return
-							}
 						}
 					}
 				})

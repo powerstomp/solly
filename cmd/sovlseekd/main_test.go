@@ -20,6 +20,7 @@ import (
 	"github.com/powerstomp/sovlseek/internal/shares"
 	"github.com/powerstomp/sovlseek/internal/slsk"
 	"github.com/powerstomp/sovlseek/internal/store"
+	"github.com/powerstomp/sovlseek/internal/transfers"
 )
 
 func TestDaemonWiringSharesAPIAndShutdown(t *testing.T) {
@@ -370,8 +371,9 @@ func TestTransfersConfigFromAppCaps(t *testing.T) {
 
 	cfg.TransferIdleTimeoutSec = 0
 	tcDefault := transfersConfigFromApp(cfg)
-	if tcDefault.TransferIdleTimeout != 60*time.Second {
-		t.Fatalf("default TransferIdleTimeout = %v, want 60s", tcDefault.TransferIdleTimeout)
+	wantDefault := transfers.DefaultConfig().TransferIdleTimeout
+	if tcDefault.TransferIdleTimeout != wantDefault {
+		t.Fatalf("default TransferIdleTimeout = %v, want %v", tcDefault.TransferIdleTimeout, wantDefault)
 	}
 }
 
