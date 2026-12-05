@@ -206,7 +206,7 @@ func (d *daemon) Start(ctx context.Context, noConnect, noScan bool) {
 	}
 
 	if !noConnect && cfg.AutoConnect && !cfg.NeedSetup() {
-		if err := d.connectNet(ctx); err != nil {
+		if err := d.connectNet(); err != nil {
 			d.log.Warn("startup Soulseek connect failed", "err", err)
 		}
 	}
@@ -466,10 +466,39 @@ func (d *daemon) currentNet() *slsk.NetManager {
 	return d.netMgr
 }
 
-func (d *daemon) connectNet(ctx context.Context) error {
+func (d *daemon) lifecycleContext() context.Context {
+	d.wishlistMu.Lock()
+	bg := d.bgCtx
+	d.wishlistMu.Unlock()
+	if bg != nil {
+		return bg
+	}
+	return context.Background()
+}
+
+func (d *daemon) connectNet() error {
+	if d.shuttingDown.Load() {
+		return fmt.Errorf("%w: daemon is shutting down", api.ErrUnavailable)
+	}
 	cfg := d.snapshotConfig()
 	if cfg.NeedSetup() {
 		return fmt.Errorf("%w: username and password are required", api.ErrInvalidInput)
+	}
+
+	var stale *slsk.NetManager
+	d.netMu.Lock()
+	if d.netMgr != nil {
+		st := d.netMgr.State()
+		if st != slsk.StateAuthFailed && st != slsk.StateDisconnected && st != slsk.StateShuttingDown {
+			d.netMu.Unlock()
+			return nil
+		}
+		stale = d.netMgr
+		d.netMgr = nil
+	}
+	d.netMu.Unlock()
+	if stale != nil {
+		_ = stale.Close()
 	}
 
 	d.netMu.Lock()
@@ -493,7 +522,7 @@ func (d *daemon) connectNet(ctx context.Context) error {
 	d.netErr = ""
 	d.netMu.Unlock()
 
-	if err := nm.Start(ctx); err != nil {
+	if err := nm.Start(d.lifecycleContext()); err != nil {
 		d.netMu.Lock()
 		if d.netMgr == nm {
 			d.netMgr = nil

@@ -152,8 +152,8 @@ func (s connService) Status(_ context.Context) api.StatusSnapshot {
 	}
 }
 
-func (s connService) Connect(ctx context.Context) error {
-	return s.d.connectNet(ctx)
+func (s connService) Connect(_ context.Context) error {
+	return s.d.connectNet()
 }
 
 func (s connService) Disconnect(_ context.Context) error {
@@ -229,11 +229,17 @@ func (s configService) apply(ctx context.Context, prev, next config.Config) (con
 		prev.MaxPeers != next.MaxPeers ||
 		prev.MaxBrowseFrameMB != next.MaxBrowseFrameMB ||
 		prev.MaxBrowseDecompressedMB != next.MaxBrowseDecompressedMB
-	if netChanged && s.d.currentNet() != nil {
-		_ = s.d.disconnectNet()
-		if !next.NeedSetup() {
-			if err := s.d.connectNet(ctx); err != nil {
-				s.d.log.Warn("reconnect after config update failed", "err", err)
+	if netChanged {
+		if s.d.currentNet() != nil {
+			_ = s.d.disconnectNet()
+			if !next.NeedSetup() {
+				if err := s.d.connectNet(); err != nil {
+					s.d.log.Warn("reconnect after config update failed", "err", err)
+				}
+			}
+		} else if prev.NeedSetup() && !next.NeedSetup() && next.AutoConnect {
+			if err := s.d.connectNet(); err != nil {
+				s.d.log.Warn("auto-connect after setup failed", "err", err)
 			}
 		}
 	}

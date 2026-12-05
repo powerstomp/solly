@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -317,7 +318,7 @@ func TestDaemonWishlistAutoSearchScheduler(t *testing.T) {
 		}
 	}
 
-	if err := d.connectNet(ctx); err != nil {
+	if err := d.connectNet(); err != nil {
 		t.Fatalf("connectNet: %v", err)
 	}
 	// Wait until the client has processed CodeWishlistInterval from the mock server.
@@ -455,5 +456,143 @@ func TestReadUserInfoPictureLimitAndShutdownCancelsBackground(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Shutdown blocked waiting for spawnBackground task")
+	}
+}
+
+func TestConnectSurvivesHTTPRequestCancellationAndRetriesAfterAuthFailure(t *testing.T) {
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	doneSrv := make(chan struct{})
+	go func() {
+		defer close(doneSrv)
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				for {
+					code, payload, err := slsk.ReadUint32Frame(conn, slsk.MaxMsgSize1M)
+					if err != nil {
+						return
+					}
+					if code != slsk.CodeLogin {
+						continue
+					}
+					r := slsk.NewReader(payload)
+					_, _ = r.ReadString()
+					pass, _ := r.ReadString()
+					w := slsk.NewWriter(64)
+					if pass == "goodpass" {
+						w.WriteBool(true)
+						w.WriteString("welcome")
+						_ = w.WriteIP(netip.MustParseAddr("127.0.0.1"))
+						w.WriteString("")
+						w.WriteBool(false)
+					} else {
+						w.WriteBool(false)
+						w.WriteString(slsk.RejectInvalidPassword)
+						w.WriteString("bad credentials")
+					}
+					_ = slsk.WriteUint32Frame(conn, slsk.CodeLogin, w.Bytes())
+				}
+			}(c)
+		}
+	}()
+
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.ServerAddr = ln.Addr().String()
+	cfg.ListenPort = 0
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DownloadDir = filepath.Join(tmp, "dl")
+	cfg.IncompleteDir = filepath.Join(tmp, "inc")
+	cfg.AutoConnect = false
+	cfg.RescanOnStartup = false
+
+	ctx := context.Background()
+	d, err := newDaemon(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Start(ctx, false, true)
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = d.Shutdown(shutCtx)
+	}()
+
+	srv := httptest.NewServer(d.httpHandler())
+	defer srv.Close()
+
+	// 1. Configure wrong password via HTTP, then click Connect via an HTTP request whose
+	// context cancels immediately after the HTTP response returns.
+	patchReq, _ := http.NewRequestWithContext(ctx, http.MethodPatch, srv.URL+"/api/v1/config", bytes.NewReader([]byte(`{"username":"alice","password":"wrongpass"}`)))
+	patchReq.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(patchReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch config status = %d", resp.StatusCode)
+	}
+
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	connReq, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, srv.URL+"/api/v1/connection/connect", nil)
+	resp, err = http.DefaultClient.Do(connReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	reqCancel()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("connect status = %d", resp.StatusCode)
+	}
+
+	// Wait for auth_failed with exact rejection reason.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		st := connService{d: d}.Status(ctx)
+		if st.State == "auth_failed" {
+			if !strings.Contains(st.Error, slsk.RejectInvalidPassword) {
+				t.Fatalf("expected %s in status error, got %q", slsk.RejectInvalidPassword, st.Error)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for auth_failed, last status=%+v", st)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 2. Update password and verify reconnect via HTTP reaches online (even though HTTP request ends).
+	patchReq2, _ := http.NewRequestWithContext(ctx, http.MethodPatch, srv.URL+"/api/v1/config", bytes.NewReader([]byte(`{"password":"goodpass"}`)))
+	patchReq2.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(patchReq2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch goodpass status = %d", resp.StatusCode)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		st := connService{d: d}.Status(ctx)
+		if st.Online && st.State == "online" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for online, last status=%+v", st)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

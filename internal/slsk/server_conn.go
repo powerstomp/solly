@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 )
@@ -260,11 +262,11 @@ func (m *NetManager) runServerSession(ctx context.Context, conn net.Conn) (authF
 			continue
 		}
 
-		af, rl := m.handleServerMessage(ctx, msg, listenPort)
-		if af {
+		authErr, rl := m.handleServerMessage(ctx, msg, listenPort)
+		if authErr != nil {
 			sc.close()
 			writerWG.Wait()
-			return true, false, errors.New("slsk: login rejected")
+			return true, false, authErr
 		}
 		if rl {
 			sc.close()
@@ -293,14 +295,14 @@ func (m *NetManager) serverWriteLoop(ctx context.Context, sc *serverConn) {
 	}
 }
 
-func (m *NetManager) handleServerMessage(ctx context.Context, msg ServerMessage, listenPort uint16) (authFailed, relogged bool) {
+func (m *NetManager) handleServerMessage(ctx context.Context, msg ServerMessage, listenPort uint16) (authErr error, relogged bool) {
 	switch v := msg.(type) {
 	case *Login:
 		if !v.Success {
 			if m.handlers.OnLogin != nil {
 				m.handlers.OnLogin(v)
 			}
-			return true, false
+			return formatLoginRejectError(v), false
 		}
 		m.setState(StateOnline, nil)
 		if v.IPAddress.IsValid() {
@@ -321,7 +323,7 @@ func (m *NetManager) handleServerMessage(ctx context.Context, msg ServerMessage,
 		if m.handlers.OnRelogged != nil {
 			m.handlers.OnRelogged()
 		}
-		return false, true
+		return nil, true
 
 	case *GetPeerAddress:
 		m.handleGetPeerAddress(v)
@@ -461,7 +463,22 @@ func (m *NetManager) handleServerMessage(ctx context.Context, msg ServerMessage,
 	if m.handlers.OnServerMessage != nil {
 		m.handlers.OnServerMessage(msg)
 	}
-	return false, false
+	return nil, false
+}
+
+func formatLoginRejectError(msg *Login) error {
+	reason := strings.TrimSpace(msg.RejectionReason)
+	detail := strings.TrimSpace(msg.RejectionDetail)
+	switch {
+	case reason != "" && detail != "":
+		return fmt.Errorf("slsk: login rejected (%s): %s", reason, detail)
+	case reason != "":
+		return fmt.Errorf("slsk: login rejected: %s", reason)
+	case detail != "":
+		return fmt.Errorf("slsk: login rejected: %s", detail)
+	default:
+		return errors.New("slsk: login rejected")
+	}
 }
 
 func (m *NetManager) handleGetPeerAddress(msg *GetPeerAddress) {
