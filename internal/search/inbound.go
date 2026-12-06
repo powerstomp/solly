@@ -441,8 +441,9 @@ func collectBitmapEntries(cat *shares.ShareCatalog, bm *roaring.Bitmap, limit in
 		filter = newExclusionMemoFilter(cat, excludedLower)
 	}
 
+	smallCap := max(uint64(limit)*8, 512)
 	switch {
-	case card <= uint64(limit*4):
+	case card <= smallCap:
 		var stackBuf [512]uint32
 		var allIDs []uint32
 		if int(card) <= len(stackBuf) {
