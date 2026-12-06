@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -781,5 +782,55 @@ func TestAutoBuddyOnDownloadAndPeerPicture(t *testing.T) {
 	pic, ct, err := svc.GetPeerPicture(ctx, "milesfan")
 	if err != nil || ct != "image/png" || len(pic) != len(pngHeader) {
 		t.Fatalf("unexpected GetPeerPicture result: ct=%q len=%d err=%v", ct, len(pic), err)
+	}
+}
+
+func TestDaemonConcurrentLifecycleAndShutdownRaceFree(t *testing.T) {
+	ctx := context.Background()
+	for range 10 {
+		tmp := t.TempDir()
+		cfg := config.Default()
+		cfg.Username = "me"
+		cfg.Password = "secret"
+		cfg.ServerAddr = "127.0.0.1:1"
+		cfg.ListenPort = 0
+		cfg.DataDir = filepath.Join(tmp, "data")
+		cfg.DownloadDir = filepath.Join(tmp, "dl")
+		cfg.IncompleteDir = filepath.Join(tmp, "inc")
+		cfg.AutoConnect = false
+		cfg.RescanOnStartup = false
+
+		d, err := newDaemon(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.Start(ctx, true, true)
+
+		var wg sync.WaitGroup
+		for range 3 {
+			wg.Go(func() {
+				_ = d.connectNet()
+			})
+			wg.Go(func() {
+				_ = d.disconnectNet()
+			})
+			wg.Go(func() {
+				d.spawnBackground(func(bgCtx context.Context) {
+					select {
+					case <-bgCtx.Done():
+					case <-time.After(5 * time.Millisecond):
+					}
+				})
+			})
+			wg.Go(func() {
+				d.setWishlistInterval(20 * time.Millisecond)
+			})
+		}
+		wg.Go(func() {
+			shutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			_ = d.Shutdown(shutCtx)
+		})
+		wg.Wait()
 	}
 }

@@ -1374,3 +1374,121 @@ func TestEmitTickPublishesTrailingZeroOnIdle(t *testing.T) {
 	default:
 	}
 }
+
+type hookMemStore struct {
+	*memStore
+	onProgress func(id string, state State)
+}
+
+func (s *hookMemStore) UpdateTransferProgress(ctx context.Context, id string, state State, bytesDone uint64, errMsg string, updatedAt time.Time) error {
+	err := s.memStore.UpdateTransferProgress(ctx, id, state, bytesDone, errMsg, updatedAt)
+	if s.onProgress != nil {
+		s.onProgress(id, state)
+	}
+	return err
+}
+
+func TestHandleTransferResponseConcurrentRetryAndCloseRaceFree(t *testing.T) {
+	ctx := context.Background()
+
+	// Case 1: HandleTransferResponse(allowed=false) vs concurrent RetryUpload while unlocked.
+	{
+		tmp := t.TempDir()
+		fPath := filepath.Join(tmp, "track.flac")
+		if err := os.WriteFile(fPath, make([]byte, 256), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sender := newFakeSender()
+		var mgr *Manager
+		var once sync.Once
+		var retryWG sync.WaitGroup
+		st := &hookMemStore{
+			memStore: newMemStore(),
+			onProgress: func(id string, state State) {
+				if state != StateErrored {
+					return
+				}
+				once.Do(func() {
+					retryWG.Go(func() {
+						_ = mgr.RetryUpload(ctx, id)
+					})
+					time.Sleep(5 * time.Millisecond)
+				})
+			},
+		}
+		mgr = newTestManager(t, tmp, nil, Dependencies{
+			Sender: sender,
+			Store:  st,
+			Shares: &fakeShares{files: map[string]string{`music\track.flac`: fPath}},
+		})
+		mgr.Start(ctx)
+		mgr.HandleQueueUpload(ctx, "bob", "1.2.3.4", `music\track.flac`)
+		mgr.mu.Lock()
+		tok := mgr.byKey[Key{Dir: DirUpload, Username: "bob", VirtPath: `music\track.flac`}].Token
+		mgr.mu.Unlock()
+		mgr.HandleTransferResponse(ctx, "bob", tok, false, "denied")
+		retryWG.Wait()
+		_ = mgr.Close(ctx)
+	}
+
+	// Case 2: HandleTransferResponse(allowed=true) vs concurrent Close while runWG.Wait is in progress.
+	{
+		tmp := t.TempDir()
+		fPath := filepath.Join(tmp, "track2.flac")
+		if err := os.WriteFile(fPath, make([]byte, 256), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		dialer := &fakeDialer{conns: make(map[string]net.Conn)}
+		sender := newFakeSender()
+		var mgr *Manager
+		var once sync.Once
+		var closeWG sync.WaitGroup
+		holdReady := make(chan struct{})
+		releaseHold := make(chan struct{})
+		st := &hookMemStore{
+			memStore: newMemStore(),
+			onProgress: func(_ string, state State) {
+				if state != StateTransferring {
+					return
+				}
+				once.Do(func() {
+					closeWG.Go(func() {
+						_ = mgr.Close(ctx)
+					})
+					time.Sleep(5 * time.Millisecond)
+				})
+			},
+		}
+		mgr = newTestManager(t, tmp, nil, Dependencies{
+			Sender: sender,
+			Dialer: dialer,
+			Store:  st,
+			Shares: &fakeShares{files: map[string]string{`music\track2.flac`: fPath}},
+		})
+		mgr.Start(ctx)
+		// Keep a task in runWG briefly so Close stays inside runWG.Wait() while HandleTransferResponse returns.
+		mgr.spawnAsync(func(_ context.Context) {
+			close(holdReady)
+			<-releaseHold
+		})
+		<-holdReady
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			close(releaseHold)
+		}()
+
+		mgr.HandleQueueUpload(ctx, "bob", "1.2.3.4", `music\track2.flac`)
+		mgr.mu.Lock()
+		tok := mgr.byKey[Key{Dir: DirUpload, Username: "bob", VirtPath: `music\track2.flac`}].Token
+		mgr.mu.Unlock()
+
+		cPeer, cOur := net.Pipe()
+		dialer.mu.Lock()
+		dialer.conns["bob"] = cOur
+		dialer.mu.Unlock()
+		_ = cPeer.Close()
+
+		mgr.HandleTransferResponse(ctx, "bob", tok, true, "")
+		closeWG.Wait()
+	}
+}

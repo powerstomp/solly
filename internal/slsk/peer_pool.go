@@ -193,7 +193,7 @@ func (m *NetManager) getOrDialPeer(ctx context.Context, username string) (*peerC
 }
 
 func (m *NetManager) dialPeerP(ctx context.Context, username string) (*peerConn, error) {
-	if m.State() == StateShuttingDown {
+	if m.managerContext() == nil || m.State() == StateShuttingDown {
 		return nil, ErrShuttingDown
 	}
 	addr, err := m.lookupUserAddr(ctx, username)
@@ -245,13 +245,17 @@ func (m *NetManager) dialDirectOrIndirect(
 		select {
 		case bc := <-waiter.ch:
 			if bc != nil {
-				runCtx := m.managerContext()
-				if connType == ConnPeer && runCtx != nil && m.State() != StateShuttingDown {
+				if connType == ConnPeer && m.State() != StateShuttingDown {
 					pc := newPeerConn(username, remoteAddrPort(bc.RemoteAddr()), bc)
 					m.peerMu.Lock()
 					m.secondaryPeers[pc] = struct{}{}
 					m.peerMu.Unlock()
-					m.wg.Go(func() { m.runPeerLoops(runCtx, pc, false) })
+					if !m.spawnWG(func(runCtx context.Context) { m.runPeerLoops(runCtx, pc, false) }) {
+						m.peerMu.Lock()
+						delete(m.secondaryPeers, pc)
+						m.peerMu.Unlock()
+						pc.close()
+					}
 				} else {
 					_ = bc.Close()
 				}
@@ -382,7 +386,7 @@ func (m *NetManager) handleConnectToPeer(ctx context.Context, msg *ConnectToPeer
 		return
 	}
 
-	m.wg.Go(func() {
+	if !m.spawnWG(func(ctx context.Context) {
 		dialCtx, cancel := context.WithTimeout(ctx, m.cfg.DialTimeout)
 		defer cancel()
 
@@ -408,7 +412,9 @@ func (m *NetManager) handleConnectToPeer(ctx context.Context, msg *ConnectToPeer
 
 		bc := NewBufferedConn(c)
 		m.dispatchEstablishedConn(ctx, msg.Username, msg.ConnType, msg.Addr, bc)
-	})
+	}) {
+		return
+	}
 }
 
 func (m *NetManager) acceptLoop(ctx context.Context, ln net.Listener) {
@@ -433,7 +439,9 @@ func (m *NetManager) acceptLoop(ctx context.Context, ln net.Listener) {
 		if tc, ok := conn.(*net.TCPConn); ok {
 			_ = tc.SetNoDelay(true)
 		}
-		m.wg.Go(func() { m.handleIncomingConn(ctx, conn) })
+		if !m.spawnWG(func(ctx context.Context) { m.handleIncomingConn(ctx, conn) }) {
+			_ = conn.Close()
+		}
 	}
 }
 
@@ -560,11 +568,18 @@ func (m *NetManager) registerPrimaryPeer(pc *peerConn) {
 	}
 	m.peerMu.Unlock()
 
-	ctx := m.managerContext()
-	if ctx == nil {
-		ctx = context.Background()
+	if !m.spawnWG(func(ctx context.Context) { m.runPeerLoops(ctx, pc, isPrimary) }) {
+		m.peerMu.Lock()
+		if isPrimary {
+			if cur, ok := m.peers[pc.username]; ok && cur == pc {
+				delete(m.peers, pc.username)
+			}
+		} else {
+			delete(m.secondaryPeers, pc)
+		}
+		m.peerMu.Unlock()
+		pc.close()
 	}
-	m.wg.Go(func() { m.runPeerLoops(ctx, pc, isPrimary) })
 }
 
 func (m *NetManager) runPeerLoops(ctx context.Context, pc *peerConn, isPrimary bool) {

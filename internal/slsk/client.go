@@ -265,6 +265,7 @@ type NetManager struct {
 	// Lifecycle
 	runMu    sync.Mutex
 	started  bool
+	closing  bool
 	runCtx   context.Context
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
@@ -348,7 +349,7 @@ func (m *NetManager) NextToken() uint32 {
 // Start binds the peer listening socket and begins the server connection/reconnect loop.
 func (m *NetManager) Start(ctx context.Context) error {
 	m.runMu.Lock()
-	if m.started {
+	if m.started || m.closing {
 		m.runMu.Unlock()
 		return errors.New("slsk: NetManager already started")
 	}
@@ -378,11 +379,11 @@ func (m *NetManager) Start(ctx context.Context) error {
 	m.stateMu.Lock()
 	m.listenPort = listenPort
 	m.stateMu.Unlock()
-	m.runMu.Unlock()
-
 	m.wg.Go(func() { m.acceptLoop(runCtx, ln) })
 	m.wg.Go(func() { m.peerReapLoop(runCtx) })
 	m.wg.Go(func() { m.serverLoop(runCtx) })
+	m.runMu.Unlock()
+
 	m.log.Debug("slsk: NetManager started", "listen_addr", ln.Addr().String(), "server", m.cfg.ServerAddr)
 	return nil
 }
@@ -390,13 +391,15 @@ func (m *NetManager) Start(ctx context.Context) error {
 // Close shuts down the listener, server connection, and all peer/distributed sockets.
 func (m *NetManager) Close() error {
 	m.runMu.Lock()
-	if !m.started {
+	if !m.started || m.closing {
 		m.runMu.Unlock()
 		return nil
 	}
 	cancel := m.cancel
 	ln := m.listener
 	m.started = false
+	m.closing = true
+	m.runCtx = nil
 	m.runMu.Unlock()
 
 	m.setState(StateShuttingDown, nil)
@@ -408,6 +411,11 @@ func (m *NetManager) Close() error {
 	}
 	m.closeAllConnections()
 	m.wg.Wait()
+
+	m.runMu.Lock()
+	m.closing = false
+	m.runMu.Unlock()
+
 	m.setState(StateDisconnected, nil)
 	return nil
 }
@@ -436,6 +444,18 @@ func (m *NetManager) managerContext() context.Context {
 	ctx := m.runCtx
 	m.runMu.Unlock()
 	return ctx
+}
+
+func (m *NetManager) spawnWG(fn func(context.Context)) bool {
+	m.runMu.Lock()
+	if !m.started || m.closing || m.runCtx == nil || m.runCtx.Err() != nil {
+		m.runMu.Unlock()
+		return false
+	}
+	ctx := m.runCtx
+	m.wg.Go(func() { fn(ctx) })
+	m.runMu.Unlock()
+	return true
 }
 
 // Stats returns a snapshot of current NetManager metrics.

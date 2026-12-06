@@ -73,9 +73,10 @@ type daemon struct {
 	browseMu       sync.Mutex
 	browseCache    atomic.Pointer[browseCache]
 
-	netMu  sync.Mutex
-	netMgr *slsk.NetManager
-	netErr string
+	netMu          sync.Mutex
+	netLifecycleMu sync.Mutex
+	netMgr         *slsk.NetManager
+	netErr         string
 
 	excludedMu      sync.Mutex
 	excludedPhrases []string
@@ -99,8 +100,10 @@ type daemon struct {
 	wishlistMu     sync.Mutex
 	wishlistCancel context.CancelFunc
 	wishlistLastID string
+	bgMu           sync.Mutex
 	bgCtx          context.Context
 	bgCancel       context.CancelFunc
+	bgClosed       bool
 	bgWG           sync.WaitGroup
 }
 
@@ -187,25 +190,26 @@ func newDaemon(ctx context.Context, logger *slog.Logger, cfgPath string, cfg con
 
 func (d *daemon) Start(ctx context.Context, noConnect, noScan bool) {
 	bgCtx, cancel := context.WithCancel(context.Background())
-	d.wishlistMu.Lock()
+	d.bgMu.Lock()
 	d.bgCtx = bgCtx
-	d.wishlistMu.Unlock()
 	d.bgCancel = cancel
+	d.bgClosed = false
+	d.bgMu.Unlock()
 
 	d.transferMgr.Start(bgCtx)
-	d.bgWG.Go(func() {
-		d.searchMgr.Run(bgCtx)
+	d.spawnBackground(func(ctx context.Context) {
+		d.searchMgr.Run(ctx)
 	})
 	for range searchReplyWorkers {
-		d.bgWG.Go(func() {
-			d.runSearchReplyWorker(bgCtx)
+		d.spawnBackground(func(ctx context.Context) {
+			d.runSearchReplyWorker(ctx)
 		})
 	}
 
 	cfg := d.snapshotConfig()
 	if !noScan && cfg.RescanOnStartup && len(cfg.Shares) > 0 {
-		d.bgWG.Go(func() {
-			if err := d.rescanShares(bgCtx, false); err != nil && bgCtx.Err() == nil {
+		d.spawnBackground(func(ctx context.Context) {
+			if err := d.rescanShares(ctx, false); err != nil && ctx.Err() == nil {
 				d.log.Warn("startup share scan failed", "err", err)
 			}
 		})
@@ -219,22 +223,24 @@ func (d *daemon) Start(ctx context.Context, noConnect, noScan bool) {
 }
 
 func (d *daemon) Shutdown(ctx context.Context) error {
-	// 1. Stop responding to inbound searches immediately before closing sockets.
+	// 1. Stop admitting background/search tasks immediately before closing sockets.
 	d.shuttingDown.Store(true)
+	d.bgMu.Lock()
+	d.bgClosed = true
+	bgCancel := d.bgCancel
+	d.bgMu.Unlock()
 
-	// 2. Cancel background tickers/scans and flush active transfer checkpoints.
+	// 2. Cancel background tickers/scans and close Soulseek sockets before waiting.
 	d.log.Info("disconnecting from Soulseek")
 	d.setWishlistInterval(0)
-	if d.bgCancel != nil {
-		d.bgCancel()
+	if bgCancel != nil {
+		bgCancel()
 	}
 	var firstErr error
-	if err := d.transferMgr.Close(ctx); err != nil {
+	if err := d.disconnectNet(); err != nil {
 		firstErr = err
 	}
-
-	// 3. Close Soulseek server, listener, peer, and distributed sockets.
-	if err := d.disconnectNet(); err != nil && firstErr == nil {
+	if err := d.transferMgr.Close(ctx); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	d.bgWG.Wait()
@@ -337,21 +343,23 @@ func (d *daemon) rebuildBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) 
 }
 
 func (d *daemon) spawnBackground(fn func(context.Context)) bool {
-	if d.shuttingDown.Load() {
+	d.bgMu.Lock()
+	if d.shuttingDown.Load() || d.bgClosed {
+		d.bgMu.Unlock()
 		return false
 	}
-	d.wishlistMu.Lock()
 	parent := d.bgCtx
-	d.wishlistMu.Unlock()
 	if parent == nil {
 		parent = context.Background()
 	}
 	if parent.Err() != nil {
+		d.bgMu.Unlock()
 		return false
 	}
 	d.bgWG.Go(func() {
 		fn(parent)
 	})
+	d.bgMu.Unlock()
 	return true
 }
 
@@ -501,9 +509,9 @@ func (d *daemon) currentNet() *slsk.NetManager {
 }
 
 func (d *daemon) lifecycleContext() context.Context {
-	d.wishlistMu.Lock()
+	d.bgMu.Lock()
 	bg := d.bgCtx
-	d.wishlistMu.Unlock()
+	d.bgMu.Unlock()
 	if bg != nil {
 		return bg
 	}
@@ -511,6 +519,9 @@ func (d *daemon) lifecycleContext() context.Context {
 }
 
 func (d *daemon) connectNet() error {
+	d.netLifecycleMu.Lock()
+	defer d.netLifecycleMu.Unlock()
+
 	if d.shuttingDown.Load() {
 		return fmt.Errorf("%w: daemon is shutting down", api.ErrUnavailable)
 	}
@@ -533,6 +544,10 @@ func (d *daemon) connectNet() error {
 	d.netMu.Unlock()
 	if stale != nil {
 		_ = stale.Close()
+	}
+
+	if d.shuttingDown.Load() {
+		return fmt.Errorf("%w: daemon is shutting down", api.ErrUnavailable)
 	}
 
 	d.netMu.Lock()
@@ -570,6 +585,9 @@ func (d *daemon) connectNet() error {
 }
 
 func (d *daemon) disconnectNet() error {
+	d.netLifecycleMu.Lock()
+	defer d.netLifecycleMu.Unlock()
+
 	d.netMu.Lock()
 	nm := d.netMgr
 	d.netMgr = nil
@@ -586,6 +604,7 @@ func (d *daemon) disconnectNet() error {
 }
 
 func (d *daemon) setWishlistInterval(interval time.Duration) {
+	parent := d.lifecycleContext()
 	d.wishlistMu.Lock()
 	if d.wishlistCancel != nil {
 		d.wishlistCancel()
@@ -595,17 +614,15 @@ func (d *daemon) setWishlistInterval(interval time.Duration) {
 		d.wishlistMu.Unlock()
 		return
 	}
-	parent := d.bgCtx
-	if parent == nil {
-		parent = context.Background()
-	}
 	loopCtx, cancel := context.WithCancel(parent)
 	d.wishlistCancel = cancel
 	d.wishlistMu.Unlock()
 
-	d.bgWG.Go(func() {
+	if !d.spawnBackground(func(_ context.Context) {
 		d.runWishlistLoop(loopCtx, interval)
-	})
+	}) {
+		cancel()
+	}
 }
 
 func (d *daemon) runWishlistLoop(ctx context.Context, interval time.Duration) {
@@ -989,13 +1006,11 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 		},
 
 		OnIncomingFileConn: func(username string, token uint32, conn net.Conn) {
-			if d.shuttingDown.Load() {
-				_ = conn.Close()
-				return
-			}
-			d.bgWG.Go(func() {
+			if !d.spawnBackground(func(_ context.Context) {
 				_ = d.transferMgr.HandleFileDownloadInit(context.Background(), username, token, conn)
-			})
+			}) {
+				_ = conn.Close()
+			}
 		},
 
 		OnUserInfoRequest: func(_ string, _ netip.AddrPort) (*slsk.UserInfoResponse, error) {

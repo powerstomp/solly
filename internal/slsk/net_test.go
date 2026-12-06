@@ -1004,3 +1004,79 @@ func TestNetManagerServerRejectsOversizedFrame(t *testing.T) {
 		t.Fatal("timed out waiting for oversized server frame disconnect")
 	}
 }
+
+func TestNetManagerConcurrentSendPeerDuringCloseRaceFree(t *testing.T) {
+	var lc net.ListenConfig
+	peerLn, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = peerLn.Close() }()
+	peerAP := netip.MustParseAddrPort(peerLn.Addr().String())
+
+	go func() {
+		for {
+			c, err := peerLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				_, _ = io.Copy(io.Discard, conn)
+			}(c)
+		}
+	}()
+
+	ms := startMockServer(t, func(c net.Conn, code uint32, payload []byte) {
+		r := NewReader(payload)
+		switch code {
+		case CodeLogin:
+			sendServerFrame(c, CodeLogin, packLoginSuccess("ok", netip.MustParseAddr("127.0.0.1")))
+		case CodeGetPeerAddress:
+			target, _ := r.ReadString()
+			sendServerFrame(c, CodeGetPeerAddress, packGetPeerAddressResp(target, peerAP))
+		}
+	})
+
+	for range 10 {
+		onlineCh := make(chan struct{}, 1)
+		nm := NewNetManager(Config{
+			ServerAddr:      ms.addr(),
+			Username:        "alice",
+			Password:        "pw",
+			ListenAddr:      "127.0.0.1:0",
+			DialTimeout:     250 * time.Millisecond,
+			IndirectTimeout: 250 * time.Millisecond,
+		}, Handlers{
+			OnStateChange: func(state ConnState, _ error) {
+				if state == StateOnline {
+					select {
+					case onlineCh <- struct{}{}:
+					default:
+					}
+				}
+			},
+		})
+		if err := nm.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-onlineCh:
+		case <-time.After(2 * time.Second):
+			_ = nm.Close()
+			t.Fatal("timed out waiting for online")
+		}
+
+		var wg sync.WaitGroup
+		for i := range 6 {
+			user := fmt.Sprintf("peer-%d", i)
+			wg.Go(func() {
+				_ = nm.SendPeer(t.Context(), user, &QueueUpload{FilePath: `music\a.flac`})
+			})
+		}
+		wg.Go(func() {
+			_ = nm.Close()
+		})
+		wg.Wait()
+	}
+}

@@ -126,7 +126,7 @@ func (m *NetManager) handlePossibleParents(ctx context.Context, candidates []Par
 
 	for _, c := range candidates {
 		cand := c
-		m.wg.Go(func() {
+		m.spawnWG(func(ctx context.Context) {
 			bc, addr, err := m.dialDirectOrIndirect(ctx, cand.Username, ConnDistrib, cand.Addr)
 			if err != nil {
 				return
@@ -151,7 +151,10 @@ func (m *NetManager) acceptDistribConn(ctx context.Context, username string, add
 		}
 		cand.dc = dc
 		m.distribMu.Unlock()
-		m.wg.Go(func() { m.runDistribLoops(ctx, dc) })
+		if !m.spawnWG(func(ctx context.Context) { m.runDistribLoops(ctx, dc) }) {
+			dc.close()
+			m.onDistribClosed(dc)
+		}
 		return
 	}
 
@@ -186,7 +189,10 @@ func (m *NetManager) acceptDistribConn(ctx context.Context, username string, add
 		_ = m.sendServerRaw(&AcceptChildren{Accept: false})
 	}
 
-	m.wg.Go(func() { m.runDistribLoops(ctx, dc) })
+	if !m.spawnWG(func(ctx context.Context) { m.runDistribLoops(ctx, dc) }) {
+		dc.close()
+		m.onDistribClosed(dc)
+	}
 }
 
 func (m *NetManager) runDistribLoops(ctx context.Context, dc *distribConn) {

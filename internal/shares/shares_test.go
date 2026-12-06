@@ -437,3 +437,53 @@ func TestResolveUploadCaseCollisionAndBackslash(t *testing.T) {
 		t.Fatalf("backslash roundtrip failed: ok=%v rp=%q size=%d", ok, rp, e.Size)
 	}
 }
+
+func TestRescanAndSwapConcurrentReadsRaceFree(t *testing.T) {
+	tmp := t.TempDir()
+	pubDir := filepath.Join(tmp, "music")
+	writeTestFile(t, filepath.Join(pubDir, "Artist", "01.flac"), make([]byte, 128))
+	writeTestFile(t, filepath.Join(pubDir, "Artist", "02.flac"), make([]byte, 256))
+
+	scanner := shares.NewScanner(nil, nil)
+	store := shares.NewStore()
+	opts := shares.ScanOptions{
+		Roots:   []shares.ShareRoot{{VirtualName: "Music", RealPath: pubDir, Tier: shares.PermPublic}},
+		Filters: []string{},
+	}
+	if _, err := scanner.RescanAndSwap(context.Background(), store, opts); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					cat := store.Current()
+					if cat != nil {
+						_, _ = cat.Summary()
+						for i := range cat.NumFiles() {
+							_, _ = cat.Entry(uint32(i))
+						}
+						_, _ = cat.FolderContents(`Music\Artist`, shares.PermPublic, false)
+						_, _, _ = cat.ResolveUpload(`Music\Artist\01.flac`, shares.PermPublic)
+					}
+				}
+			}
+		})
+	}
+
+	for range 40 {
+		if _, err := scanner.RescanAndSwap(context.Background(), store, opts); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+}

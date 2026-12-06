@@ -105,10 +105,6 @@ func (s *Scanner) RescanAndSwap(ctx context.Context, store *Store, opts ScanOpti
 		return nil, err
 	}
 	store.Swap(cat)
-	cat.files = slices.Clip(cat.files)
-	cat.folders = slices.Clip(cat.folders)
-	cat.dirArena = slices.Clip(cat.dirArena)
-	cat.nameArena = slices.Clip(cat.nameArena)
 
 	return cat, nil
 }

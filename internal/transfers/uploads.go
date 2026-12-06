@@ -317,10 +317,11 @@ func (m *Manager) scheduleUploads(ctx context.Context) {
 
 		shares := m.deps.Shares
 		isBuddy := m.isBuddy(username)
+		localPath := cand.LocalPath
+		size := cand.Size
 		m.mu.Unlock()
 
 		var realPath string
-		var size uint64
 		var info os.FileInfo
 		if shares != nil {
 			var f *os.File
@@ -340,8 +341,7 @@ func (m *Manager) scheduleUploads(ctx context.Context) {
 			_ = f.Close()
 			size = uint64(info.Size())
 		} else {
-			realPath = cand.LocalPath
-			size = cand.Size
+			realPath = localPath
 			var err error
 			info, err = os.Stat(realPath)
 			if err != nil || info.IsDir() {
@@ -455,6 +455,10 @@ func (m *Manager) failQueuedUpload(ctx context.Context, tr *Transfer, reason str
 // HandleTransferResponse processes a peer TransferResponse for an active upload request (peer code 41).
 func (m *Manager) HandleTransferResponse(ctx context.Context, username string, token uint32, allowed bool, reason string) {
 	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return
+	}
 	tr, ok := m.byToken[peerTokenKey{dir: DirUpload, username: username, token: token}]
 	if !ok || tr.State != StateQueued || tr.Token != token || tr.activeConn != nil {
 		m.mu.Unlock()
@@ -483,7 +487,7 @@ func (m *Manager) HandleTransferResponse(ctx context.Context, username string, t
 
 		m.persistStateRecord(ctx, rec)
 		m.publishState(ev)
-		if tr.State == StateCompleted {
+		if rec.State == StateCompleted {
 			m.mu.Lock()
 			m.recordCompletedLocked(tr)
 			m.mu.Unlock()
@@ -503,16 +507,11 @@ func (m *Manager) HandleTransferResponse(ctx context.Context, username string, t
 		m.mu.Unlock()
 		m.persistStateRecord(ctx, rec)
 		m.publishState(ev)
-		if tr.State == StateCompleted {
-			m.mu.Lock()
-			m.recordCompletedLocked(tr)
-			m.mu.Unlock()
-		}
 		m.scheduleUploads(ctx)
 		return
 	}
 
-	ulCtx, cancel := context.WithCancel(context.Background())
+	ulCtx, cancel := context.WithCancel(m.asyncParentLocked())
 	tr.cancelActive = cancel
 	tr.State = StateTransferring
 	m.active[tr.ID] = tr
@@ -529,9 +528,12 @@ func (m *Manager) HandleTransferResponse(ctx context.Context, username string, t
 	m.persistStateRecord(ctx, rec)
 	m.publishState(ev)
 
-	m.runWG.Go(func() {
+	if !m.spawnAsync(func(_ context.Context) {
+		defer cancel()
 		m.runUploadStream(ulCtx, tr, token, username, localPath, fileSize, dialer)
-	})
+	}) {
+		cancel()
+	}
 }
 
 func (m *Manager) runUploadStream(ctx context.Context, tr *Transfer, token uint32, username, localPath string, fileSize uint64, dialer FileConnector) {

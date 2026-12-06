@@ -550,20 +550,25 @@ func (m *Manager) SetOnline(ctx context.Context, online bool) {
 	})
 }
 
-func (m *Manager) spawnAsync(fn func(ctx context.Context)) {
+func (m *Manager) asyncParentLocked() context.Context {
+	if m.runCtx != nil {
+		return m.runCtx
+	}
+	return m.baseCtx
+}
+
+func (m *Manager) spawnAsync(fn func(ctx context.Context)) bool {
 	m.mu.RLock()
 	if m.shuttingDown {
 		m.mu.RUnlock()
-		return
+		return false
 	}
-	bgCtx := m.runCtx
-	if bgCtx == nil {
-		bgCtx = m.baseCtx
-	}
+	bgCtx := m.asyncParentLocked()
 	m.runWG.Go(func() {
 		fn(bgCtx)
 	})
 	m.mu.RUnlock()
+	return true
 }
 
 // Start launches background 1Hz tick emission and periodic SQLite checkpointing.
