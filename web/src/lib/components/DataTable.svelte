@@ -25,6 +25,7 @@
     emptyText?: string;
     loading?: boolean;
     loadingText?: string;
+    onScrollTopChange?: (atTop: boolean) => void;
   }
 
   let {
@@ -38,6 +39,7 @@
     emptyText = 'No items',
     loading = false,
     loadingText = 'Loading...',
+    onScrollTopChange,
   }: Props = $props();
 </script>
 
@@ -45,7 +47,7 @@
   {#if loading && rows.length > 0}
     <div class="loading-bar" aria-hidden="true"></div>
   {/if}
-  <div class="table-wrap">
+  <div class="table-wrap" onscroll={(e) => onScrollTopChange?.(e.currentTarget.scrollTop <= 4)}>
     <table class="data-table">
       <thead>
         <tr>

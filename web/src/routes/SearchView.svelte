@@ -92,6 +92,7 @@
   let rankToggleBtn = $state<HTMLButtonElement | undefined>();
   let hasPendingUpdates = $state(false);
   let hoveringResults = $state(false);
+  let resultsAtTop = $state(true);
 
   let filterQInput = $state('');
   let filterPreset = $state<FilterPreset>('');
@@ -187,7 +188,8 @@
       if (ev.search_id === activeId) {
         const isEmpty =
           uiPrefs.searchLayout === 'grouped' ? userGroups.length === 0 : flatRows.length === 0;
-        if (isEmpty && !hoveringResults) {
+        const isAtTop = offset === 0 && resultsAtTop;
+        if (isEmpty || (isAtTop && !hoveringResults)) {
           hasPendingUpdates = false;
           if (uiPrefs.searchLayout === 'grouped') {
             void groupedRes.refetch();
@@ -349,6 +351,7 @@
   function selectTab(id: string): void {
     activeId = id;
     offset = 0;
+    resultsAtTop = true;
     hasPendingUpdates = false;
     collapsedUsers.clear();
     folderOverrides.clear();
@@ -836,7 +839,12 @@
         {#if groupedRes.loading && userGroups.length > 0}
           <div class="loading-bar" aria-hidden="true"></div>
         {/if}
-        <div class="grouped-wrap">
+        <div
+          class="grouped-wrap"
+          onscroll={(e) => {
+            resultsAtTop = e.currentTarget.scrollTop <= 4;
+          }}
+        >
           {#if userGroups.length === 0}
             {#if groupedRes.loading}
               <LoadingState
@@ -1096,6 +1104,9 @@
           loadingText="Loading search results..."
           onSort={handleSort}
           onRowDoubleClick={downloadHit}
+          onScrollTopChange={(atTop) => {
+            resultsAtTop = atTop;
+          }}
           emptyText={activeSession.idle
             ? 'No results matching filters'
             : 'Waiting for peers to reply...'}
