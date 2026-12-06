@@ -114,9 +114,10 @@ func NewExcludedIndex(cat *shares.ShareCatalog, phrases []string) *ExcludedIndex
 		return nil
 	}
 	var bm *roaring.Bitmap
-	if cat != nil && len(cat.Files) > 0 {
-		for i := range cat.Files {
-			if containsExcludedPhrase(cat.Files[i].VirtPath, excludedLower) {
+	if cat != nil {
+		n := cat.NumFiles()
+		for i := range n {
+			if cat.ContainsAnyPhraseFold(uint32(i), excludedLower) {
 				if bm == nil {
 					bm = roaring.New()
 				}
@@ -286,14 +287,8 @@ func filterBitmapBySuffix(cat *shares.ShareCatalog, bm *roaring.Bitmap, suffix s
 			break
 		}
 		for _, id := range buf[:n] {
-			if int(id) >= len(cat.Files) {
-				continue
-			}
-			for _, tok := range shares.Tokenize(cat.Files[id].VirtPath) {
-				if len(tok) >= len(suffix) && strings.HasSuffix(tok, suffix) {
-					keep.Add(id)
-					break
-				}
+			if cat.HasSuffixToken(id, suffix) {
+				keep.Add(id)
 			}
 		}
 	}
@@ -309,6 +304,7 @@ func collectBitmapEntries(cat *shares.ShareCatalog, bm *roaring.Bitmap, limit in
 	buf := make([]uint32, 256)
 	it := bm.ManyIterator()
 	seen := 0
+	numFiles := cat.NumFiles()
 
 	for {
 		n := it.NextMany(buf)
@@ -316,10 +312,10 @@ func collectBitmapEntries(cat *shares.ShareCatalog, bm *roaring.Bitmap, limit in
 			break
 		}
 		for _, id := range buf[:n] {
-			if int(id) >= len(cat.Files) {
+			if int(id) >= numFiles {
 				continue
 			}
-			if len(excludedLower) > 0 && containsExcludedPhrase(cat.Files[id].VirtPath, excludedLower) {
+			if len(excludedLower) > 0 && cat.ContainsAnyPhraseFold(id, excludedLower) {
 				continue
 			}
 			if len(selected) < limit {
@@ -339,22 +335,14 @@ func collectBitmapEntries(cat *shares.ShareCatalog, bm *roaring.Bitmap, limit in
 		return nil
 	}
 
-	out := make([]shares.FileEntry, len(selected))
-	for i, id := range selected {
-		out[i] = cat.Files[id]
+	out := make([]shares.FileEntry, 0, len(selected))
+	for _, id := range selected {
+		if entry, ok := cat.Entry(id); ok {
+			out = append(out, entry)
+		}
 	}
 	slices.SortFunc(out, func(a, b shares.FileEntry) int {
 		return strings.Compare(a.VirtPath, b.VirtPath)
 	})
 	return out
-}
-
-func containsExcludedPhrase(virtPath string, excludedLower []string) bool {
-	lower := strings.ToLower(virtPath)
-	for _, phrase := range excludedLower {
-		if strings.Contains(lower, phrase) {
-			return true
-		}
-	}
-	return false
 }

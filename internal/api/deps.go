@@ -64,7 +64,9 @@ type ConfigView struct {
 	TransferIdleTimeoutSec  int               `json:"transfer_idle_timeout_sec"`
 	PreferBuddies           bool              `json:"prefer_buddies"`
 	BuddiesNoLimits         bool              `json:"buddies_no_limits"`
-	UsernameSubfolders      bool              `json:"username_subfolders"`
+	DownloadPathTemplate    string            `json:"download_path_template"`
+	AutoBuddyOnDownload     string            `json:"auto_buddy_on_download"`
+	AutoBuddyNote           string            `json:"auto_buddy_note,omitempty"`
 	RescanOnStartup         bool              `json:"rescan_on_startup"`
 	AutoConnect             bool              `json:"auto_connect"`
 	AutoJoinRooms           []string          `json:"auto_join_rooms,omitempty"`
@@ -102,7 +104,9 @@ type ConfigUpdateRequest struct {
 	TransferIdleTimeoutSec  int               `json:"transfer_idle_timeout_sec"`
 	PreferBuddies           bool              `json:"prefer_buddies"`
 	BuddiesNoLimits         bool              `json:"buddies_no_limits"`
-	UsernameSubfolders      bool              `json:"username_subfolders"`
+	DownloadPathTemplate    string            `json:"download_path_template,omitempty"`
+	AutoBuddyOnDownload     string            `json:"auto_buddy_on_download,omitempty" enum:",off,enqueue,complete"`
+	AutoBuddyNote           string            `json:"auto_buddy_note,omitempty"`
 	RescanOnStartup         bool              `json:"rescan_on_startup"`
 	AutoConnect             bool              `json:"auto_connect"`
 	AutoJoinRooms           []string          `json:"auto_join_rooms,omitempty"`
@@ -140,7 +144,9 @@ func (r ConfigUpdateRequest) ToConfig() config.Config {
 		TransferIdleTimeoutSec:  r.TransferIdleTimeoutSec,
 		PreferBuddies:           r.PreferBuddies,
 		BuddiesNoLimits:         r.BuddiesNoLimits,
-		UsernameSubfolders:      r.UsernameSubfolders,
+		DownloadPathTemplate:    r.DownloadPathTemplate,
+		AutoBuddyOnDownload:     r.AutoBuddyOnDownload,
+		AutoBuddyNote:           r.AutoBuddyNote,
 		RescanOnStartup:         r.RescanOnStartup,
 		AutoConnect:             r.AutoConnect,
 		AutoJoinRooms:           r.AutoJoinRooms,
@@ -179,7 +185,9 @@ type ConfigPatchRequest struct {
 	TransferIdleTimeoutSec  *int               `json:"transfer_idle_timeout_sec,omitempty"`
 	PreferBuddies           *bool              `json:"prefer_buddies,omitempty"`
 	BuddiesNoLimits         *bool              `json:"buddies_no_limits,omitempty"`
-	UsernameSubfolders      *bool              `json:"username_subfolders,omitempty"`
+	DownloadPathTemplate    *string            `json:"download_path_template,omitempty"`
+	AutoBuddyOnDownload     *string            `json:"auto_buddy_on_download,omitempty" enum:",off,enqueue,complete"`
+	AutoBuddyNote           *string            `json:"auto_buddy_note,omitempty"`
 	RescanOnStartup         *bool              `json:"rescan_on_startup,omitempty"`
 	AutoConnect             *bool              `json:"auto_connect,omitempty"`
 	AutoJoinRooms           *[]string          `json:"auto_join_rooms,omitempty"`
@@ -269,8 +277,14 @@ func (p ConfigPatchRequest) ApplyTo(cfg config.Config) config.Config {
 	if p.BuddiesNoLimits != nil {
 		next.BuddiesNoLimits = *p.BuddiesNoLimits
 	}
-	if p.UsernameSubfolders != nil {
-		next.UsernameSubfolders = *p.UsernameSubfolders
+	if p.DownloadPathTemplate != nil {
+		next.DownloadPathTemplate = *p.DownloadPathTemplate
+	}
+	if p.AutoBuddyOnDownload != nil {
+		next.AutoBuddyOnDownload = *p.AutoBuddyOnDownload
+	}
+	if p.AutoBuddyNote != nil {
+		next.AutoBuddyNote = *p.AutoBuddyNote
 	}
 	if p.RescanOnStartup != nil {
 		next.RescanOnStartup = *p.RescanOnStartup
@@ -485,7 +499,7 @@ type BrowseUpdatedEvent struct {
 // DownloadFolderRequest requests downloading all files in a remote folder.
 type DownloadFolderRequest struct {
 	FolderPath string `json:"folder_path" minLength:"1"`
-	DestDir    string `json:"dest_dir,omitempty"`
+	DestSubdir string `json:"dest_subdir,omitempty"`
 	Recursive  bool   `json:"recursive,omitempty"`
 }
 
@@ -605,6 +619,7 @@ type PeerService interface {
 	UpdatePeer(ctx context.Context, username string, req PeerUpdateRequest) (PeerDTO, error)
 	DeletePeer(ctx context.Context, username string) error
 	RequestUserInfo(ctx context.Context, username string) (PeerDTO, error)
+	GetPeerPicture(ctx context.Context, username string) ([]byte, string, error)
 }
 
 // Dependencies holds the service implementations wired into the HTTP API.

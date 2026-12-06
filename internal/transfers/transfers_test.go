@@ -281,9 +281,17 @@ func TestDownloadLifecycleAndResume(t *testing.T) {
 		if snap.State != StateQueued {
 			t.Fatalf("expected StateQueued, got %s", snap.StateName)
 		}
-		// Path traversal in virtPath must be stripped to safe basename.
-		if filepath.Base(snap.LocalPath) != "track01.flac" || filepath.Dir(snap.LocalPath) != filepath.Join(tmp, "dl") {
-			t.Fatalf("unsafe LocalPath: %s", snap.LocalPath)
+		// Path traversal in virtPath must remain strictly confined inside DownloadDir.
+		wantLocal := filepath.Join(tmp, "dl", "Artist", "track01.flac")
+		if snap.LocalPath != wantLocal {
+			t.Fatalf("unexpected LocalPath: got %s, want %s", snap.LocalPath, wantLocal)
+		}
+		if _, err := mgr.EnqueueDownload(ctx, DownloadRequest{
+			Username:   "alice",
+			VirtPath:   `music\other.flac`,
+			DestSubdir: "../outside",
+		}); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("expected ErrInvalidRequest for escaping DestSubdir, got %v", err)
 		}
 
 		mgr.HandlePlaceInQueueResponse(ctx, "alice", virtPath, 4)
@@ -1302,5 +1310,67 @@ func TestColdHistoryRestoreEvictionAndStats(t *testing.T) {
 	}
 	if err := mgr.RemoveDownload(ctx, "dl-missing", false); !errors.Is(err, ErrTransferNotFound) {
 		t.Fatalf("expected ErrTransferNotFound for missing id, got %v", err)
+	}
+}
+
+func TestEmitTickPublishesTrailingZeroOnIdle(t *testing.T) {
+	tmp := t.TempDir()
+	broker := events.NewBroker()
+	defer broker.Close()
+	ch, unsub := broker.Subscribe(8)
+	defer unsub()
+
+	mgr := newTestManager(t, tmp, nil, Dependencies{Broker: broker})
+	t0 := time.Now()
+	tr := &Transfer{
+		ID:            "dl-finish",
+		Dir:           DirDownload,
+		State:         StateTransferring,
+		Username:      "alice",
+		VirtPath:      `music\track.flac`,
+		Size:          4096,
+		lastTickAt:    t0,
+		lastTickBytes: 0,
+		CreatedAt:     t0,
+		UpdatedAt:     t0,
+	}
+	tr.BytesDone.Store(2048)
+
+	mgr.mu.Lock()
+	mgr.byID[tr.ID] = tr
+	mgr.active[tr.ID] = tr
+	mgr.mu.Unlock()
+
+	mgr.emitTick(t0.Add(time.Second))
+	ev := <-ch
+	tick1 := ev.Payload.(events.TransfersTickPayload)
+	if tick1.DownloadBps == 0 || tick1.ActiveDownloads != 1 {
+		t.Fatalf("expected non-zero active tick, got %+v", tick1)
+	}
+
+	// Simulate transfer completing before next tick.
+	mgr.mu.Lock()
+	tr.State = StateCompleted
+	tr.SpeedBps.Store(0)
+	delete(mgr.active, tr.ID)
+	mgr.mu.Unlock()
+
+	mgr.emitTick(t0.Add(2 * time.Second))
+	select {
+	case ev2 := <-ch:
+		tick2 := ev2.Payload.(events.TransfersTickPayload)
+		if tick2.DownloadBps != 0 || tick2.UploadBps != 0 || tick2.ActiveDownloads != 0 || tick2.ActiveUploads != 0 {
+			t.Fatalf("expected zeroed trailing tick, got %+v", tick2)
+		}
+	default:
+		t.Fatal("expected trailing zero transfers.tick when transfer finishes")
+	}
+
+	// Subsequent idle tick must not spam duplicate zero ticks.
+	mgr.emitTick(t0.Add(3 * time.Second))
+	select {
+	case extra := <-ch:
+		t.Fatalf("unexpected extra idle tick: %+v", extra)
+	default:
 	}
 }

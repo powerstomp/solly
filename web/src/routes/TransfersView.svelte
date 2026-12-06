@@ -17,6 +17,7 @@
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
+  import StatusBadge from '$lib/components/StatusBadge.svelte';
   import type { Snapshot } from '$lib/api/generated/types.gen';
   import { uiPrefs } from '$lib/stores/preferences.svelte';
   import { router } from '$lib/stores/router.svelte';
@@ -27,6 +28,7 @@
     type TransferStateCounts,
   } from '$lib/stores/transferGrouping';
   import { transfersStore } from '$lib/stores/transfers.svelte';
+  import { userInfoModal } from '$lib/stores/userInfo.svelte';
   import { basenameVirtPath, formatBytes, formatPercent, formatSpeed } from '$lib/utils/format';
 
   let direction = $state<'download' | 'upload'>('download');
@@ -163,14 +165,6 @@
     return 'accent';
   }
 
-  function stateBadgeClass(st: string): string {
-    if (st === 'completed') return 'badge-ok';
-    if (st === 'transferring') return 'badge-accent';
-    if (st === 'queued' || st === 'paused') return 'badge-warn';
-    if (st === 'errored') return 'badge-danger';
-    return '';
-  }
-
   function formatTransferSpeedCell(t: Snapshot): string {
     if (t.state === 'transferring' && t.speed_bps > 0) {
       return formatSpeed(t.speed_bps);
@@ -253,22 +247,17 @@
 {/snippet}
 
 {#snippet userCell(t: Snapshot)}
-  <button
-    type="button"
-    class="user-link"
-    onclick={() => router.navigate('browse', { user: t.username })}
-  >
+  <button type="button" class="user-link" onclick={() => void userInfoModal.open(t.username)}>
     {t.username}
   </button>
 {/snippet}
 
 {#snippet stateCell(t: Snapshot)}
-  <span class="badge {stateBadgeClass(t.state)}">
-    {t.state}
-    {#if t.state === 'queued' && t.queue_pos > 0}
-      #{t.queue_pos}
-    {/if}
-  </span>
+  <StatusBadge
+    kind="transfer"
+    value={t.state}
+    suffix={t.state === 'queued' && t.queue_pos > 0 ? `#${t.queue_pos}` : ''}
+  />
 {/snippet}
 
 {#snippet progressCell(t: Snapshot)}
@@ -525,7 +514,7 @@
                   class="user-link user-title"
                   onclick={(e) => {
                     e.stopPropagation();
-                    router.navigate('browse', { user: ug.username });
+                    void userInfoModal.open(ug.username);
                   }}
                 >
                   {ug.username}
@@ -1091,17 +1080,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  .user-link {
-    border: none;
-    background: transparent;
-    padding: 0;
-    color: var(--color-accent);
-  }
-
-  .user-link:hover {
-    text-decoration: underline;
   }
 
   .progress-wrap {

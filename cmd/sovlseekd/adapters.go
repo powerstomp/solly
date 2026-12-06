@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -255,6 +257,26 @@ type shareResolverAdapter struct {
 	shares *shares.Store
 }
 
+func (a shareResolverAdapter) OpenUpload(_ string, virtPath string, isBuddy bool) (*os.File, uint64, string, bool) {
+	cat := a.shares.Current()
+	if cat == nil {
+		return nil, 0, "", false
+	}
+	tier := shares.PermPublic
+	if isBuddy {
+		tier = shares.PermBuddy
+	}
+	rootDir, relPath, entry, ok := cat.ResolveUploadRoot(virtPath, tier)
+	if !ok {
+		return nil, 0, "", false
+	}
+	f, err := os.OpenInRoot(rootDir, relPath)
+	if err != nil {
+		return nil, 0, filepath.Join(rootDir, relPath), true
+	}
+	return f, entry.Size, filepath.Join(rootDir, relPath), true
+}
+
 func (a shareResolverAdapter) ResolveUpload(_ string, virtPath string, isBuddy bool) (string, uint64, bool) {
 	cat := a.shares.Current()
 	if cat == nil {
@@ -502,7 +524,7 @@ func transfersConfigFromApp(cfg config.Config) transfers.Config {
 	tc := transfers.DefaultConfig()
 	tc.DownloadDir = cfg.DownloadDir
 	tc.IncompleteDir = cfg.IncompleteDir
-	tc.UsernameSubfolders = cfg.UsernameSubfolders
+	tc.DownloadPathTemplate = cfg.DownloadPathTemplate
 	tc.UploadSlots = max(cfg.UploadSlots, 1)
 	tc.QueueFileLimit = cfg.MaxUserQueueFiles
 	tc.QueueSizeLimitMB = cfg.MaxQueueSize

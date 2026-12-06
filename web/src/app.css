@@ -349,6 +349,20 @@ textarea.field {
   animation: spin 0.85s linear infinite;
 }
 
+.user-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--color-accent);
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.user-link:hover {
+  text-decoration: underline;
+}
+
 .pulse-dot {
   width: 6px;
   height: 6px;

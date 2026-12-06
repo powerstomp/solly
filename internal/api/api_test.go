@@ -333,10 +333,10 @@ func (s *stubBrowse) RefreshTree(_ context.Context, _ string) error {
 
 func (s *stubBrowse) DownloadFolder(ctx context.Context, username string, req DownloadFolderRequest) ([]transfers.Snapshot, error) {
 	snap, err := s.tm.EnqueueDownload(ctx, transfers.DownloadRequest{
-		Username: username,
-		VirtPath: req.FolderPath + `\01.flac`,
-		DestDir:  req.DestDir,
-		Size:     2048,
+		Username:   username,
+		VirtPath:   req.FolderPath + `\01.flac`,
+		DestSubdir: req.DestSubdir,
+		Size:       2048,
 	})
 	if err != nil {
 		return nil, err
@@ -504,6 +504,10 @@ func (s *stubPeers) DeletePeer(_ context.Context, username string) error {
 
 func (s *stubPeers) RequestUserInfo(_ context.Context, username string) (PeerDTO, error) {
 	return PeerDTO{Username: username, Online: true, FilesCount: 100, Description: "hi"}, nil
+}
+
+func (s *stubPeers) GetPeerPicture(_ context.Context, _ string) ([]byte, string, error) {
+	return nil, "", ErrNotFound
 }
 
 func newTestServer(t *testing.T, sec SecurityConfig) (*httptest.Server, *events.Broker, *transfers.Manager) {

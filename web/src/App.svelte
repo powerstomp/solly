@@ -5,10 +5,12 @@
   import Sidebar from '$lib/components/Sidebar.svelte';
   import StatusBar from '$lib/components/StatusBar.svelte';
   import ToastHost from '$lib/components/ToastHost.svelte';
+  import UserInfoModal from '$lib/components/UserInfoModal.svelte';
   import { router } from '$lib/stores/router.svelte';
   import { sse } from '$lib/stores/sse.svelte';
   import { daemonStatus } from '$lib/stores/status.svelte';
   import { transfersStore } from '$lib/stores/transfers.svelte';
+  import { chatNotify } from '$lib/stores/chatNotify.svelte';
   import BrowseView from './routes/BrowseView.svelte';
   import ChatView from './routes/ChatView.svelte';
   import PeersView from './routes/PeersView.svelte';
@@ -21,12 +23,12 @@
   initApiClient();
   daemonStatus.bindSse();
   transfersStore.bindSse();
+  chatNotify.bindSse();
 
   let authOpen = $state(false);
 
   onMount(() => {
     void daemonStatus.refresh().catch(() => {});
-    void transfersStore.refresh().catch(() => {});
     sse.start();
     return () => {
       sse.stop();
@@ -64,6 +66,7 @@
 </div>
 
 <AuthModal open={authOpen} onOpenChange={(next) => (authOpen = next)} />
+<UserInfoModal />
 <ToastHost />
 
 <style>

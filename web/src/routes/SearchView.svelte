@@ -48,6 +48,7 @@
   import { sse } from '$lib/stores/sse.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
   import { transfersStore } from '$lib/stores/transfers.svelte';
+  import { userInfoModal } from '$lib/stores/userInfo.svelte';
   import { formatAudioQuality, formatBytes, formatDuration, formatSpeed } from '$lib/utils/format';
 
   type SortCol =
@@ -90,7 +91,7 @@
   let rankBox = $state<HTMLElement | undefined>();
   let rankToggleBtn = $state<HTMLButtonElement | undefined>();
   let hasPendingUpdates = $state(false);
-  let autoRefreshUntil = $state(0);
+  let hoveringResults = $state(false);
 
   let filterQInput = $state('');
   let filterPreset = $state<FilterPreset>('');
@@ -186,7 +187,7 @@
       if (ev.search_id === activeId) {
         const isEmpty =
           uiPrefs.searchLayout === 'grouped' ? userGroups.length === 0 : flatRows.length === 0;
-        if (isEmpty || Date.now() < autoRefreshUntil) {
+        if (isEmpty && !hoveringResults) {
           hasPendingUpdates = false;
           if (uiPrefs.searchLayout === 'grouped') {
             void groupedRes.refetch();
@@ -322,7 +323,6 @@
 
       const sess = await unwrap(startSearch({ body }));
       sessionsRes.mutate([sess, ...sessions.filter((s) => s.id !== sess.id)]);
-      autoRefreshUntil = Date.now() + 2000;
       selectTab(sess.id);
       queryInput = '';
       showHistory = false;
@@ -778,7 +778,13 @@
 
     {#snippet userCell(hit: SearchHitDto)}
       <span class="user-cell">
-        <span>{hit.username}</span>
+        <button
+          type="button"
+          class="user-link"
+          onclick={() => void userInfoModal.open(hit.username, hit.dir)}
+        >
+          {hit.username}
+        </button>
         {#if hit.country}
           <span class="muted">{hit.country}</span>
         {/if}
@@ -821,7 +827,12 @@
     {/snippet}
 
     {#if uiPrefs.searchLayout === 'grouped'}
-      <div class="results-stage">
+      <section
+        class="results-stage"
+        aria-label="Grouped search results"
+        onpointerenter={() => (hoveringResults = true)}
+        onpointerleave={() => (hoveringResults = false)}
+      >
         {#if groupedRes.loading && userGroups.length > 0}
           <div class="loading-bar" aria-hidden="true"></div>
         {/if}
@@ -884,7 +895,7 @@
                     class="user-link user-title"
                     onclick={(e) => {
                       e.stopPropagation();
-                      router.navigate('browse', { user: ug.username });
+                      void userInfoModal.open(ug.username);
                     }}
                   >
                     {ug.username}
@@ -1055,7 +1066,7 @@
             {/each}
           {/if}
         </div>
-      </div>
+      </section>
     {:else}
       {@const columns: Array<TableColumn<SearchHitDto>> = [
         { key: 'filename', label: 'File', sortKey: 'filename', width: '24%', cell: filenameCell },
@@ -1069,20 +1080,27 @@
         { key: 'actions', label: '', align: 'right', width: '78px', cell: actionsCell },
       ]}
 
-      <DataTable
-        rows={flatRows}
-        rowKey={(h) => `${h.username}:${h.virt_path}`}
-        {columns}
-        {sortBy}
-        {sortDir}
-        loading={flatRes.loading}
-        loadingText="Loading search results..."
-        onSort={handleSort}
-        onRowDoubleClick={downloadHit}
-        emptyText={activeSession.idle
-          ? 'No results matching filters'
-          : 'Waiting for peers to reply...'}
-      />
+      <section
+        class="results-stage"
+        aria-label="Flat search results"
+        onpointerenter={() => (hoveringResults = true)}
+        onpointerleave={() => (hoveringResults = false)}
+      >
+        <DataTable
+          rows={flatRows}
+          rowKey={(h) => `${h.username}:${h.virt_path}`}
+          {columns}
+          {sortBy}
+          {sortDir}
+          loading={flatRes.loading}
+          loadingText="Loading search results..."
+          onSort={handleSort}
+          onRowDoubleClick={downloadHit}
+          emptyText={activeSession.idle
+            ? 'No results matching filters'
+            : 'Waiting for peers to reply...'}
+        />
+      </section>
     {/if}
 
     <footer class="pager">
@@ -1408,17 +1426,6 @@
     display: inline-flex;
     color: var(--color-text-muted);
     flex-shrink: 0;
-  }
-
-  .user-link {
-    border: none;
-    background: transparent;
-    padding: 0;
-    color: var(--color-accent);
-  }
-
-  .user-link:hover {
-    text-decoration: underline;
   }
 
   .user-title {

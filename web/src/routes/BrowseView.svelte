@@ -8,6 +8,7 @@
     Download,
     FolderDown,
     FolderOpen,
+    Info,
     LoaderCircle,
     MessageSquare,
     RefreshCw,
@@ -34,6 +35,7 @@
   import { sse } from '$lib/stores/sse.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
   import { transfersStore } from '$lib/stores/transfers.svelte';
+  import { userInfoModal } from '$lib/stores/userInfo.svelte';
   import { formatAudioQuality, formatBytes, formatDuration } from '$lib/utils/format';
 
   let usernameInput = $state(router.current.params['user'] ?? '');
@@ -365,6 +367,16 @@
           <RefreshCw size={13} />
         </span>
         {childrenRes.loading ? 'Loading...' : 'Refresh'}
+      </button>
+
+      <button
+        type="button"
+        class="btn"
+        title="View peer info & relationship"
+        onclick={() => void userInfoModal.open(activeUser, currentPath)}
+      >
+        <Info size={13} />
+        User Info
       </button>
 
       <button

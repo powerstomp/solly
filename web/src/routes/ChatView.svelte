@@ -2,6 +2,8 @@
   import { resource, watch } from 'runed';
   import { tick } from 'svelte';
   import {
+    Bell,
+    BellOff,
     FolderOpen,
     LoaderCircle,
     LogOut,
@@ -28,9 +30,11 @@
     prependOlderPage,
     toChronologicalPage,
   } from '$lib/stores/chatHelpers';
+  import { chatNotify } from '$lib/stores/chatNotify.svelte';
   import { router } from '$lib/stores/router.svelte';
   import { sse } from '$lib/stores/sse.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
+  import { userInfoModal } from '$lib/stores/userInfo.svelte';
   import { formatTimestamp } from '$lib/utils/format';
 
   type ChannelRef = { kind: 'room' | 'pm'; name: string };
@@ -185,6 +189,17 @@
   }
 
   $effect(() => {
+    if (active) {
+      chatNotify.setActiveChannel(active.kind, active.name);
+    } else {
+      chatNotify.setActiveChannel(null);
+    }
+    return () => {
+      chatNotify.setActiveChannel(null);
+    };
+  });
+
+  $effect(() => {
     const offRoom = sse.on('chat.message', (ev) => {
       if (active?.kind === 'room' && active.name === ev.room) {
         const stick = isNearBottom();
@@ -335,6 +350,7 @@
       <div class="group-title">Joined Rooms</div>
       <ul class="ch-list">
         {#each joinedRooms as room (room)}
+          {@const unread = chatNotify.unreadFor('room', room)}
           <li class="ch-item">
             <button
               type="button"
@@ -342,7 +358,10 @@
               class:active={active?.kind === 'room' && active.name === room}
               onclick={() => openChannel({ kind: 'room', name: room })}
             >
-              #{room}
+              <span>#{room}</span>
+              {#if unread > 0}
+                <span class="badge badge-accent tabular-nums">{unread}</span>
+              {/if}
             </button>
             <button
               type="button"
@@ -377,6 +396,7 @@
       <div class="group-title">Private Messages</div>
       <ul class="ch-list">
         {#each pmPeers as peer (peer)}
+          {@const unread = chatNotify.unreadFor('pm', peer)}
           <li class="ch-item">
             <button
               type="button"
@@ -384,7 +404,10 @@
               class:active={active?.kind === 'pm' && active.name === peer}
               onclick={() => openChannel({ kind: 'pm', name: peer })}
             >
-              @{peer}
+              <span>@{peer}</span>
+              {#if unread > 0}
+                <span class="badge badge-accent tabular-nums">{unread}</span>
+              {/if}
             </button>
           </li>
         {/each}
@@ -435,6 +458,20 @@
           Browse Shares
         </button>
       {/if}
+      <button
+        type="button"
+        class="btn"
+        class:btn-primary={chatNotify.desktopEnabled.current}
+        title="Toggle desktop notifications for PMs & mentions"
+        onclick={() => void chatNotify.toggleDesktopAlerts()}
+      >
+        {#if chatNotify.desktopEnabled.current}
+          <Bell size={14} />
+        {:else}
+          <BellOff size={14} />
+        {/if}
+        Alerts
+      </button>
       <button type="button" class="btn" onclick={() => (searchOpen = !searchOpen)}>
         <Search size={14} />
         Search History
@@ -500,7 +537,13 @@
         {#each messages as msg (msg.id)}
           <article class="msg-row" class:outgoing={msg.is_outgoing}>
             <span class="msg-ts tabular-nums">{formatTimestamp(msg.timestamp)}</span>
-            <strong class="msg-sender">{msg.sender}</strong>
+            <button
+              type="button"
+              class="user-link msg-sender"
+              onclick={() => void userInfoModal.open(msg.sender)}
+            >
+              {msg.sender}
+            </button>
             <span class="msg-body">{msg.body}</span>
           </article>
         {/each}

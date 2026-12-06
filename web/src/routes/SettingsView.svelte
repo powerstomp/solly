@@ -17,6 +17,15 @@
   let autoJoinText = $state('');
   let filtersText = $state('');
   let originsText = $state('');
+  const DOWNLOAD_PRESETS = [
+    ['Folder per download', '{{if .Folder}}{{.Folder}}/{{end}}{{.File}}'],
+    ['Peer / Folder', '{{.User}}/{{if .Folder}}{{.Folder}}/{{end}}{{.File}}'],
+    ['Peer only', '{{.User}}/{{.File}}'],
+    ['Full remote tree', '{{if .Tree}}{{.Tree}}/{{end}}{{.File}}'],
+    ['Peer / Full tree', '{{.User}}/{{if .Tree}}{{.Tree}}/{{end}}{{.File}}'],
+    ['Flat', '{{.File}}'],
+  ] as const;
+
   let saving = $state(false);
 
   function hydrate(cfg: ConfigView): void {
@@ -97,7 +106,10 @@
         transfer_idle_timeout_sec: Number(draft.transfer_idle_timeout_sec),
         prefer_buddies: draft.prefer_buddies,
         buddies_no_limits: draft.buddies_no_limits,
-        username_subfolders: draft.username_subfolders,
+        download_path_template: draft.download_path_template,
+        auto_buddy_on_download:
+          draft.auto_buddy_on_download as ConfigPatchRequest['auto_buddy_on_download'],
+        auto_buddy_note: draft.auto_buddy_note ?? '',
         rescan_on_startup: draft.rescan_on_startup,
         auto_connect: draft.auto_connect,
         auto_join_rooms: splitCommaList(autoJoinText),
@@ -298,11 +310,54 @@
                 <input class="field" type="text" bind:value={filtersText} />
               </label>
             </div>
-            <div class="checks">
-              <label class="chk">
-                <input type="checkbox" bind:checked={draft.username_subfolders} />
-                Group downloads in username subfolders
+            <div class="fg">
+              <span>Download Path Template (Go <code>text/template</code>)</span>
+              <input
+                class="field"
+                type="text"
+                bind:value={draft.download_path_template}
+                aria-label="Download path template"
+              />
+              <div class="preset-row">
+                {#each DOWNLOAD_PRESETS as [label, tmpl] (label)}
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    class:btn-primary={draft.download_path_template === tmpl}
+                    onclick={() => {
+                      if (draft) draft.download_path_template = tmpl;
+                    }}
+                  >
+                    {label}
+                  </button>
+                {/each}
+              </div>
+              <p class="hint">
+                Variables: <code>.Folder</code>, <code>.Parent</code>, <code>.Tree</code>,
+                <code>.User</code>, <code>.File</code>, <code>.Ext</code>. Halfway downloads keep
+                their queued path until finished.
+              </p>
+            </div>
+            <div class="grid-2">
+              <label class="fg">
+                <span>Auto-Buddy on Download</span>
+                <select class="field" bind:value={draft.auto_buddy_on_download}>
+                  <option value="off">Off</option>
+                  <option value="enqueue">When download is queued</option>
+                  <option value="complete">When download completes</option>
+                </select>
               </label>
+              <label class="fg">
+                <span>Auto-Buddy Note (blank = Downloaded: &lt;folder&gt;)</span>
+                <input
+                  class="field"
+                  type="text"
+                  bind:value={draft.auto_buddy_note}
+                  placeholder="Optional custom note..."
+                />
+              </label>
+            </div>
+            <div class="checks">
               <label class="chk">
                 <input type="checkbox" bind:checked={draft.rescan_on_startup} />
                 Rescan shares on startup
@@ -525,6 +580,13 @@
     display: flex;
     flex-wrap: wrap;
     gap: 1rem;
+  }
+
+  .preset-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    margin-top: 0.2rem;
   }
 
   .chk {

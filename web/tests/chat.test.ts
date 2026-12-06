@@ -4,6 +4,7 @@ import {
   prependOlderPage,
   toChronologicalPage,
 } from '../src/lib/stores/chatHelpers.ts';
+import { evaluateIncomingChat, mentionsUsername } from '../src/lib/stores/chatNotifyHelpers.ts';
 import type { ChatMessageDto } from '../src/lib/api/generated/types.gen.ts';
 
 function msg(id: number, body: string): ChatMessageDto {
@@ -38,5 +39,64 @@ describe('chat ordering helpers', () => {
     const appended = appendLiveMessage(current, msg(3, 'third'));
     expect(appended.map((m) => m.id)).toEqual([1, 2, 3]);
     expect(appendLiveMessage(appended, msg(3, 'dup')).map((m) => m.id)).toEqual([1, 2, 3]);
+  });
+});
+
+describe('chat notification helpers', () => {
+  test('mentionsUsername detects whole-word case-insensitive mentions', () => {
+    expect(mentionsUsername('hey Alice, check this', 'alice')).toBe(true);
+    expect(mentionsUsername('@alice: welcome', 'alice')).toBe(true);
+    expect(mentionsUsername('malice is not a mention', 'alice')).toBe(false);
+    expect(mentionsUsername('nothing', '')).toBe(false);
+  });
+
+  test('evaluateIncomingChat handles unread counts and alerts', () => {
+    expect(
+      evaluateIncomingChat({
+        isOutgoing: true,
+        visibleChannelKey: '',
+        msgChannelKey: 'pm:bob',
+        kind: 'pm',
+        body: 'hi',
+        selfUsername: 'alice',
+        pageVisible: true,
+      }),
+    ).toEqual({ unreadDelta: 0, shouldAlert: false });
+
+    expect(
+      evaluateIncomingChat({
+        isOutgoing: false,
+        visibleChannelKey: 'room:indie',
+        msgChannelKey: 'pm:bob',
+        kind: 'pm',
+        body: 'hello',
+        selfUsername: 'alice',
+        pageVisible: true,
+      }),
+    ).toEqual({ unreadDelta: 1, shouldAlert: true });
+
+    expect(
+      evaluateIncomingChat({
+        isOutgoing: false,
+        visibleChannelKey: 'room:indie',
+        msgChannelKey: 'room:indie',
+        kind: 'room',
+        body: 'hey alice!',
+        selfUsername: 'alice',
+        pageVisible: false,
+      }),
+    ).toEqual({ unreadDelta: 0, shouldAlert: true });
+
+    expect(
+      evaluateIncomingChat({
+        isOutgoing: false,
+        visibleChannelKey: 'room:indie',
+        msgChannelKey: 'room:ambient',
+        kind: 'room',
+        body: 'general chatter',
+        selfUsername: 'alice',
+        pageVisible: true,
+      }),
+    ).toEqual({ unreadDelta: 1, shouldAlert: false });
   });
 });

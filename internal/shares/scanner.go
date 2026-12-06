@@ -105,6 +105,11 @@ func (s *Scanner) RescanAndSwap(ctx context.Context, store *Store, opts ScanOpti
 		return nil, err
 	}
 	store.Swap(cat)
+	cat.files = slices.Clip(cat.files)
+	cat.folders = slices.Clip(cat.folders)
+	cat.dirArena = slices.Clip(cat.dirArena)
+	cat.nameArena = slices.Clip(cat.nameArena)
+
 	return cat, nil
 }
 
@@ -130,11 +135,7 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 		preloaded = loaded
 	}
 
-	cat := &ShareCatalog{
-		Postings:    make(map[string]*roaring.Bitmap),
-		byLowerVirt: make(map[string]uint32),
-		folders:     make(map[string]folderRecord),
-	}
+	cat := emptyCatalog()
 
 	type pendingMeta struct {
 		fileID   uint32
@@ -201,7 +202,7 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 			}
 			visitedDirs[cur.realPath] = struct{}{}
 
-			if _, seen := cat.folders[cur.virtPath]; seen {
+			if _, seen := cat.folderByPath[cur.virtPath]; seen {
 				continue
 			}
 
@@ -211,9 +212,10 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 			}
 
 			type pendingFile struct {
-				realPath string
-				virtPath string
-				info     fs.FileInfo
+				realPath    string
+				escapedName string
+				virtPath    string
+				info        fs.FileInfo
 			}
 			var subdirs []dirWork
 			var files []pendingFile
@@ -280,9 +282,10 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 				}
 				seenFiles[fullPath] = struct{}{}
 				files = append(files, pendingFile{
-					realPath: fullPath,
-					virtPath: virtChild,
-					info:     entryInfo,
+					realPath:    fullPath,
+					escapedName: escapedName,
+					virtPath:    virtChild,
+					info:        entryInfo,
 				})
 			}
 
@@ -293,10 +296,12 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 			stack = append(stack, subdirs...)
 
 			slices.SortFunc(files, func(a, b pendingFile) int {
-				return strings.Compare(a.virtPath, b.virtPath)
+				return strings.Compare(a.escapedName, b.escapedName)
 			})
 
-			startID := uint32(len(cat.Files))
+			startID := uint32(len(cat.files))
+			folderID := cat.addFolder(cur.virtPath, normalizedRoot.Tier, startID, uint32(len(files)))
+			dirTokens := AppendTokens(nil, strings.ToLower(cur.virtPath))
 
 			for _, pf := range files {
 				if err := ctx.Err(); err != nil {
@@ -306,7 +311,7 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 				mtimeNs := pf.info.ModTime().UnixNano()
 
 				meta, hit := s.lookupCache(ctx, preloaded, pf.realPath, mtimeNs, size)
-				fileID := uint32(len(cat.Files))
+				fileID := uint32(len(cat.files))
 				if !hit {
 					if s.parser != nil && size > 0 {
 						pendingParse = append(pendingParse, pendingMeta{
@@ -323,27 +328,23 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 						})
 					}
 				}
-				entry := FileEntry{
-					VirtPath:   pf.virtPath,
-					Size:       size,
-					Duration:   meta.Duration,
-					Bitrate:    meta.Bitrate,
-					SampleRate: meta.SampleRate,
-					BitDepth:   meta.BitDepth,
-					Flags:      meta.Flags,
+				base := pf.escapedName
+				if len(base) > 0xffff {
+					base = base[:0xffff]
 				}
-				cat.Files = append(cat.Files, entry)
-
-				lowerVirt := strings.ToLower(pf.virtPath)
-				if existingID, exists := cat.byLowerVirt[lowerVirt]; !exists {
-					cat.byLowerVirt[lowerVirt] = fileID
-				} else {
-					if cat.caseCollisions == nil {
-						cat.caseCollisions = make(map[string]uint32)
-						cat.caseCollisions[cat.Files[existingID].VirtPath] = existingID
-					}
-					cat.caseCollisions[pf.virtPath] = fileID
-				}
+				nameOff := uint32(len(cat.nameArena))
+				cat.nameArena = append(cat.nameArena, base...)
+				cat.files = append(cat.files, fileRecord{
+					size:       size,
+					folderID:   folderID,
+					nameOff:    nameOff,
+					duration:   meta.Duration,
+					bitrate:    meta.Bitrate,
+					sampleRate: meta.SampleRate,
+					nameLen:    uint16(len(base)),
+					bitDepth:   meta.BitDepth,
+					flags:      meta.Flags,
+				})
 
 				if normalizedRoot.Tier == PermBuddy {
 					if cat.BuddyMask == nil {
@@ -352,7 +353,15 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 					cat.BuddyMask.Add(fileID)
 				}
 
-				tokBuf = AppendTokens(tokBuf[:0], lowerVirt)
+				for _, tok := range dirTokens {
+					bm := cat.Postings[tok]
+					if bm == nil {
+						bm = roaring.New()
+						cat.Postings[strings.Clone(tok)] = bm
+					}
+					bm.Add(fileID)
+				}
+				tokBuf = AppendTokens(tokBuf[:0], strings.ToLower(base))
 				for _, tok := range tokBuf {
 					bm := cat.Postings[tok]
 					if bm == nil {
@@ -363,12 +372,8 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 				}
 			}
 
-			count := uint32(len(cat.Files)) - startID
-			cat.folders[cur.virtPath] = folderRecord{
-				tier:  normalizedRoot.Tier,
-				start: startID,
-				count: count,
-			}
+			count := uint32(len(cat.files)) - startID
+			cat.folders[folderID].count = count
 			if normalizedRoot.Tier == PermBuddy {
 				cat.numBuddyFolders++
 				cat.numBuddyFiles += count
@@ -418,12 +423,12 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 
 		for i, p := range pendingParse {
 			meta := parsedMetas[i]
-			e := &cat.Files[p.fileID]
-			e.Duration = meta.Duration
-			e.Bitrate = meta.Bitrate
-			e.SampleRate = meta.SampleRate
-			e.BitDepth = meta.BitDepth
-			e.Flags = meta.Flags
+			e := &cat.files[p.fileID]
+			e.duration = meta.Duration
+			e.bitrate = meta.Bitrate
+			e.sampleRate = meta.SampleRate
+			e.bitDepth = meta.BitDepth
+			e.flags = meta.Flags
 			if s.cache != nil {
 				dirtyCache = append(dirtyCache, CachedMetadata{
 					RealPath:  p.realPath,
@@ -447,6 +452,11 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 			return nil, err
 		}
 	}
+
+	cat.files = slices.Clip(cat.files)
+	cat.folders = slices.Clip(cat.folders)
+	cat.dirArena = slices.Clip(cat.dirArena)
+	cat.nameArena = slices.Clip(cat.nameArena)
 
 	return cat, nil
 }

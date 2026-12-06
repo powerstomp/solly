@@ -87,24 +87,18 @@ func (m *Manager) validateUploadRequest(username, virtPath string) (allowed bool
 		return false, ReasonFileNotShared, "", 0
 	}
 	isBuddy := m.isBuddy(username)
-	resolvedPath, resolvedSize, ok := shares.ResolveUpload(username, virtPath, isBuddy)
-	if !ok || resolvedPath == "" {
+	f, info, resolvedPath, ok := openResolvedUpload(shares, username, virtPath, isBuddy)
+	if !ok {
 		return false, ReasonFileNotShared, "", 0
 	}
-
-	info, err := os.Stat(resolvedPath)
-	if err != nil || info.IsDir() {
+	if f == nil || info == nil || info.IsDir() {
+		if f != nil {
+			_ = f.Close()
+		}
 		return false, ReasonFileReadError, "", 0
 	}
-	if f, err := os.Open(resolvedPath); err != nil {
-		return false, ReasonFileReadError, "", 0
-	} else {
-		_ = f.Close()
-	}
+	_ = f.Close()
 	actualSize := uint64(info.Size())
-	if actualSize == 0 && resolvedSize > 0 {
-		actualSize = resolvedSize
-	}
 
 	if !cfg.FriendsNoLimits || !isBuddy {
 		m.mu.RLock()
@@ -327,22 +321,33 @@ func (m *Manager) scheduleUploads(ctx context.Context) {
 
 		var realPath string
 		var size uint64
+		var info os.FileInfo
 		if shares != nil {
+			var f *os.File
 			var ok bool
-			realPath, size, ok = shares.ResolveUpload(username, virtPath, isBuddy)
+			f, info, realPath, ok = openResolvedUpload(shares, username, virtPath, isBuddy)
 			if !ok {
 				m.failQueuedUpload(ctx, cand, ReasonFileNotShared, true)
 				continue
 			}
+			if f == nil || info == nil || info.IsDir() {
+				if f != nil {
+					_ = f.Close()
+				}
+				m.failQueuedUpload(ctx, cand, ReasonFileReadError, true)
+				continue
+			}
+			_ = f.Close()
+			size = uint64(info.Size())
 		} else {
 			realPath = cand.LocalPath
 			size = cand.Size
-		}
-
-		info, err := os.Stat(realPath)
-		if err != nil || info.IsDir() {
-			m.failQueuedUpload(ctx, cand, ReasonFileReadError, true)
-			continue
+			var err error
+			info, err = os.Stat(realPath)
+			if err != nil || info.IsDir() {
+				m.failQueuedUpload(ctx, cand, ReasonFileReadError, true)
+				continue
+			}
 		}
 		actualSize := uint64(info.Size())
 		if actualSize == 0 && size > 0 {
@@ -563,10 +568,26 @@ func (m *Manager) runUploadStream(ctx context.Context, tr *Transfer, token uint3
 		return
 	}
 
-	f, err := os.Open(localPath)
-	if err != nil {
-		m.finishUploadError(tr, conn, err.Error(), true)
-		return
+	m.mu.RLock()
+	shares := m.deps.Shares
+	isBuddy := m.isBuddy(tr.Username)
+	m.mu.RUnlock()
+
+	var f *os.File
+	if opener, ok := shares.(RootedShareOpener); ok && shares != nil {
+		var openOK bool
+		f, _, _, openOK = opener.OpenUpload(tr.Username, tr.VirtPath, isBuddy)
+		if !openOK || f == nil {
+			m.finishUploadError(tr, conn, ReasonFileReadError, true)
+			return
+		}
+	} else {
+		var openErr error
+		f, openErr = os.Open(localPath)
+		if openErr != nil {
+			m.finishUploadError(tr, conn, openErr.Error(), true)
+			return
+		}
 	}
 	defer func() { _ = f.Close() }()
 
@@ -937,4 +958,37 @@ func (m *Manager) HandleUserStatus(ctx context.Context, username string, online 
 	for _, id := range toResumeUL {
 		_ = m.RetryUpload(ctx, id)
 	}
+}
+
+func openResolvedUpload(shares ShareResolver, username, virtPath string, isBuddy bool) (*os.File, os.FileInfo, string, bool) {
+	if opener, ok := shares.(RootedShareOpener); ok {
+		f, _, realPath, found := opener.OpenUpload(username, virtPath, isBuddy)
+		if !found || f == nil {
+			if f != nil {
+				_ = f.Close()
+			}
+			return nil, nil, "", false
+		}
+		info, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, nil, realPath, true
+		}
+		return f, info, realPath, true
+	}
+
+	resolvedPath, _, found := shares.ResolveUpload(username, virtPath, isBuddy)
+	if !found || resolvedPath == "" {
+		return nil, nil, "", false
+	}
+	f, err := os.Open(resolvedPath)
+	if err != nil {
+		return nil, nil, resolvedPath, true
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, resolvedPath, true
+	}
+	return f, info, resolvedPath, true
 }

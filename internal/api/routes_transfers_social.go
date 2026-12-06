@@ -28,11 +28,11 @@ type listTransfersOutput struct {
 
 type enqueueDownloadInput struct {
 	Body struct {
-		Username string `json:"username" minLength:"1"`
-		VirtPath string `json:"virt_path" minLength:"1"`
-		DestDir  string `json:"dest_dir,omitempty"`
-		Size     uint64 `json:"size,omitempty"`
-		Paused   bool   `json:"paused,omitempty"`
+		Username   string `json:"username" minLength:"1"`
+		VirtPath   string `json:"virt_path" minLength:"1"`
+		DestSubdir string `json:"dest_subdir,omitempty"`
+		Size       uint64 `json:"size,omitempty"`
+		Paused     bool   `json:"paused,omitempty"`
 	}
 }
 
@@ -156,11 +156,11 @@ func registerTransferRoutes(api huma.API, deps Dependencies) {
 			return nil, mapErr(ErrUnavailable)
 		}
 		snap, err := deps.Transfers.EnqueueDownload(ctx, transfers.DownloadRequest{
-			Username: in.Body.Username,
-			VirtPath: in.Body.VirtPath,
-			DestDir:  in.Body.DestDir,
-			Size:     in.Body.Size,
-			Paused:   in.Body.Paused,
+			Username:   in.Body.Username,
+			VirtPath:   in.Body.VirtPath,
+			DestSubdir: in.Body.DestSubdir,
+			Size:       in.Body.Size,
+			Paused:     in.Body.Paused,
 		})
 		if err != nil {
 			return nil, mapErr(err)
@@ -597,6 +597,31 @@ func registerPeerRoutes(api huma.API, deps Dependencies) {
 			return nil, mapErr(err)
 		}
 		return &peerOutput{Body: p}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "get-peer-picture",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/peers/{username}/picture",
+		Summary:     "Get cached profile picture image bytes for a peer",
+		Tags:        []string{"Peers"},
+	}, func(ctx context.Context, in *usernameInput) (*huma.StreamResponse, error) {
+		if deps.Peers == nil {
+			return nil, mapErr(ErrUnavailable)
+		}
+		data, contentType, err := deps.Peers.GetPeerPicture(ctx, in.Username)
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		return &huma.StreamResponse{
+			Body: func(hctx huma.Context) {
+				hctx.SetHeader("Content-Type", contentType)
+				hctx.SetHeader("X-Content-Type-Options", "nosniff")
+				hctx.SetHeader("Content-Security-Policy", "default-src 'none'; sandbox")
+				hctx.SetHeader("Cache-Control", "private, max-age=300")
+				_, _ = hctx.BodyWriter().Write(data)
+			},
+		}, nil
 	})
 }
 

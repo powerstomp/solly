@@ -1,12 +1,15 @@
-// Package browse models remote users' shared folder trees.
+// Package browse models remote users' shared folder trees in compact byte arenas.
 package browse
 
 import (
+	"bytes"
 	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+	"unsafe"
 
 	"github.com/powerstomp/sovlseek/internal/shares"
 )
@@ -30,44 +33,175 @@ type Folder struct {
 	Files     []RemoteFile `json:"files"`
 }
 
-// Tree holds the parsed SharedFileListResponse for a remote user.
-type Tree struct {
-	Username  string    `json:"username"`
-	FetchedAt time.Time `json:"fetched_at"`
-	Folders   []Folder  `json:"folders"`
+const browseFlagVBR uint8 = 1 << 0
+
+type compactFolder struct {
+	pathOff   uint32
+	pathLen   uint32
+	fileStart uint32
+	fileCount uint32
+	isPrivate bool
 }
 
-// NewTree constructs a sorted Tree from folders.
-func NewTree(username string, folders []Folder) *Tree {
-	copied := make([]Folder, len(folders))
-	for i, f := range folders {
-		files := slices.Clone(f.Files)
-		slices.SortFunc(files, func(a, b RemoteFile) int {
-			return strings.Compare(a.Name, b.Name)
-		})
-		copied[i] = Folder{
-			Path:      f.Path,
-			IsPrivate: f.IsPrivate,
-			Files:     files,
+// compactFile is a pointer-free 32-byte record skipped by Go GC.
+type compactFile struct {
+	size       uint64
+	nameOff    uint32
+	duration   uint32
+	bitrate    uint32
+	sampleRate uint32
+	nameLen    uint16
+	extID      uint16
+	bitDepth   uint8
+	flags      uint8
+}
+
+// Tree holds the parsed SharedFileListResponse for a remote user.
+type Tree struct {
+	Username  string
+	FetchedAt time.Time
+
+	folders   []compactFolder
+	files     []compactFile
+	dirArena  []byte
+	nameArena []byte
+	exts      []string
+}
+
+// Builder incrementally packs a remote peer's browse tree straight into compact arenas.
+type Builder struct {
+	username  string
+	folders   []compactFolder
+	files     []compactFile
+	dirArena  []byte
+	nameArena []byte
+	exts      []string
+	extByName map[string]uint16
+}
+
+// NewBuilder prepares an arena-backed browse tree builder with an optional folder capacity hint.
+func NewBuilder(username string, folderCap int) *Builder {
+	return &Builder{
+		username:  username,
+		folders:   make([]compactFolder, 0, max(folderCap, 0)),
+		exts:      []string{""},
+		extByName: map[string]uint16{"": 0},
+	}
+}
+
+// BeginFolder reserves a folder entry and returns its index for subsequent AddFile calls.
+func (b *Builder) BeginFolder(path string, isPrivate bool, fileCap int) int {
+	if fileCap > 0 && cap(b.files)-len(b.files) < fileCap {
+		b.files = slices.Grow(b.files, fileCap)
+	}
+	pathOff := uint32(len(b.dirArena))
+	b.dirArena = append(b.dirArena, path...)
+	idx := len(b.folders)
+	b.folders = append(b.folders, compactFolder{
+		pathOff:   pathOff,
+		pathLen:   uint32(len(path)),
+		fileStart: uint32(len(b.files)),
+		isPrivate: isPrivate,
+	})
+	return idx
+}
+
+// AddFile appends one remote file into folderIdx (must be the active folder from BeginFolder).
+func (b *Builder) AddFile(folderIdx int, name, ext string, size uint64, duration, bitrate, sampleRate uint32, bitDepth uint8, isVBR bool) {
+	if folderIdx < 0 || folderIdx >= len(b.folders) {
+		return
+	}
+	if ext == "" {
+		if dot := strings.LastIndexByte(name, '.'); dot >= 0 && dot+1 < len(name) {
+			ext = strings.ToLower(name[dot+1:])
+		}
+	} else {
+		ext = strings.ToLower(ext)
+	}
+	if len(name) > 0xffff {
+		name = name[:0xffff]
+	}
+	nameOff := uint32(len(b.nameArena))
+	b.nameArena = append(b.nameArena, name...)
+	var flags uint8
+	if isVBR {
+		flags |= browseFlagVBR
+	}
+	b.files = append(b.files, compactFile{
+		size:       size,
+		nameOff:    nameOff,
+		duration:   duration,
+		bitrate:    bitrate,
+		sampleRate: sampleRate,
+		nameLen:    uint16(len(name)),
+		extID:      b.internExt(ext),
+		bitDepth:   bitDepth,
+		flags:      flags,
+	})
+	b.folders[folderIdx].fileCount++
+}
+
+func (b *Builder) internExt(ext string) uint16 {
+	if id, ok := b.extByName[ext]; ok {
+		return id
+	}
+	if len(b.exts) >= 0xffff {
+		return 0
+	}
+	id := uint16(len(b.exts))
+	b.exts = append(b.exts, strings.Clone(ext))
+	b.extByName[b.exts[id]] = id
+	return id
+}
+
+// Build finalizes folder and per-folder file sorting and returns the immutable compact Tree.
+func (b *Builder) Build() *Tree {
+	for i := range b.folders {
+		f := b.folders[i]
+		if f.fileCount > 1 {
+			sub := b.files[f.fileStart : f.fileStart+f.fileCount]
+			slices.SortFunc(sub, func(x, y compactFile) int {
+				nx := b.nameArena[x.nameOff : x.nameOff+uint32(x.nameLen)]
+				ny := b.nameArena[y.nameOff : y.nameOff+uint32(y.nameLen)]
+				return bytes.Compare(nx, ny)
+			})
 		}
 	}
-	slices.SortFunc(copied, func(a, b Folder) int {
-		if c := strings.Compare(a.Path, b.Path); c != 0 {
+	slices.SortFunc(b.folders, func(x, y compactFolder) int {
+		px := b.dirArena[x.pathOff : x.pathOff+x.pathLen]
+		py := b.dirArena[y.pathOff : y.pathOff+y.pathLen]
+		if c := bytes.Compare(px, py); c != 0 {
 			return c
 		}
-		if a.IsPrivate == b.IsPrivate {
+		if x.isPrivate == y.isPrivate {
 			return 0
 		}
-		if a.IsPrivate {
+		if x.isPrivate {
 			return 1
 		}
 		return -1
 	})
 	return &Tree{
-		Username:  username,
+		Username:  b.username,
 		FetchedAt: time.Now().UTC(),
-		Folders:   copied,
+		folders:   slices.Clip(b.folders),
+		files:     slices.Clip(b.files),
+		dirArena:  slices.Clip(b.dirArena),
+		nameArena: slices.Clip(b.nameArena),
+		exts:      slices.Clip(b.exts),
 	}
+}
+
+// NewTree constructs a sorted compact Tree from folders.
+func NewTree(username string, folders []Folder) *Tree {
+	b := NewBuilder(username, len(folders))
+	for _, f := range folders {
+		fi := b.BeginFolder(f.Path, f.IsPrivate, len(f.Files))
+		for _, rf := range f.Files {
+			b.AddFile(fi, rf.Name, rf.Ext, rf.Size, rf.Duration, rf.Bitrate, rf.SampleRate, rf.BitDepth, rf.IsVBR)
+		}
+	}
+	return b.Build()
 }
 
 // TreeStats summarizes folder, file, and byte totals in a Browse Tree.
@@ -86,36 +220,105 @@ type SearchMatch struct {
 	File       RemoteFile `json:"file"`
 }
 
-// Stats computes folder, file, and byte totals for t.
+// FolderCount returns the number of folders in t.
+func (t *Tree) FolderCount() int {
+	if t == nil {
+		return 0
+	}
+	return len(t.folders)
+}
+
+func (t *Tree) dirBytes(f compactFolder) []byte {
+	return t.dirArena[f.pathOff : f.pathOff+f.pathLen]
+}
+
+func (t *Tree) nameBytes(cf compactFile) []byte {
+	return t.nameArena[cf.nameOff : cf.nameOff+uint32(cf.nameLen)]
+}
+
+func (t *Tree) extString(extID uint16) string {
+	if int(extID) >= len(t.exts) {
+		return ""
+	}
+	return t.exts[extID]
+}
+
+func (t *Tree) materializeFile(cf compactFile) RemoteFile {
+	return RemoteFile{
+		Name:       string(t.nameBytes(cf)),
+		Ext:        t.extString(cf.extID),
+		Size:       cf.size,
+		Duration:   cf.duration,
+		Bitrate:    cf.bitrate,
+		SampleRate: cf.sampleRate,
+		BitDepth:   cf.bitDepth,
+		IsVBR:      cf.flags&browseFlagVBR != 0,
+	}
+}
+
+func (t *Tree) materializeFolderFiles(f compactFolder) []RemoteFile {
+	if f.fileCount == 0 {
+		return []RemoteFile{}
+	}
+	slice := t.files[f.fileStart : f.fileStart+f.fileCount]
+	out := make([]RemoteFile, len(slice))
+	for i, cf := range slice {
+		out[i] = t.materializeFile(cf)
+	}
+	return out
+}
+
+func (t *Tree) materializeFolder(f compactFolder) Folder {
+	return Folder{
+		Path:      string(t.dirBytes(f)),
+		IsPrivate: f.isPrivate,
+		Files:     t.materializeFolderFiles(f),
+	}
+}
+
+func (t *Tree) lowerBoundPath(path string) int {
+	target := unsafe.Slice(unsafe.StringData(path), len(path))
+	lo, hi := 0, len(t.folders)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if bytes.Compare(t.dirBytes(t.folders[mid]), target) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+// Stats computes folder, file, and byte totals for t without heap allocations.
 func (t *Tree) Stats() TreeStats {
 	if t == nil {
 		return TreeStats{}
 	}
 	var s TreeStats
-	s.NumFolders = len(t.Folders)
-	for _, f := range t.Folders {
-		if f.IsPrivate {
+	s.NumFolders = len(t.folders)
+	for _, f := range t.folders {
+		if f.isPrivate {
 			s.NumPrivateFolders++
 		} else {
 			s.NumPublicFolders++
 		}
-		s.NumFiles += len(f.Files)
-		for _, rf := range f.Files {
-			s.TotalSize += rf.Size
-		}
+		s.NumFiles += int(f.fileCount)
+	}
+	for _, cf := range t.files {
+		s.TotalSize += cf.size
 	}
 	return s
 }
 
-// GetFolder returns the folder matching path, if present.
+// GetFolder returns the folder matching path, if present, via O(log F) binary search.
 func (t *Tree) GetFolder(path string) (Folder, bool) {
 	if t == nil {
 		return Folder{}, false
 	}
-	for _, f := range t.Folders {
-		if f.Path == path {
-			return f, true
-		}
+	idx := t.lowerBoundPath(path)
+	if idx < len(t.folders) && string(t.dirBytes(t.folders[idx])) == path {
+		return t.materializeFolder(t.folders[idx]), true
 	}
 	return Folder{}, false
 }
@@ -128,23 +331,43 @@ func (t *Tree) ListFolders(path string, recursive bool) []Folder {
 	}
 	if path == "" {
 		if recursive {
-			return slices.Clone(t.Folders)
+			out := make([]Folder, len(t.folders))
+			for i, f := range t.folders {
+				out[i] = t.materializeFolder(f)
+			}
+			return out
 		}
 		var roots []Folder
-		for _, f := range t.Folders {
-			if !strings.ContainsRune(f.Path, '\\') {
-				roots = append(roots, f)
+		for _, f := range t.folders {
+			if bytes.IndexByte(t.dirBytes(f), '\\') < 0 {
+				roots = append(roots, t.materializeFolder(f))
 			}
 		}
 		return roots
 	}
 
-	prefix := path + `\`
 	var out []Folder
-	for _, f := range t.Folders {
-		if f.Path == path || (recursive && strings.HasPrefix(f.Path, prefix)) {
-			out = append(out, f)
+	idx := t.lowerBoundPath(path)
+	for i := idx; i < len(t.folders); i++ {
+		d := t.dirBytes(t.folders[i])
+		if len(d) != len(path) || string(d) != path {
+			break
 		}
+		out = append(out, t.materializeFolder(t.folders[i]))
+	}
+	if !recursive {
+		return out
+	}
+
+	prefix := path + `\`
+	prefixBytes := unsafe.Slice(unsafe.StringData(prefix), len(prefix))
+	pIdx := t.lowerBoundPath(prefix)
+	for i := pIdx; i < len(t.folders); i++ {
+		d := t.dirBytes(t.folders[i])
+		if !bytes.HasPrefix(d, prefixBytes) {
+			break
+		}
+		out = append(out, t.materializeFolder(t.folders[i]))
 	}
 	return out
 }
@@ -158,38 +381,46 @@ func (t *Tree) DirectChildren(parentPath string) (subfolders []string, files []R
 
 	seenDirs := make(map[string]struct{})
 	if parentPath == "" {
-		for _, f := range t.Folders {
-			if f.Path == "" {
-				files = append(files, f.Files...)
+		for _, f := range t.folders {
+			d := t.dirBytes(f)
+			if len(d) == 0 {
+				files = append(files, t.materializeFolderFiles(f)...)
 				continue
 			}
-			top := f.Path
-			if idx := strings.IndexByte(top, '\\'); idx >= 0 {
-				top = top[:idx]
-			}
-			seenDirs[top] = struct{}{}
+			top, _, _ := bytes.Cut(d, []byte{'\\'})
+			seenDirs[string(top)] = struct{}{}
 		}
 		subfolders = slices.Collect(maps.Keys(seenDirs))
 		slices.Sort(subfolders)
 		return subfolders, files
 	}
 
+	idx := t.lowerBoundPath(parentPath)
+	for i := idx; i < len(t.folders); i++ {
+		d := t.dirBytes(t.folders[i])
+		if len(d) != len(parentPath) || string(d) != parentPath {
+			break
+		}
+		files = append(files, t.materializeFolderFiles(t.folders[i])...)
+	}
+
 	prefix := parentPath + `\`
-	for _, f := range t.Folders {
-		if f.Path == parentPath {
-			files = append(files, f.Files...)
+	prefixBytes := unsafe.Slice(unsafe.StringData(prefix), len(prefix))
+	pIdx := t.lowerBoundPath(prefix)
+	for i := pIdx; i < len(t.folders); i++ {
+		d := t.dirBytes(t.folders[i])
+		if !bytes.HasPrefix(d, prefixBytes) {
+			break
+		}
+		rest := d[len(prefixBytes):]
+		if len(rest) == 0 {
 			continue
 		}
-		if !strings.HasPrefix(f.Path, prefix) {
-			continue
-		}
-		rest := f.Path[len(prefix):]
-		if rest == "" {
-			continue
-		}
-		child := f.Path
-		if sub, _, ok := strings.Cut(rest, `\`); ok {
-			child = prefix + sub
+		var child string
+		if subSep := bytes.IndexByte(rest, '\\'); subSep >= 0 {
+			child = string(d[:len(prefixBytes)+subSep])
+		} else {
+			child = string(d)
 		}
 		seenDirs[child] = struct{}{}
 	}
@@ -225,16 +456,22 @@ func (t *Tree) Search(query string, limit int) []SearchMatch {
 	}
 
 	var matches []SearchMatch
-	for _, folder := range t.Folders {
-		for _, file := range folder.Files {
-			fullLower := strings.ToLower(folder.Path + `\` + file.Name)
-			if !matchesBrowseQuery(fullLower, includes, excludes, suffixes) {
+	var tokenBuf []string
+	for _, folder := range t.folders {
+		dir := t.dirBytes(folder)
+		if dirContainsAnyFold(dir, excludes) {
+			continue
+		}
+		end := folder.fileStart + folder.fileCount
+		for _, cf := range t.files[folder.fileStart:end] {
+			name := t.nameBytes(cf)
+			if !matchesBrowseArena(dir, name, excludes, includes, suffixes, &tokenBuf) {
 				continue
 			}
 			matches = append(matches, SearchMatch{
-				FolderPath: folder.Path,
-				IsPrivate:  folder.IsPrivate,
-				File:       file,
+				FolderPath: string(dir),
+				IsPrivate:  folder.isPrivate,
+				File:       t.materializeFile(cf),
 			})
 			if limit > 0 && len(matches) >= limit {
 				return matches
@@ -244,22 +481,38 @@ func (t *Tree) Search(query string, limit int) []SearchMatch {
 	return matches
 }
 
-func matchesBrowseQuery(fullLower string, includes, excludes, suffixes []string) bool {
+func dirContainsAnyFold(dir []byte, excludes []string) bool {
+	if len(excludes) == 0 {
+		return false
+	}
 	for _, exc := range excludes {
-		if strings.Contains(fullLower, exc) {
+		if containsFoldBytes(dir, exc) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesBrowseArena(dir, name []byte, excludes, includes, suffixes []string, tokBuf *[]string) bool {
+	for _, exc := range excludes {
+		if containsFoldJoined(dir, '\\', name, exc) {
 			return false
 		}
 	}
 	for _, inc := range includes {
-		if !strings.Contains(fullLower, inc) {
+		if !containsFoldJoined(dir, '\\', name, inc) {
 			return false
 		}
 	}
 	if len(suffixes) > 0 {
-		tokens := shares.Tokenize(fullLower)
+		full := make([]byte, 0, len(dir)+1+len(name))
+		full = append(full, dir...)
+		full = append(full, '\\')
+		full = append(full, name...)
+		*tokBuf = shares.AppendTokens((*tokBuf)[:0], strings.ToLower(string(full)))
 		for _, suf := range suffixes {
 			found := false
-			for _, tok := range tokens {
+			for _, tok := range *tokBuf {
 				if strings.HasSuffix(tok, suf) {
 					found = true
 					break
@@ -271,6 +524,101 @@ func matchesBrowseQuery(fullLower string, includes, excludes, suffixes []string)
 		}
 	}
 	return true
+}
+
+func containsFoldBytes(s []byte, needleLower string) bool {
+	if needleLower == "" {
+		return true
+	}
+	if len(s) < len(needleLower) {
+		return false
+	}
+	if hasNonASCII(needleLower) || hasNonASCIIBytes(s) {
+		return strings.Contains(strings.ToLower(string(s)), needleLower)
+	}
+	first := needleLower[0]
+	limit := len(s) - len(needleLower)
+	for i := 0; i <= limit; i++ {
+		if asciiLower(s[i]) != first {
+			continue
+		}
+		match := true
+		for j := 1; j < len(needleLower); j++ {
+			if asciiLower(s[i+j]) != needleLower[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func containsFoldJoined(a []byte, sep byte, b []byte, needleLower string) bool {
+	if needleLower == "" {
+		return true
+	}
+	totalLen := len(a) + 1 + len(b)
+	if totalLen < len(needleLower) {
+		return false
+	}
+	if hasNonASCII(needleLower) || hasNonASCIIBytes(a) || hasNonASCIIBytes(b) {
+		return strings.Contains(strings.ToLower(string(a)+string(sep)+string(b)), needleLower)
+	}
+	byteAt := func(idx int) byte {
+		if idx < len(a) {
+			return a[idx]
+		}
+		if idx == len(a) {
+			return sep
+		}
+		return b[idx-len(a)-1]
+	}
+	first := needleLower[0]
+	limit := totalLen - len(needleLower)
+	for i := 0; i <= limit; i++ {
+		if asciiLower(byteAt(i)) != first {
+			continue
+		}
+		match := true
+		for j := 1; j < len(needleLower); j++ {
+			if asciiLower(byteAt(i+j)) != needleLower[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonASCIIBytes(b []byte) bool {
+	for _, c := range b {
+		if c >= utf8.RuneSelf {
+			return true
+		}
+	}
+	return false
+}
+
+func asciiLower(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
 }
 
 // Manager caches parsed remote browse trees keyed by username.

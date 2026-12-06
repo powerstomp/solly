@@ -14,16 +14,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/powerstomp/sovlseek/internal/dlpath"
 	"github.com/powerstomp/sovlseek/internal/events"
 )
 
 // DownloadRequest describes a file to enqueue for download from a remote peer.
 type DownloadRequest struct {
-	Username string
-	VirtPath string
-	DestDir  string
-	Size     uint64
-	Paused   bool
+	Username   string
+	VirtPath   string
+	DestSubdir string
+	Size       uint64
+	Paused     bool
 }
 
 // EnqueueDownload registers a download and sends QueueUpload when online.
@@ -40,10 +41,32 @@ func (m *Manager) EnqueueDownload(ctx context.Context, req DownloadRequest) (Sna
 		return snap, nil
 	}
 
-	now := time.Now()
-	localPath := m.buildDownloadLocalPath(req.Username, req.VirtPath, req.DestDir)
+	dlBaseDir := m.downloadDirLocked()
+	tmpl := m.dlTmpl
+	m.mu.Unlock()
+
+	relDest, err := dlpath.ExpandRelPath(tmpl, req.Username, req.VirtPath, req.DestSubdir)
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+	}
+	dlRoot, cleanDLDir, err := dlpath.OpenOrCreateRoot(dlBaseDir)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	alreadyComplete := req.Size > 0 && dlpath.FileExistsWithSizeInRoot(dlRoot, relDest, req.Size)
+	_ = dlRoot.Close()
+
+	localPath := filepath.Join(cleanDLDir, relDest)
 	incompletePath := m.buildIncompletePath(req.Username, req.VirtPath)
 
+	m.mu.Lock()
+	if existing, ok := m.byKey[key]; ok {
+		snap := m.snapshotLocked(existing)
+		m.mu.Unlock()
+		return snap, nil
+	}
+
+	now := time.Now()
 	m.nextSeq++
 	tr := &Transfer{
 		ID:             makeTransferID(DirDownload, req.Username, req.VirtPath),
@@ -61,7 +84,7 @@ func (m *Manager) EnqueueDownload(ctx context.Context, req DownloadRequest) (Sna
 
 	if req.Paused {
 		tr.State = StatePaused
-	} else if req.Size > 0 && fileExistsWithSize(localPath, req.Size) {
+	} else if alreadyComplete {
 		tr.State = StateCompleted
 		tr.BytesDone.Store(req.Size)
 	}
@@ -75,10 +98,12 @@ func (m *Manager) EnqueueDownload(ctx context.Context, req DownloadRequest) (Sna
 
 	m.persistUpsertRecord(ctx, rec)
 	m.publishState(ev)
+	m.notifyDownloadLifecycle("enqueue", req.Username, req.VirtPath)
 	if rec.State == StateCompleted {
 		m.mu.Lock()
 		m.recordCompletedLocked(tr)
 		m.mu.Unlock()
+		m.notifyDownloadLifecycle("complete", req.Username, req.VirtPath)
 	}
 
 	if shouldDispatch {
@@ -230,11 +255,17 @@ func (m *Manager) RemoveDownload(ctx context.Context, id string, deleteIncomplet
 	delete(m.byID, tr.ID)
 	delete(m.byKey, Key{Dir: tr.Dir, Username: tr.Username, VirtPath: tr.VirtPath})
 	incPath := tr.incompletePath
+	incBaseDir := m.incompleteDirLocked()
 	store := m.deps.Store
 	m.mu.Unlock()
 
 	if deleteIncomplete && incPath != "" {
-		_ = os.Remove(incPath)
+		if incRoot, _, err := dlpath.OpenOrCreateRoot(incBaseDir); err == nil {
+			if incRel, ok := dlpath.ConfineExistingPath(incBaseDir, incPath); ok {
+				_ = incRoot.Remove(incRel)
+			}
+			_ = incRoot.Close()
+		}
 	}
 	if store != nil {
 		return store.DeleteTransfer(ctx, id)
@@ -298,7 +329,13 @@ func (m *Manager) HandleTransferRequest(ctx context.Context, username, ip string
 	if size > 0 {
 		if tr.Size > 0 && tr.Size != size && tr.incompletePath != "" {
 			// Remote file changed size since queued; wipe partial file to avoid corruption.
-			_ = os.Remove(tr.incompletePath)
+			incBaseDir := m.incompleteDirLocked()
+			if incRoot, _, err := dlpath.OpenOrCreateRoot(incBaseDir); err == nil {
+				if incRel, ok := dlpath.ConfineExistingPath(incBaseDir, tr.incompletePath); ok {
+					_ = incRoot.Remove(incRel)
+				}
+				_ = incRoot.Close()
+			}
 			tr.BytesDone.Store(0)
 		}
 		tr.Size = size
@@ -425,15 +462,24 @@ func (m *Manager) HandleFileDownloadInit(ctx context.Context, username string, t
 	tr.cancelActive = cancel
 	tr.startedAt = time.Now()
 	incPath := tr.incompletePath
+	incBaseDir := m.incompleteDirLocked()
 	targetSize := tr.Size
 	m.mu.Unlock()
 
-	if err := os.MkdirAll(filepath.Dir(incPath), 0o755); err != nil {
+	incRel, ok := dlpath.ConfineExistingPath(incBaseDir, incPath)
+	if !ok {
+		err := fmt.Errorf("incomplete path outside root: %s", incPath)
 		m.failDownloadStream(ctx, tr, conn, err.Error())
 		return err
 	}
+	incRoot, _, err := dlpath.OpenOrCreateRoot(incBaseDir)
+	if err != nil {
+		m.failDownloadStream(ctx, tr, conn, err.Error())
+		return err
+	}
+	defer func() { _ = incRoot.Close() }()
 
-	f, err := os.OpenFile(incPath, os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := incRoot.OpenFile(incRel, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		m.failDownloadStream(ctx, tr, conn, err.Error())
 		return err
@@ -451,6 +497,7 @@ func (m *Manager) HandleFileDownloadInit(ctx context.Context, username string, t
 	if targetSize > 0 && offset >= targetSize {
 		_ = f.Close()
 		_ = conn.Close()
+		_ = incRoot.Close()
 		return m.finalizeDownload(ctx, tr, incPath)
 	}
 
@@ -489,6 +536,7 @@ func (m *Manager) HandleFileDownloadInit(ctx context.Context, username string, t
 	err = m.streamDownload(dlCtx, tr, conn, f, offset, targetSize)
 	_ = f.Close()
 	_ = conn.Close()
+	_ = incRoot.Close()
 
 	if err != nil {
 		m.mu.Lock()
@@ -581,22 +629,51 @@ func (m *Manager) finalizeDownload(ctx context.Context, tr *Transfer, incPath st
 	m.mu.Lock()
 	destPath := tr.LocalPath
 	targetSize := tr.Size
+	dlBaseDir := m.downloadDirLocked()
+	incBaseDir := m.incompleteDirLocked()
+	username := tr.Username
+	virtPath := tr.VirtPath
 	m.mu.Unlock()
 
-	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+	incRel, incOK := dlpath.ConfineExistingPath(incBaseDir, incPath)
+	destRel, destOK := dlpath.ConfineExistingPath(dlBaseDir, destPath)
+	if !incOK || !destOK {
+		err := errors.New("transfer path escapes configured root")
 		m.failDownloadStream(ctx, tr, nil, err.Error())
 		return err
 	}
 
-	finalPath := resolveDownloadConflict(destPath, targetSize)
-	if !fileExistsWithSize(finalPath, targetSize) || targetSize == 0 {
-		if err := moveFile(incPath, finalPath); err != nil {
+	incRoot, _, err := dlpath.OpenOrCreateRoot(incBaseDir)
+	if err != nil {
+		m.failDownloadStream(ctx, tr, nil, err.Error())
+		return err
+	}
+	defer func() { _ = incRoot.Close() }()
+
+	dlRoot, cleanDLDir, err := dlpath.OpenOrCreateRoot(dlBaseDir)
+	if err != nil {
+		m.failDownloadStream(ctx, tr, nil, err.Error())
+		return err
+	}
+	defer func() { _ = dlRoot.Close() }()
+
+	if parent := filepath.Dir(destRel); parent != "." && parent != "" {
+		if err := dlRoot.MkdirAll(parent, 0o755); err != nil {
+			m.failDownloadStream(ctx, tr, nil, err.Error())
+			return err
+		}
+	}
+
+	finalRel := dlpath.ResolveConflictInRoot(dlRoot, destRel, targetSize)
+	if !dlpath.FileExistsWithSizeInRoot(dlRoot, finalRel, targetSize) || targetSize == 0 {
+		if err := dlpath.MoveToRoot(incRoot, incRel, dlRoot, finalRel); err != nil {
 			m.failDownloadStream(ctx, tr, nil, err.Error())
 			return err
 		}
 	} else {
-		_ = os.Remove(incPath)
+		_ = incRoot.Remove(incRel)
 	}
+	finalPath := filepath.Join(cleanDLDir, finalRel)
 
 	m.mu.Lock()
 	m.cleanupTransferRuntimeLocked(tr)
@@ -618,6 +695,7 @@ func (m *Manager) finalizeDownload(ctx context.Context, tr *Transfer, incPath st
 	m.mu.Lock()
 	m.recordCompletedLocked(tr)
 	m.mu.Unlock()
+	m.notifyDownloadLifecycle("complete", username, virtPath)
 	return nil
 }
 
@@ -715,28 +793,37 @@ func (m *Manager) cleanupTransferRuntimeLocked(tr *Transfer) {
 	}
 }
 
-func (m *Manager) buildDownloadLocalPath(username, virtPath, destDir string) string {
-	baseDir := m.cfg.DownloadDir
-	if baseDir == "" {
-		baseDir = "./downloads"
+func (m *Manager) downloadDirLocked() string {
+	if m.cfg.DownloadDir == "" {
+		return "./downloads"
 	}
-	if destDir != "" {
-		baseDir = filepath.Clean(destDir)
-	} else if m.cfg.UsernameSubfolders {
-		baseDir = filepath.Join(baseDir, sanitizeFilename(username))
+	return m.cfg.DownloadDir
+}
+
+func (m *Manager) incompleteDirLocked() string {
+	if m.cfg.IncompleteDir != "" {
+		return m.cfg.IncompleteDir
 	}
-	basename := sanitizeFilename(virtualBasename(virtPath))
-	return filepath.Join(baseDir, basename)
+	return filepath.Join(m.downloadDirLocked(), "incomplete")
+}
+
+func (m *Manager) notifyDownloadLifecycle(stage, username, virtPath string) {
+	m.mu.RLock()
+	hook := m.deps.OnDownloadLifecycle
+	m.mu.RUnlock()
+	if hook == nil {
+		return
+	}
+	m.spawnAsync(func(bgCtx context.Context) {
+		hook(bgCtx, stage, username, virtPath)
+	})
 }
 
 func (m *Manager) buildIncompletePath(username, virtPath string) string {
-	incDir := m.cfg.IncompleteDir
-	if incDir == "" {
-		incDir = filepath.Join(m.cfg.DownloadDir, "incomplete")
-	}
+	incDir := m.incompleteDirLocked()
 	sum := md5.Sum([]byte(virtPath + username))
 	prefix := "INCOMPLETE" + hex.EncodeToString(sum[:])
-	base := sanitizeFilename(virtualBasename(virtPath))
+	base := dlpath.SanitizeFilename(virtualBasename(virtPath))
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
 	maxStem := max(240-len(prefix)-len(ext), 1)
@@ -758,90 +845,4 @@ func virtualBasename(virtPath string) string {
 		}
 	}
 	return "file"
-}
-
-func sanitizeFilename(name string) string {
-	name = strings.TrimSpace(name)
-	if name == "" || name == "." || name == ".." {
-		return "file"
-	}
-	var b strings.Builder
-	b.Grow(len(name))
-	for _, r := range name {
-		switch {
-		case r < 0x20 || r == 0x7f:
-			b.WriteByte('_')
-		case strings.ContainsRune(`<>:"/\|?*`, r):
-			b.WriteByte('_')
-		default:
-			b.WriteRune(r)
-		}
-	}
-	out := strings.TrimSpace(b.String())
-	if out == "" || out == "." || out == ".." {
-		return "file"
-	}
-	return out
-}
-
-func fileExistsWithSize(path string, size uint64) bool {
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
-		return false
-	}
-	return uint64(info.Size()) == size
-}
-
-func resolveDownloadConflict(destPath string, targetSize uint64) string {
-	info, err := os.Stat(destPath)
-	if err != nil {
-		return destPath
-	}
-	if !info.IsDir() && targetSize > 0 && uint64(info.Size()) == targetSize {
-		return destPath
-	}
-
-	dir := filepath.Dir(destPath)
-	base := filepath.Base(destPath)
-	ext := filepath.Ext(base)
-	stem := strings.TrimSuffix(base, ext)
-
-	for i := 1; i < 10000; i++ {
-		candidate := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", stem, i, ext))
-		cInfo, cErr := os.Stat(candidate)
-		if cErr != nil {
-			return candidate
-		}
-		if !cInfo.IsDir() && targetSize > 0 && uint64(cInfo.Size()) == targetSize {
-			return candidate
-		}
-	}
-	return destPath
-}
-
-func moveFile(src, dst string) error {
-	if err := os.Rename(src, dst); err == nil {
-		return nil
-	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = in.Close() }()
-
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		_ = os.Remove(dst)
-		return err
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(dst)
-		return err
-	}
-	_ = in.Close()
-	return os.Remove(src)
 }

@@ -9,6 +9,7 @@
     Unplug,
     Wifi,
   } from '@lucide/svelte';
+  import StatusBadge from '$lib/components/StatusBadge.svelte';
   import { daemonStatus } from '$lib/stores/status.svelte';
   import { sse } from '$lib/stores/sse.svelte';
   import { formatSpeed } from '$lib/utils/format';
@@ -20,14 +21,6 @@
 
   let { onOpenAuth, onOpenSettings }: Props = $props();
 
-  let statusTone = $derived.by(() => {
-    const s = daemonStatus.data.state;
-    if (s === 'online') return 'badge-ok';
-    if (s === 'connecting' || s === 'handshaking' || s === 'reconnecting') return 'badge-warn';
-    if (s === 'auth_failed') return 'badge-danger';
-    return '';
-  });
-
   let connecting = $derived(
     daemonStatus.data.state === 'connecting' ||
       daemonStatus.data.state === 'handshaking' ||
@@ -37,14 +30,15 @@
 
 <header class="status-bar">
   <div class="status-left">
-    <span class="badge {statusTone}">
-      {#if connecting}
-        <span class="spin" aria-hidden="true"><LoaderCircle size={11} /></span>
-      {:else}
-        <Wifi size={12} />
-      {/if}
-      {daemonStatus.data.state}
-    </span>
+    <StatusBadge kind="daemon" value={daemonStatus.data.state}>
+      {#snippet leading()}
+        {#if connecting}
+          <span class="spin" aria-hidden="true"><LoaderCircle size={11} /></span>
+        {:else}
+          <Wifi size={12} />
+        {/if}
+      {/snippet}
+    </StatusBadge>
 
     {#if daemonStatus.data.username}
       <span class="meta-user">{daemonStatus.data.username}</span>

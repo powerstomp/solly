@@ -10,8 +10,8 @@
     Users,
   } from '@lucide/svelte';
   import { buildHref, router, type RouteId } from '$lib/stores/router.svelte';
+  import { chatNotify } from '$lib/stores/chatNotify.svelte';
   import { daemonStatus } from '$lib/stores/status.svelte';
-  import { transfersStore } from '$lib/stores/transfers.svelte';
 
   const NAV_ITEMS: Array<{ id: RouteId; label: string }> = [
     { id: 'search', label: 'Search' },
@@ -25,7 +25,7 @@
   ];
 
   let activeTransferCount = $derived(
-    transfersStore.globalActiveDownloads + transfersStore.globalActiveUploads,
+    daemonStatus.data.active_downloads + daemonStatus.data.active_uploads,
   );
 
   function handleNav(event: MouseEvent, id: RouteId): void {
@@ -76,6 +76,8 @@
           <span class="nav-label">{item.label}</span>
           {#if item.id === 'transfers' && activeTransferCount > 0}
             <span class="badge badge-accent tabular-nums">{activeTransferCount}</span>
+          {:else if item.id === 'chat' && chatNotify.totalUnread > 0}
+            <span class="badge badge-accent tabular-nums">{chatNotify.totalUnread}</span>
           {:else if item.id === 'shares' && daemonStatus.data.shares_scanning}
             <span class="pulse-dot scan-dot" title="Scanning shares"></span>
           {/if}

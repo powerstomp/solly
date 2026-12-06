@@ -22,6 +22,7 @@ import type {
   TransferStateCounts,
 } from '../api/generated/types.gen';
 import { sse } from './sse.svelte';
+import { daemonStatus } from './status.svelte';
 import { toasts } from './toast.svelte';
 import { applyTickPayloads, upsertTransferPayload } from './transferHelpers';
 
@@ -62,8 +63,6 @@ class TransfersStore {
   downloadTotalUsers = $state<number>(0);
   uploadTotal = $state<number>(0);
   uploadTotalUsers = $state<number>(0);
-  globalActiveDownloads = $state<number>(0);
-  globalActiveUploads = $state<number>(0);
   loading = $state<boolean>(false);
 
   private activeQuery: TransferPageQuery = {
@@ -92,11 +91,7 @@ class TransfersStore {
     return st === '' || st === 'all' || st === payload.state;
   }
 
-  private applyPageResult(
-    dir: 'download' | 'upload',
-    res: ListTransfersOutputBody,
-    q: string | undefined,
-  ): void {
+  private applyPageResult(dir: 'download' | 'upload', res: ListTransfersOutputBody): void {
     const items = res.items ?? [];
     const counts = res.counts ?? emptyStateCounts();
     if (dir === 'download') {
@@ -104,17 +99,11 @@ class TransfersStore {
       this.downloadCounts = counts;
       this.downloadTotal = res.total;
       this.downloadTotalUsers = res.total_users;
-      if (!q?.trim()) {
-        this.globalActiveDownloads = counts.transferring + counts.queued;
-      }
     } else {
       this.uploads = items;
       this.uploadCounts = counts;
       this.uploadTotal = res.total;
       this.uploadTotalUsers = res.total_users;
-      if (!q?.trim()) {
-        this.globalActiveUploads = counts.transferring + counts.queued;
-      }
     }
   }
 
@@ -171,15 +160,9 @@ class TransfersStore {
       if (dir === 'upload') {
         this.uploads = nextList;
         this.uploadCounts = counts;
-        if (this.activeQuery.direction === 'download' || !q) {
-          this.globalActiveUploads = counts.transferring + counts.queued;
-        }
       } else {
         this.downloads = nextList;
         this.downloadCounts = counts;
-        if (this.activeQuery.direction === 'upload' || !q) {
-          this.globalActiveDownloads = counts.transferring + counts.queued;
-        }
       }
     });
   }
@@ -224,18 +207,11 @@ class TransfersStore {
         return;
       }
       if (opts.direction === 'download') {
-        this.applyPageResult('download', dlRes, trimmedUser);
+        this.applyPageResult('download', dlRes);
         this.uploadCounts = ulRes.counts ?? emptyStateCounts();
-        if (!trimmedUser) {
-          this.globalActiveUploads = this.uploadCounts.transferring + this.uploadCounts.queued;
-        }
       } else {
-        this.applyPageResult('upload', ulRes, trimmedUser);
+        this.applyPageResult('upload', ulRes);
         this.downloadCounts = dlRes.counts ?? emptyStateCounts();
-        if (!trimmedUser) {
-          this.globalActiveDownloads =
-            this.downloadCounts.transferring + this.downloadCounts.queued;
-        }
       }
     } finally {
       if (seq === this.fetchSeq) {
@@ -251,6 +227,7 @@ class TransfersStore {
   async enqueue(req: EnqueueDownloadInputBody): Promise<Snapshot | null> {
     try {
       const snap = await unwrap(enqueueDownload({ body: req }));
+      void daemonStatus.refresh().catch(() => {});
       await this.refresh();
       toasts.success(`Queued download: ${req.virt_path.split(/[\\/]/).pop() ?? req.virt_path}`);
       return snap;
@@ -265,6 +242,7 @@ class TransfersStore {
     const results = await Promise.allSettled(reqs.map((body) => unwrap(enqueueDownload({ body }))));
     const queued = results.filter((r) => r.status === 'fulfilled').length;
     const failed = results.length - queued;
+    void daemonStatus.refresh().catch(() => {});
     await this.refresh();
     if (queued > 0) {
       const target = label ? ` from ${label}` : '';
@@ -306,6 +284,7 @@ class TransfersStore {
   ): Promise<void> {
     try {
       await this.runTransferOp(direction, id, op, deleteIncomplete);
+      void daemonStatus.refresh().catch(() => {});
       await this.refresh();
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : `Transfer ${op} failed`);
@@ -322,6 +301,7 @@ class TransfersStore {
     const results = await Promise.allSettled(
       ids.map((id) => this.runTransferOp(direction, id, op, deleteIncomplete)),
     );
+    void daemonStatus.refresh().catch(() => {});
     await this.refresh();
     const failed = results.filter((r) => r.status === 'rejected').length;
     if (failed > 0) {
@@ -345,6 +325,7 @@ class TransfersStore {
       } else {
         await unwrap(clearUploads({ body }));
       }
+      void daemonStatus.refresh().catch(() => {});
       await this.refresh();
       toasts.success(`Cleared ${direction}s`);
     } catch (err) {

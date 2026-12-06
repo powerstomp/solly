@@ -137,6 +137,16 @@ func TestValidate(t *testing.T) {
 			wantErr: "invalid server_addr",
 		},
 		{
+			name:    "invalid download_path_template",
+			mutate:  func(c *Config) { c.DownloadPathTemplate = "{{.Unknown}}/{{.File}}" },
+			wantErr: "invalid download_path_template",
+		},
+		{
+			name:    "invalid auto_buddy_on_download",
+			mutate:  func(c *Config) { c.AutoBuddyOnDownload = "always" },
+			wantErr: "invalid auto_buddy_on_download",
+		},
+		{
 			name:    "zero server port",
 			mutate:  func(c *Config) { c.ServerAddr = "server.slsknet.org:0" },
 			wantErr: "out of range",

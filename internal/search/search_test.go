@@ -11,38 +11,13 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/RoaringBitmap/roaring/v2"
-
 	"github.com/powerstomp/sovlseek/internal/events"
 	"github.com/powerstomp/sovlseek/internal/search"
 	"github.com/powerstomp/sovlseek/internal/shares"
 )
 
 func buildTestCatalog(entries []shares.FileEntry, buddyIDs []uint32) *shares.ShareCatalog {
-	cat := &shares.ShareCatalog{
-		Files:    entries,
-		Postings: make(map[string]*roaring.Bitmap),
-	}
-	for i, e := range entries {
-		id := uint32(i)
-		for _, tok := range shares.Tokenize(e.VirtPath) {
-			bm := cat.Postings[tok]
-			if bm == nil {
-				bm = roaring.New()
-				cat.Postings[tok] = bm
-			}
-			bm.Add(id)
-		}
-	}
-	for _, bm := range cat.Postings {
-		bm.RunOptimize()
-	}
-	if len(buddyIDs) > 0 {
-		cat.BuddyMask = roaring.New()
-		cat.BuddyMask.AddMany(buddyIDs)
-		cat.BuddyMask.RunOptimize()
-	}
-	return cat
+	return shares.NewCatalogFromEntries(entries, buddyIDs)
 }
 
 func TestParseInboundQuery(t *testing.T) {

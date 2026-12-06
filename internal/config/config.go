@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/powerstomp/sovlseek/internal/dlpath"
 )
 
 // ShareDir configures a local directory mapped to a Soulseek virtual share name.
@@ -52,7 +54,9 @@ type Config struct {
 	TransferIdleTimeoutSec  int        `json:"transfer_idle_timeout_sec"`
 	PreferBuddies           bool       `json:"prefer_buddies"`
 	BuddiesNoLimits         bool       `json:"buddies_no_limits"`
-	UsernameSubfolders      bool       `json:"username_subfolders"`
+	DownloadPathTemplate    string     `json:"download_path_template"`
+	AutoBuddyOnDownload     string     `json:"auto_buddy_on_download"`
+	AutoBuddyNote           string     `json:"auto_buddy_note,omitempty"`
 	RescanOnStartup         bool       `json:"rescan_on_startup"`
 	AutoConnect             bool       `json:"auto_connect"`
 	AutoJoinRooms           []string   `json:"auto_join_rooms,omitempty"`
@@ -81,6 +85,8 @@ func Default() Config {
 		MaxBrowseFrameMB:        64,
 		MaxBrowseDecompressedMB: 128,
 		TransferIdleTimeoutSec:  60,
+		DownloadPathTemplate:    dlpath.DefaultTemplate,
+		AutoBuddyOnDownload:     "off",
 		RescanOnStartup:         true,
 		AutoConnect:             true,
 		ShareFilters: []string{
@@ -184,6 +190,14 @@ func (c *Config) Normalize() {
 	c.DataDir = normalizeDirPath(c.DataDir)
 	c.DownloadDir = normalizeDirPath(c.DownloadDir)
 	c.IncompleteDir = normalizeDirPath(c.IncompleteDir)
+	if strings.TrimSpace(c.DownloadPathTemplate) == "" {
+		c.DownloadPathTemplate = dlpath.DefaultTemplate
+	}
+	c.AutoBuddyOnDownload = strings.ToLower(strings.TrimSpace(c.AutoBuddyOnDownload))
+	if c.AutoBuddyOnDownload == "" {
+		c.AutoBuddyOnDownload = "off"
+	}
+	c.AutoBuddyNote = strings.TrimSpace(c.AutoBuddyNote)
 	if len(c.Shares) > 0 {
 		c.Shares = NormalizeShares(c.Shares)
 	}
@@ -238,6 +252,14 @@ func (c Config) Validate() error {
 	}
 	if c.TransferIdleTimeoutSec < 0 {
 		return fmt.Errorf("transfer_idle_timeout_sec must be >= 0, got %d", c.TransferIdleTimeoutSec)
+	}
+	if err := dlpath.ValidateTemplate(c.DownloadPathTemplate); err != nil {
+		return fmt.Errorf("invalid download_path_template: %w", err)
+	}
+	switch c.AutoBuddyOnDownload {
+	case "", "off", "enqueue", "complete":
+	default:
+		return fmt.Errorf("invalid auto_buddy_on_download %q", c.AutoBuddyOnDownload)
 	}
 	return validateShares(c.Shares)
 }

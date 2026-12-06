@@ -63,6 +63,20 @@ func registerSSERoute(api huma.API, deps Dependencies) {
 				},
 			})
 		}
+		if deps.Transfers != nil {
+			ts := deps.Transfers.Stats()
+			_ = send(sse.Message{
+				IDString: "0",
+				Data: events.TransfersTickPayload{
+					Downloads:       []events.TransferPayload{},
+					Uploads:         []events.TransferPayload{},
+					DownloadBps:     ts.DownloadBps,
+					UploadBps:       ts.UploadBps,
+					ActiveDownloads: ts.ActiveDownloads,
+					ActiveUploads:   ts.ActiveUploads,
+				},
+			})
+		}
 
 		if ch == nil {
 			<-ctx.Done()

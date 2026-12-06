@@ -75,12 +75,15 @@ export type ConfigPatchRequest = {
      */
     readonly $schema?: string;
     allowed_origins?: Array<string>;
+    auto_buddy_note?: string;
+    auto_buddy_on_download?: '' | 'off' | 'enqueue' | 'complete';
     auto_connect?: boolean;
     auto_join_rooms?: Array<string>;
     buddies_no_limits?: boolean;
     clear_password?: boolean;
     data_dir?: string;
     download_dir?: string;
+    download_path_template?: string;
     http_auth_token?: string;
     http_listen_addr?: string;
     incomplete_dir?: string;
@@ -107,7 +110,6 @@ export type ConfigPatchRequest = {
     user_info_description?: string;
     user_info_picture?: string;
     username?: string;
-    username_subfolders?: boolean;
 };
 
 export type ConfigUpdateRequest = {
@@ -116,12 +118,15 @@ export type ConfigUpdateRequest = {
      */
     readonly $schema?: string;
     allowed_origins?: Array<string> | null;
+    auto_buddy_note?: string;
+    auto_buddy_on_download?: '' | 'off' | 'enqueue' | 'complete';
     auto_connect: boolean;
     auto_join_rooms?: Array<string> | null;
     buddies_no_limits: boolean;
     clear_password?: boolean;
     data_dir: string;
     download_dir: string;
+    download_path_template?: string;
     http_auth_token?: string;
     http_listen_addr: string;
     incomplete_dir: string;
@@ -148,7 +153,6 @@ export type ConfigUpdateRequest = {
     user_info_description?: string;
     user_info_picture?: string;
     username: string;
-    username_subfolders: boolean;
 };
 
 export type ConfigView = {
@@ -157,11 +161,14 @@ export type ConfigView = {
      */
     readonly $schema?: string;
     allowed_origins?: Array<string> | null;
+    auto_buddy_note?: string;
+    auto_buddy_on_download: string;
     auto_connect: boolean;
     auto_join_rooms?: Array<string> | null;
     buddies_no_limits: boolean;
     data_dir: string;
     download_dir: string;
+    download_path_template: string;
     http_auth_token?: string;
     http_listen_addr: string;
     incomplete_dir: string;
@@ -189,7 +196,6 @@ export type ConfigView = {
     user_info_description?: string;
     user_info_picture?: string;
     username: string;
-    username_subfolders: boolean;
 };
 
 export type ConnStatusPayload = {
@@ -224,7 +230,7 @@ export type DownloadFolderRequest = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
-    dest_dir?: string;
+    dest_subdir?: string;
     folder_path: string;
     recursive?: boolean;
 };
@@ -234,7 +240,7 @@ export type EnqueueDownloadInputBody = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
-    dest_dir?: string;
+    dest_subdir?: string;
     paused?: boolean;
     size?: number;
     username: string;
@@ -650,6 +656,8 @@ export type TransferStateCounts = {
 };
 
 export type TransfersTickPayload = {
+    active_downloads: number;
+    active_uploads: number;
     download_bps: number;
     downloads: Array<TransferPayload> | null;
     upload_bps: number;
@@ -699,12 +707,15 @@ export type ClearTransfersInputBodyWritable = {
 
 export type ConfigPatchRequestWritable = {
     allowed_origins?: Array<string>;
+    auto_buddy_note?: string;
+    auto_buddy_on_download?: '' | 'off' | 'enqueue' | 'complete';
     auto_connect?: boolean;
     auto_join_rooms?: Array<string>;
     buddies_no_limits?: boolean;
     clear_password?: boolean;
     data_dir?: string;
     download_dir?: string;
+    download_path_template?: string;
     http_auth_token?: string;
     http_listen_addr?: string;
     incomplete_dir?: string;
@@ -731,17 +742,19 @@ export type ConfigPatchRequestWritable = {
     user_info_description?: string;
     user_info_picture?: string;
     username?: string;
-    username_subfolders?: boolean;
 };
 
 export type ConfigUpdateRequestWritable = {
     allowed_origins?: Array<string> | null;
+    auto_buddy_note?: string;
+    auto_buddy_on_download?: '' | 'off' | 'enqueue' | 'complete';
     auto_connect: boolean;
     auto_join_rooms?: Array<string> | null;
     buddies_no_limits: boolean;
     clear_password?: boolean;
     data_dir: string;
     download_dir: string;
+    download_path_template?: string;
     http_auth_token?: string;
     http_listen_addr: string;
     incomplete_dir: string;
@@ -768,16 +781,18 @@ export type ConfigUpdateRequestWritable = {
     user_info_description?: string;
     user_info_picture?: string;
     username: string;
-    username_subfolders: boolean;
 };
 
 export type ConfigViewWritable = {
     allowed_origins?: Array<string> | null;
+    auto_buddy_note?: string;
+    auto_buddy_on_download: string;
     auto_connect: boolean;
     auto_join_rooms?: Array<string> | null;
     buddies_no_limits: boolean;
     data_dir: string;
     download_dir: string;
+    download_path_template: string;
     http_auth_token?: string;
     http_listen_addr: string;
     incomplete_dir: string;
@@ -805,7 +820,6 @@ export type ConfigViewWritable = {
     user_info_description?: string;
     user_info_picture?: string;
     username: string;
-    username_subfolders: boolean;
 };
 
 export type CreateWishlistRequestWritable = {
@@ -820,13 +834,13 @@ export type DownloadFolderOutputBodyWritable = {
 };
 
 export type DownloadFolderRequestWritable = {
-    dest_dir?: string;
+    dest_subdir?: string;
     folder_path: string;
     recursive?: boolean;
 };
 
 export type EnqueueDownloadInputBodyWritable = {
-    dest_dir?: string;
+    dest_subdir?: string;
     paused?: boolean;
     size?: number;
     username: string;
@@ -1793,6 +1807,31 @@ export type RequestPeerInfoResponses = {
 };
 
 export type RequestPeerInfoResponse = RequestPeerInfoResponses[keyof RequestPeerInfoResponses];
+
+export type GetPeerPictureData = {
+    body?: never;
+    path: {
+        username: string;
+    };
+    query?: never;
+    url: '/api/v1/peers/{username}/picture';
+};
+
+export type GetPeerPictureErrors = {
+    /**
+     * Error
+     */
+    default: ErrorModel;
+};
+
+export type GetPeerPictureError = GetPeerPictureErrors[keyof GetPeerPictureErrors];
+
+export type GetPeerPictureResponses = {
+    /**
+     * OK
+     */
+    200: unknown;
+};
 
 export type ListPmsData = {
     body?: never;

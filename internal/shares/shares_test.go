@@ -216,8 +216,8 @@ func TestScannerCacheHitMissAndBrowseAndResolve(t *testing.T) {
 	if store.Current() != cat1 {
 		t.Fatal("store.Current() did not return swapped catalog")
 	}
-	if len(cat1.Files) != 4 {
-		t.Fatalf("len(Files) = %d, want 4", len(cat1.Files))
+	if cat1.NumFiles() != 4 {
+		t.Fatalf("NumFiles() = %d, want 4", cat1.NumFiles())
 	}
 	if got := parser.totalCalls(); got != 4 {
 		t.Fatalf("parser calls on cold scan = %d, want 4", got)
@@ -313,8 +313,8 @@ func TestScannerCacheHitMissAndBrowseAndResolve(t *testing.T) {
 	if cache.puts != 0 {
 		t.Fatalf("expected 0 cache puts on warm scan, got %d", cache.puts)
 	}
-	if len(cat2.Files) != 4 {
-		t.Fatalf("len(cat2.Files) = %d, want 4", len(cat2.Files))
+	if cat2.NumFiles() != 4 {
+		t.Fatalf("cat2.NumFiles() = %d, want 4", cat2.NumFiles())
 	}
 
 	// Modify one file's mtime & size -> only that file should re-parse.
@@ -360,8 +360,8 @@ func TestNonBulkCacheAndNoBuddyShares(t *testing.T) {
 	if cat.HasBuddyShares() {
 		t.Fatal("expected HasBuddyShares=false when no buddy shares exist")
 	}
-	if len(cat.Files) != 1 || cat.Files[0].Bitrate != 192 {
-		t.Fatalf("unexpected Files: %+v", cat.Files)
+	if f0, ok := cat.Entry(0); !ok || cat.NumFiles() != 1 || f0.Bitrate != 192 {
+		t.Fatalf("unexpected compact entry: ok=%v entry=%+v", ok, f0)
 	}
 
 	// Second scan hits per-file GetMetadata.

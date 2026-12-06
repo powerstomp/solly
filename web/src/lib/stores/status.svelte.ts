@@ -59,6 +59,8 @@ class StatusStore {
     sse.on('transfers.tick', (tick) => {
       this.data.download_bps = tick.download_bps;
       this.data.upload_bps = tick.upload_bps;
+      this.data.active_downloads = tick.active_downloads;
+      this.data.active_uploads = tick.active_uploads;
     });
   }
 

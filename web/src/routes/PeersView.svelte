@@ -3,12 +3,14 @@
   import { FolderOpen, Info, LoaderCircle, MessageSquare, Trash2, UserPlus } from '@lucide/svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
+  import StatusBadge from '$lib/components/StatusBadge.svelte';
   import { unwrap } from '$lib/api/client';
   import { deletePeer, listPeers, requestPeerInfo, updatePeer } from '$lib/api/generated/sdk.gen';
   import type { PeerDto } from '$lib/api/generated/types.gen';
   import { router } from '$lib/stores/router.svelte';
   import { sse } from '$lib/stores/sse.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
+  import { userInfoModal } from '$lib/stores/userInfo.svelte';
   import { formatSpeed } from '$lib/utils/format';
 
   type PeerFilter = '' | 'buddy' | 'banned' | 'ignored';
@@ -123,9 +125,11 @@
 
 {#snippet userCell(p: PeerDto)}
   <div class="user-cell">
-    <strong>{p.username}</strong>
+    <button type="button" class="user-link" onclick={() => void userInfoModal.open(p.username)}>
+      {p.username}
+    </button>
     {#if p.online}
-      <span class="badge badge-ok">{p.status || 'online'}</span>
+      <StatusBadge kind="peer" value={p.status || 'online'} />
     {/if}
   </div>
 {/snippet}

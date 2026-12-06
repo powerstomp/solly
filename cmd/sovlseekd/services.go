@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/powerstomp/sovlseek/internal/api"
 	"github.com/powerstomp/sovlseek/internal/browse"
 	"github.com/powerstomp/sovlseek/internal/config"
+	"github.com/powerstomp/sovlseek/internal/dlpath"
 	"github.com/powerstomp/sovlseek/internal/events"
 	"github.com/powerstomp/sovlseek/internal/search"
 	"github.com/powerstomp/sovlseek/internal/shares"
@@ -263,14 +265,7 @@ func (s shareService) Summary(_ context.Context) api.SharesSummary {
 	lastScan := s.d.lastScanAt
 	s.d.sharesMu.Unlock()
 
-	var totalSize uint64
-	var fileCount int
-	if cat != nil {
-		fileCount = len(cat.Files)
-		for _, f := range cat.Files {
-			totalSize += f.Size
-		}
-	}
+	fileCount, totalSize := cat.Summary()
 	return api.SharesSummary{
 		Roots:      slices.Clone(cfg.Shares),
 		FileCount:  fileCount,
@@ -701,12 +696,7 @@ func (s browseService) GetTree(ctx context.Context, username, pathFilter string,
 		return api.BrowseTreeDTO{}, err
 	}
 
-	var folders []browse.Folder
-	if pathFilter != "" {
-		folders = tree.ListFolders(pathFilter, true)
-	} else {
-		folders = tree.Folders
-	}
+	folders := tree.ListFolders(pathFilter, true)
 	dtoFolders := make([]api.BrowseFolderDTO, len(folders))
 	for i, f := range folders {
 		dtoFolders[i] = api.BrowseFolderDTO{
@@ -826,14 +816,20 @@ func (s browseService) enqueueFolders(
 	folders []browse.Folder,
 	req api.DownloadFolderRequest,
 ) ([]transfers.Snapshot, error) {
+	baseSubdir, err := dlpath.SanitizeSubdir(req.DestSubdir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", api.ErrInvalidInput, err)
+	}
 	out := make([]transfers.Snapshot, 0)
 	for _, folder := range folders {
-		destDir := req.DestDir
-		if destDir != "" && req.Recursive {
+		destSubdir := baseSubdir
+		if destSubdir != "" && req.Recursive {
 			rel := strings.TrimPrefix(folder.Path, req.FolderPath)
 			rel = strings.TrimPrefix(rel, `\`)
 			if rel != "" {
-				destDir = filepath.Join(destDir, filepath.FromSlash(strings.ReplaceAll(rel, `\`, "/")))
+				if relSub, subErr := dlpath.SanitizeSubdir(rel); subErr == nil && relSub != "" {
+					destSubdir = filepath.Join(destSubdir, relSub)
+				}
 			}
 		}
 		for _, f := range folder.Files {
@@ -849,10 +845,10 @@ func (s browseService) enqueueFolders(
 				}
 			}
 			snap, err := s.d.transferMgr.EnqueueDownload(ctx, transfers.DownloadRequest{
-				Username: username,
-				VirtPath: virtPath,
-				DestDir:  destDir,
-				Size:     f.Size,
+				Username:   username,
+				VirtPath:   virtPath,
+				DestSubdir: destSubdir,
+				Size:       f.Size,
 			})
 			if err != nil {
 				return out, err
@@ -1210,6 +1206,27 @@ func (s peerService) RequestUserInfo(ctx context.Context, username string) (api.
 	}
 
 	return s.GetPeer(ctx, username)
+}
+
+func (s peerService) GetPeerPicture(_ context.Context, username string) ([]byte, string, error) {
+	s.d.userMetaMu.RLock()
+	info := s.d.userInfo[username]
+	var pic []byte
+	if info != nil && len(info.Picture) > 0 {
+		pic = slices.Clone(info.Picture)
+	}
+	s.d.userMetaMu.RUnlock()
+
+	if len(pic) == 0 {
+		return nil, "", api.ErrNotFound
+	}
+	ct := http.DetectContentType(pic)
+	switch ct {
+	case "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp":
+	default:
+		ct = "application/octet-stream"
+	}
+	return pic, ct, nil
 }
 
 func (s peerService) enrichPeer(rec store.PeerRecord) api.PeerDTO {

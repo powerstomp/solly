@@ -10,13 +10,16 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"text/template"
 	"time"
 
+	"github.com/powerstomp/sovlseek/internal/dlpath"
 	"github.com/powerstomp/sovlseek/internal/events"
 )
 
@@ -202,6 +205,11 @@ type ShareResolver interface {
 	ResolveUpload(username, virtPath string, isBuddy bool) (realPath string, size uint64, ok bool)
 }
 
+// RootedShareOpener opens shared upload files confined within their ShareRoot via os.Root.
+type RootedShareOpener interface {
+	OpenUpload(username, virtPath string, isBuddy bool) (*os.File, uint64, string, bool)
+}
+
 // PeerPolicy provides buddy/ban/online status checks.
 type PeerPolicy interface {
 	IsBuddy(username string) bool
@@ -279,47 +287,49 @@ type TransferHistoryStore interface {
 
 // Config configures the Transfer Manager.
 type Config struct {
-	DownloadDir         string
-	IncompleteDir       string
-	UsernameSubfolders  bool
-	UploadSlots         int
-	QueueFileLimit      int
-	QueueSizeLimitMB    int
-	FIFOQueue           bool
-	FriendsNoLimits     bool
-	PreferFriends       bool
-	DownloadLimitKBps   uint64
-	UploadLimitKBps     uint64
-	AwaitingTimeout     time.Duration
-	TransferIdleTimeout time.Duration
-	TickInterval        time.Duration
-	CheckpointInterval  time.Duration
+	DownloadDir          string
+	IncompleteDir        string
+	DownloadPathTemplate string
+	UploadSlots          int
+	QueueFileLimit       int
+	QueueSizeLimitMB     int
+	FIFOQueue            bool
+	FriendsNoLimits      bool
+	PreferFriends        bool
+	DownloadLimitKBps    uint64
+	UploadLimitKBps      uint64
+	AwaitingTimeout      time.Duration
+	TransferIdleTimeout  time.Duration
+	TickInterval         time.Duration
+	CheckpointInterval   time.Duration
 }
 
 // DefaultConfig returns sensible defaults for Config.
 func DefaultConfig() Config {
 	return Config{
-		DownloadDir:         "./downloads",
-		IncompleteDir:       "./downloads/incomplete",
-		UploadSlots:         2,
-		QueueFileLimit:      50,
-		QueueSizeLimitMB:    1024,
-		PreferFriends:       true,
-		AwaitingTimeout:     45 * time.Second,
-		TransferIdleTimeout: 60 * time.Second,
-		TickInterval:        time.Second,
-		CheckpointInterval:  10 * time.Second,
+		DownloadDir:          "./downloads",
+		IncompleteDir:        "./downloads/incomplete",
+		DownloadPathTemplate: dlpath.DefaultTemplate,
+		UploadSlots:          2,
+		QueueFileLimit:       50,
+		QueueSizeLimitMB:     1024,
+		PreferFriends:        true,
+		AwaitingTimeout:      45 * time.Second,
+		TransferIdleTimeout:  60 * time.Second,
+		TickInterval:         time.Second,
+		CheckpointInterval:   10 * time.Second,
 	}
 }
 
 // Dependencies groups external collaborators injected into Manager.
 type Dependencies struct {
-	Broker *events.Broker
-	Sender PeerSender
-	Dialer FileConnector
-	Shares ShareResolver
-	Policy PeerPolicy
-	Store  TransferStore
+	Broker              *events.Broker
+	Sender              PeerSender
+	Dialer              FileConnector
+	Shares              ShareResolver
+	Policy              PeerPolicy
+	Store               TransferStore
+	OnDownloadLifecycle func(ctx context.Context, stage, username, virtPath string)
 }
 
 // peerTokenKey uniquely scopes a transfer token to a direction and peer.
@@ -335,6 +345,7 @@ const defaultMaxSessionCompleted = 500
 type Manager struct {
 	mu      sync.RWMutex
 	cfg     Config
+	dlTmpl  *template.Template
 	deps    Dependencies
 	byID    map[string]*Transfer
 	byKey   map[Key]*Transfer
@@ -344,20 +355,22 @@ type Manager struct {
 	completedOrder      []string
 	maxSessionCompleted int
 
-	uploadQueue   []*Transfer          // ordered list of queued uploads
-	uploadActive  map[string]*Transfer // username -> active/awaiting upload
-	nextToken     uint32
-	nextSeq       uint64
-	shuttingDown  bool
-	online        bool
-	dlLimiter     *RateLimiter
-	ulLimiter     *RateLimiter
-	baseCtx       context.Context
-	baseCancel    context.CancelFunc
-	runCtx        context.Context
-	runCancel     context.CancelFunc
-	runWG         sync.WaitGroup
-	privilegedSet map[string]struct{}
+	uploadQueue      []*Transfer          // ordered list of queued uploads
+	uploadActive     map[string]*Transfer // username -> active/awaiting upload
+	nextToken        uint32
+	nextSeq          uint64
+	shuttingDown     bool
+	online           bool
+	dlLimiter        *RateLimiter
+	ulLimiter        *RateLimiter
+	baseCtx          context.Context
+	baseCancel       context.CancelFunc
+	runCtx           context.Context
+	runCancel        context.CancelFunc
+	runWG            sync.WaitGroup
+	privilegedSet    map[string]struct{}
+	hasLastTickStats bool
+	lastTickStats    TransferStats
 }
 
 // NewManager creates a transfer manager with default config and optional dependencies.
@@ -401,6 +414,12 @@ func NewManager(opts ...Option) *Manager {
 	if m.cfg.IncompleteDir == "" && m.cfg.DownloadDir != "" {
 		m.cfg.IncompleteDir = filepath.Join(m.cfg.DownloadDir, "incomplete")
 	}
+	if m.cfg.DownloadPathTemplate == "" {
+		m.cfg.DownloadPathTemplate = dlpath.DefaultTemplate
+	}
+	if parsed, err := dlpath.ParseTemplate(m.cfg.DownloadPathTemplate); err == nil {
+		m.dlTmpl = parsed
+	}
 	m.dlLimiter.SetLimit(m.cfg.DownloadLimitKBps * 1024)
 	m.ulLimiter.SetLimit(m.cfg.UploadLimitKBps * 1024)
 	return m
@@ -443,6 +462,12 @@ func (m *Manager) UpdateConfig(cfg Config) {
 	}
 	if cfg.IncompleteDir == "" && cfg.DownloadDir != "" {
 		cfg.IncompleteDir = filepath.Join(cfg.DownloadDir, "incomplete")
+	}
+	if cfg.DownloadPathTemplate == "" {
+		cfg.DownloadPathTemplate = dlpath.DefaultTemplate
+	}
+	if parsed, err := dlpath.ParseTemplate(cfg.DownloadPathTemplate); err == nil {
+		m.dlTmpl = parsed
 	}
 	m.cfg = cfg
 	m.dlLimiter.SetLimit(cfg.DownloadLimitKBps * 1024)
@@ -672,17 +697,14 @@ func (m *Manager) Restore(ctx context.Context) error {
 func (m *Manager) Stats() TransferStats {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.statsLocked()
+}
 
-	var st TransferStats
-	for _, tr := range m.byID {
-		if tr.State != StateQueued && tr.State != StateTransferring {
-			continue
-		}
-		if tr.Dir == DirDownload {
-			st.ActiveDownloads++
-		} else {
-			st.ActiveUploads++
-		}
+func (m *Manager) statsLocked() TransferStats {
+	dl, ul := m.activeCountsLocked()
+	st := TransferStats{
+		ActiveDownloads: dl,
+		ActiveUploads:   ul,
 	}
 	for _, tr := range m.active {
 		if tr.State != StateTransferring {
@@ -695,6 +717,20 @@ func (m *Manager) Stats() TransferStats {
 		}
 	}
 	return st
+}
+
+func (m *Manager) activeCountsLocked() (dl, ul int) {
+	for _, tr := range m.byID {
+		if tr.State != StateQueued && tr.State != StateTransferring {
+			continue
+		}
+		if tr.Dir == DirDownload {
+			dl++
+		} else {
+			ul++
+		}
+	}
+	return dl, ul
 }
 
 // QueryDownloads returns a filtered/paginated page of downloads plus totals and state counts.
@@ -1046,16 +1082,43 @@ func (m *Manager) emitTick(now time.Time) {
 			}
 		}
 	}
-	m.mu.Unlock()
 
-	if !hasSubs || (len(downloads) == 0 && len(uploads) == 0) {
+	if !hasSubs {
+		m.mu.Unlock()
 		return
 	}
+
+	activeDL, activeUL := m.activeCountsLocked()
+
+	curStats := TransferStats{
+		ActiveDownloads: activeDL,
+		ActiveUploads:   activeUL,
+		DownloadBps:     dlBps,
+		UploadBps:       ulBps,
+	}
+	statsChanged := !m.hasLastTickStats && (activeDL > 0 || activeUL > 0 || dlBps > 0 || ulBps > 0) ||
+		(m.hasLastTickStats && curStats != m.lastTickStats)
+	if len(downloads) == 0 && len(uploads) == 0 && !statsChanged {
+		m.mu.Unlock()
+		return
+	}
+	m.hasLastTickStats = true
+	m.lastTickStats = curStats
+	m.mu.Unlock()
+
+	if downloads == nil {
+		downloads = []events.TransferPayload{}
+	}
+	if uploads == nil {
+		uploads = []events.TransferPayload{}
+	}
 	broker.Publish(events.TypeTransfersTick, events.TransfersTickPayload{
-		Downloads:   downloads,
-		Uploads:     uploads,
-		DownloadBps: dlBps,
-		UploadBps:   ulBps,
+		Downloads:       downloads,
+		Uploads:         uploads,
+		DownloadBps:     dlBps,
+		UploadBps:       ulBps,
+		ActiveDownloads: activeDL,
+		ActiveUploads:   activeUL,
 	})
 }
 

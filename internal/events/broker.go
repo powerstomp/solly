@@ -75,10 +75,12 @@ type TransferPayload struct {
 
 // TransfersTickPayload carries the 1Hz coalesced transfer progress snapshot.
 type TransfersTickPayload struct {
-	Downloads   []TransferPayload `json:"downloads"`
-	Uploads     []TransferPayload `json:"uploads"`
-	DownloadBps uint64            `json:"download_bps"`
-	UploadBps   uint64            `json:"upload_bps"`
+	Downloads       []TransferPayload `json:"downloads"`
+	Uploads         []TransferPayload `json:"uploads"`
+	DownloadBps     uint64            `json:"download_bps"`
+	UploadBps       uint64            `json:"upload_bps"`
+	ActiveDownloads int               `json:"active_downloads"`
+	ActiveUploads   int               `json:"active_uploads"`
 }
 
 // ChatMessagePayload notifies subscribers of a chatroom message.

@@ -95,6 +95,7 @@ type daemon struct {
 
 	shuttingDown   atomic.Bool
 	searchReplyCh  chan searchReplyTask
+	autoBuddyMu    sync.Mutex
 	wishlistMu     sync.Mutex
 	wishlistCancel context.CancelFunc
 	wishlistLastID string
@@ -162,12 +163,13 @@ func newDaemon(ctx context.Context, logger *slog.Logger, cfgPath string, cfg con
 	tm := transfers.NewManager(
 		transfers.WithConfig(transfersConfigFromApp(cfg)),
 		transfers.WithDependencies(transfers.Dependencies{
-			Broker: broker,
-			Sender: transferNetAdapter{d: d},
-			Dialer: transferNetAdapter{d: d},
-			Shares: shareResolverAdapter{shares: sharesStore},
-			Policy: transferPolicyAdapter{d: d},
-			Store:  transferStoreAdapter{db: db},
+			Broker:              broker,
+			Sender:              transferNetAdapter{d: d},
+			Dialer:              transferNetAdapter{d: d},
+			Shares:              shareResolverAdapter{shares: sharesStore},
+			Policy:              transferPolicyAdapter{d: d},
+			Store:               transferStoreAdapter{db: db},
+			OnDownloadLifecycle: d.handleDownloadLifecycle,
 		}),
 	)
 	// Start offline until server login completes so queued downloads don't
@@ -867,14 +869,18 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 		},
 
 		OnSharedFileListResponse: func(username string, msg *slsk.SharedFileListResponse) {
-			folders := make([]browse.Folder, 0, len(msg.PublicFolders)+len(msg.PrivateFolders))
-			for _, f := range msg.PublicFolders {
-				folders = append(folders, shareFolderToBrowse(f, false))
+			b := browse.NewBuilder(username, len(msg.PublicFolders)+len(msg.PrivateFolders))
+			addShareFolders := func(src []slsk.ShareFolder, priv bool) {
+				for _, f := range src {
+					fi := b.BeginFolder(f.Path, priv, len(f.Files))
+					for _, sf := range f.Files {
+						b.AddFile(fi, sf.Path, "", sf.Size, sf.Attrs.Length, sf.Attrs.Bitrate, sf.Attrs.SampleRate, uint8(sf.Attrs.BitDepth), sf.Attrs.VBR != 0)
+					}
+				}
 			}
-			for _, f := range msg.PrivateFolders {
-				folders = append(folders, shareFolderToBrowse(f, true))
-			}
-			tree := browse.NewTree(username, folders)
+			addShareFolders(msg.PublicFolders, false)
+			addShareFolders(msg.PrivateFolders, true)
+			tree := b.Build()
 			d.browseMgr.Set(tree)
 
 			d.userMetaMu.Lock()
@@ -887,7 +893,7 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 
 			d.broker.Publish(events.TypeBrowseUpdated, api.BrowseUpdatedEvent{
 				Username:    username,
-				FolderCount: len(tree.Folders),
+				FolderCount: tree.FolderCount(),
 			})
 		},
 
@@ -1148,6 +1154,66 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 
 func folderWaiterKey(username, folderPath string) string {
 	return username + "\x00" + folderPath
+}
+
+func (d *daemon) handleDownloadLifecycle(ctx context.Context, stage, username, virtPath string) {
+	cfg := d.snapshotConfig()
+	if cfg.AutoBuddyOnDownload == "" || cfg.AutoBuddyOnDownload == "off" || cfg.AutoBuddyOnDownload != stage {
+		return
+	}
+	if username == "" || username == cfg.Username {
+		return
+	}
+	if d.policy.IsBanned(username) || d.policy.IsIgnored(username) || d.policy.IsBuddy(username) {
+		return
+	}
+
+	d.autoBuddyMu.Lock()
+	defer d.autoBuddyMu.Unlock()
+
+	if d.policy.IsBanned(username) || d.policy.IsIgnored(username) || d.policy.IsBuddy(username) {
+		return
+	}
+
+	note := strings.TrimSpace(cfg.AutoBuddyNote)
+	if note == "" {
+		note = defaultAutoBuddyNote(virtPath)
+	}
+	rec, ok, err := d.db.GetPeer(ctx, username)
+	if err != nil {
+		d.log.Warn("auto-buddy peer lookup failed", "user", username, "err", err)
+		return
+	}
+	if ok && (rec.IsBuddy || rec.IsBanned || rec.IsIgnored) {
+		return
+	}
+	req := api.PeerUpdateRequest{
+		IsBuddy: new(true),
+	}
+	if !ok || strings.TrimSpace(rec.Note) == "" {
+		req.Note = &note
+	}
+	if _, err := (peerService{d: d}).UpdatePeer(ctx, username, req); err != nil && ctx.Err() == nil {
+		d.log.Warn("auto-buddy peer update failed", "user", username, "err", err)
+	}
+}
+
+func defaultAutoBuddyNote(virtPath string) string {
+	norm := strings.ReplaceAll(strings.TrimSpace(virtPath), `\`, "/")
+	parts := strings.Split(norm, "/")
+	var nonEmpty []string
+	for _, p := range parts {
+		if p != "" {
+			nonEmpty = append(nonEmpty, p)
+		}
+	}
+	if len(nonEmpty) >= 2 {
+		return "Downloaded: " + nonEmpty[len(nonEmpty)-2]
+	}
+	if len(nonEmpty) == 1 {
+		return "Downloaded: " + nonEmpty[0]
+	}
+	return "Auto-added on download"
 }
 
 func readUserInfoPicture(path string, maxBytes int64) ([]byte, error) {

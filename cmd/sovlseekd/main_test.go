@@ -382,11 +382,9 @@ func TestTransfersConfigFromAppCaps(t *testing.T) {
 }
 
 func TestBrowseCacheAutoRebuildsOnVersionMismatch(t *testing.T) {
-	cat := &shares.ShareCatalog{
-		Files: []shares.FileEntry{
-			{VirtPath: `music\a.flac`, Size: 100},
-		},
-	}
+	cat := shares.NewCatalogFromEntries([]shares.FileEntry{
+		{VirtPath: `music\a.flac`, Size: 100},
+	}, nil)
 	d := &daemon{}
 	// Seed stale cache tied to a different revealBuddy flag.
 	d.browseCache.Store(&browseCache{
@@ -733,5 +731,55 @@ func TestBrowseDownloadFolderCachedAndOfflineError(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for folder contents waiter delivery")
+	}
+}
+
+func TestAutoBuddyOnDownloadAndPeerPicture(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.Username = "me"
+	cfg.Password = "secret"
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DownloadDir = filepath.Join(tmp, "dl")
+	cfg.IncompleteDir = filepath.Join(tmp, "inc")
+	cfg.AutoBuddyOnDownload = "enqueue"
+
+	d, err := newDaemon(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = d.Shutdown(shutCtx)
+	}()
+
+	d.handleDownloadLifecycle(ctx, "enqueue", "milesfan", `Music\Miles\01.flac`)
+	peer, ok, err := d.db.GetPeer(ctx, "milesfan")
+	if err != nil || !ok || !peer.IsBuddy || peer.Note != "Downloaded: Miles" {
+		t.Fatalf("unexpected auto-buddy peer: ok=%v err=%v peer=%+v", ok, err, peer)
+	}
+
+	// Verify existing buddy note is preserved and not overwritten.
+	_, _ = (peerService{d: d}).UpdatePeer(ctx, "milesfan", api.PeerUpdateRequest{Note: new("custom")})
+	d.handleDownloadLifecycle(ctx, "enqueue", "milesfan", `Music\Other\02.flac`)
+	peer2, _, _ := d.db.GetPeer(ctx, "milesfan")
+	if peer2.Note != "custom" {
+		t.Fatalf("expected existing peer note preserved, got %q", peer2.Note)
+	}
+
+	// Verify GetPeerPicture returns ErrNotFound when uncached, PNG bytes when cached.
+	svc := peerService{d: d}
+	if _, _, err := svc.GetPeerPicture(ctx, "milesfan"); !errors.Is(err, api.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	pngHeader := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 1}
+	d.userMetaMu.Lock()
+	d.userInfo["milesfan"] = &slsk.UserInfoResponse{Picture: pngHeader}
+	d.userMetaMu.Unlock()
+	pic, ct, err := svc.GetPeerPicture(ctx, "milesfan")
+	if err != nil || ct != "image/png" || len(pic) != len(pngHeader) {
+		t.Fatalf("unexpected GetPeerPicture result: ct=%q len=%d err=%v", ct, len(pic), err)
 	}
 }
