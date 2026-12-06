@@ -613,17 +613,26 @@ func (m *Manager) runUploadStream(ctx context.Context, tr *Transfer, token uint3
 	sc := newStreamIdleConn(conn, idleTimeout)
 	sent := offset
 	rawConn := unwrapNetConn(conn)
-	if rf, ok := rawConn.(io.ReaderFrom); ok && (idleTimeout == 0 || idleTimeout >= 10*time.Second) {
-		// Unthrottled chunks can use kernel sendfile(2) via TCPConn.ReadFrom.
-		// Re-check ulLimiter.Limit() each chunk so live rate-limit updates apply quickly.
-		for sent < fileSize && m.ulLimiter.Limit() == 0 {
-			if err := ctx.Err(); err != nil {
-				m.finishUploadError(tr, conn, err.Error(), false)
-				return
-			}
-			chunk := min(fileSize-sent, transferBufferSize)
+	rf, canReadFrom := rawConn.(io.ReaderFrom)
+	useSendfile := canReadFrom && (idleTimeout == 0 || idleTimeout >= 10*time.Second)
+
+	var buf []byte
+	for sent < fileSize {
+		rem := fileSize - sent
+		toRead := transferBufferSize
+		if rem < uint64(toRead) {
+			toRead = int(rem)
+		}
+
+		allowed, waitErr := m.ulLimiter.Wait(ctx, toRead)
+		if waitErr != nil {
+			m.finishUploadError(tr, conn, waitErr.Error(), false)
+			return
+		}
+
+		if useSendfile {
 			sc.refreshWrite()
-			n, copyErr := rf.ReadFrom(io.LimitReader(f, int64(chunk)))
+			n, copyErr := rf.ReadFrom(io.LimitReader(f, int64(allowed)))
 			if n > 0 {
 				sent += uint64(n)
 				tr.BytesDone.Store(sent)
@@ -635,47 +644,34 @@ func (m *Manager) runUploadStream(ctx context.Context, tr *Transfer, token uint3
 			if n == 0 {
 				break
 			}
+			continue
 		}
-	}
 
-	if sent < fileSize {
-		buf := make([]byte, transferBufferSize)
-		for sent < fileSize {
-			rem := fileSize - sent
-			toRead := len(buf)
-			if rem < uint64(toRead) {
-				toRead = int(rem)
+		if buf == nil {
+			buf = make([]byte, transferBufferSize)
+		}
+		rn, readErr := io.ReadFull(f, buf[:allowed])
+		if rn > 0 {
+			wn, writeErr := sc.Write(buf[:rn])
+			if wn > 0 {
+				sent += uint64(wn)
+				tr.BytesDone.Store(sent)
 			}
-
-			allowed, waitErr := m.ulLimiter.Wait(ctx, toRead)
-			if waitErr != nil {
-				m.finishUploadError(tr, conn, waitErr.Error(), false)
+			if writeErr != nil {
+				m.finishUploadError(tr, conn, writeErr.Error(), true)
 				return
 			}
-
-			rn, readErr := io.ReadFull(f, buf[:allowed])
-			if rn > 0 {
-				wn, writeErr := sc.Write(buf[:rn])
-				if wn > 0 {
-					sent += uint64(wn)
-					tr.BytesDone.Store(sent)
-				}
-				if writeErr != nil {
-					m.finishUploadError(tr, conn, writeErr.Error(), true)
-					return
-				}
-				if wn != rn {
-					m.finishUploadError(tr, conn, io.ErrShortWrite.Error(), true)
-					return
-				}
-			}
-			if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-				m.finishUploadError(tr, conn, readErr.Error(), true)
+			if wn != rn {
+				m.finishUploadError(tr, conn, io.ErrShortWrite.Error(), true)
 				return
 			}
-			if rn == 0 && errors.Is(readErr, io.EOF) {
-				break
-			}
+		}
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			m.finishUploadError(tr, conn, readErr.Error(), true)
+			return
+		}
+		if rn == 0 && errors.Is(readErr, io.EOF) {
+			break
 		}
 	}
 

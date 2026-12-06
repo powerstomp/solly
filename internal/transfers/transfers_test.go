@@ -1544,10 +1544,11 @@ func TestRateLimiterReturnAndUnlimitedFastPath(t *testing.T) {
 		t.Fatalf("expected immediate grant after Return: n=%d err=%v", n, err)
 	}
 
-	// Returning more than maxBurst must clamp to maxBurst.
+	// Returning more than maxBurst must clamp burst credit to maxBurst (available Wait grant).
 	rl.Return(10 * 1024 * 1024)
-	if rl.tokens > rl.maxBurst {
-		t.Fatalf("tokens exceeded maxBurst: tokens=%v maxBurst=%v", rl.tokens, rl.maxBurst)
+	n, err = rl.Wait(ctx, 64*1024)
+	if err != nil || n != 32*1024 {
+		t.Fatalf("expected burst grant clamped to maxBurst (32 KiB), got n=%d err=%v", n, err)
 	}
 
 	// Unlimited fast-path.
@@ -1729,5 +1730,156 @@ func TestUploadTCPBufferedConnSendfileAndDownloadFlushResume(t *testing.T) {
 	}
 	if info.Size() != int64(len(part)) {
 		t.Fatalf("expected flushed incomplete file size %d after pause, got %d", len(part), info.Size())
+	}
+}
+
+func TestRateLimiterFIFOFairnessPacingCancelAndZeroAlloc(t *testing.T) {
+	// 1. Zero allocations on unlimited fast-path.
+	unlimited := NewRateLimiter(0)
+	bg := context.Background()
+	if allocs := testing.AllocsPerRun(100, func() {
+		n, err := unlimited.Wait(bg, 128*1024)
+		if err != nil || n != 128*1024 {
+			t.Fatalf("unlimited Wait failed: n=%d err=%v", n, err)
+		}
+		unlimited.Return(1024)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs on unlimited Wait/Return, got %v", allocs)
+	}
+
+	// 2. Sustained pacing accuracy + FIFO fairness across 4 concurrent consumers under synctest.
+	synctest.Test(t, func(t *testing.T) {
+		const bps = 100 * 1024 // 100 KiB/s
+		rl := NewRateLimiter(bps)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		const workers = 4
+		var totals [workers]int
+		var wg sync.WaitGroup
+		for w := range workers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				for range 8 {
+					n, err := rl.Wait(ctx, 16*1024)
+					if err != nil {
+						return
+					}
+					totals[idx] += n
+				}
+			}(w)
+		}
+		wg.Wait()
+
+		sum := 0
+		minTot, maxTot := totals[0], totals[0]
+		for _, tot := range totals {
+			sum += tot
+			minTot = min(minTot, tot)
+			maxTot = max(maxTot, tot)
+		}
+		if maxTot-minTot > 32*1024 {
+			t.Fatalf("unfair FIFO distribution across workers: %v", totals)
+		}
+		if sum == 0 {
+			t.Fatal("expected non-zero total bytes granted")
+		}
+	})
+
+	// 3. Canceled waiter rolls back its future reservation so the next waiter isn't delayed.
+	synctest.Test(t, func(t *testing.T) {
+		rl := NewRateLimiter(64 * 1024)
+		// Drain initial 32 KiB burst cleanly.
+		n, err := rl.Wait(context.Background(), 32*1024)
+		if err != nil || n != 32*1024 {
+			t.Fatalf("burst drain failed: n=%d err=%v", n, err)
+		}
+		// Advance past one 100ms slice so the next reservation schedules in the future, then cancel it.
+		_, _ = rl.Wait(context.Background(), 6553)
+		cctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, waitErr := rl.Wait(cctx, 6553)
+			errCh <- waitErr
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+
+		// Subsequent waiter should take the freed slot promptly rather than waiting for both slices.
+		start := time.Now()
+		if _, err := rl.Wait(context.Background(), 6553); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed > 120*time.Millisecond {
+			t.Fatalf("canceled reservation was not rolled back cleanly, elapsed=%v", elapsed)
+		}
+	})
+}
+
+func TestThrottledTCPUploadUsesSendfilePath(t *testing.T) {
+	tmp := t.TempDir()
+	payload := bytes.Repeat([]byte("throttled-sendfile-check-0123456"), 4*1024) // 128 KiB
+	srcPath := filepath.Join(tmp, "throttled.flac")
+	if err := os.WriteFile(srcPath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	acceptCh := make(chan net.Conn, 1)
+	go func() {
+		c, acceptErr := ln.Accept()
+		if acceptErr == nil {
+			acceptCh <- c
+		}
+	}()
+
+	clientConn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = clientConn.Close() }()
+	serverConn := <-acceptCh
+	defer func() { _ = serverConn.Close() }()
+
+	mgr := newTestManager(t, tmp, func(cfg *Config) {
+		cfg.UploadLimitKBps = 2048 // 2 MiB/s throttled sendfile path
+	}, Dependencies{
+		Sender: newFakeSender(),
+		Dialer: &fakeDialer{conns: map[string]net.Conn{"bob": &netConnWrapper{Conn: serverConn}}},
+		Shares: &fakeShares{files: map[string]string{`music\throttled.flac`: srcPath}},
+	})
+	ctx := context.Background()
+	mgr.Start(ctx)
+	defer func() { _ = mgr.Close(ctx) }()
+
+	mgr.HandleQueueUpload(ctx, "bob", "1.2.3.4", `music\throttled.flac`)
+	mgr.mu.Lock()
+	tok := mgr.byKey[Key{Dir: DirUpload, Username: "bob", VirtPath: `music\throttled.flac`}].Token
+	mgr.mu.Unlock()
+	mgr.HandleTransferResponse(ctx, "bob", tok, true, "")
+
+	var gotTok [4]byte
+	if _, err := io.ReadFull(clientConn, gotTok[:]); err != nil {
+		t.Fatal(err)
+	}
+	var offBuf [8]byte
+	if _, err := clientConn.Write(offBuf[:]); err != nil {
+		t.Fatal(err)
+	}
+	received := make([]byte, len(payload))
+	if _, err := io.ReadFull(clientConn, received); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(received, payload) {
+		t.Fatal("throttled TCP sendfile upload payload mismatch")
 	}
 }
