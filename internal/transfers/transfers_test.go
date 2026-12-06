@@ -1575,7 +1575,7 @@ func TestStreamIdleConnCoarseDeadlines(t *testing.T) {
 
 		go func() {
 			var b [1]byte
-			for i := 0; i < 12; i++ {
+			for range 12 {
 				_, _ = c2.Write(b[:])
 				_, _ = c2.Read(b[:])
 			}
@@ -1583,7 +1583,7 @@ func TestStreamIdleConnCoarseDeadlines(t *testing.T) {
 
 		var buf [1]byte
 		// Rapid reads/writes within 1s refresh window should set deadlines only once per direction.
-		for i := 0; i < 10; i++ {
+		for range 10 {
 			if _, err := sc.Read(buf[:]); err != nil {
 				t.Fatal(err)
 			}
@@ -1597,7 +1597,7 @@ func TestStreamIdleConnCoarseDeadlines(t *testing.T) {
 
 		// After advancing past refreshEvery (1s), next Read/Write refreshes deadlines once more.
 		time.Sleep(1100 * time.Millisecond)
-		for i := 0; i < 2; i++ {
+		for range 2 {
 			if _, err := sc.Read(buf[:]); err != nil {
 				t.Fatal(err)
 			}
@@ -1619,7 +1619,7 @@ func TestUploadTCPBufferedConnSendfileAndDownloadFlushResume(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1633,7 +1633,7 @@ func TestUploadTCPBufferedConnSendfileAndDownloadFlushResume(t *testing.T) {
 		}
 	}()
 
-	clientConn, err := net.Dial("tcp", ln.Addr().String())
+	clientConn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1716,7 +1716,9 @@ func TestUploadTCPBufferedConnSendfileAndDownloadFlushResume(t *testing.T) {
 	if err := mgr.PauseDownload(ctx, dlSnap.ID); err != nil {
 		t.Fatal(err)
 	}
-	_ = <-dlDone
+	if err := <-dlDone; err == nil {
+		t.Fatal("expected paused download stream to return error")
+	}
 
 	mgr.mu.Lock()
 	incPath := mgr.byID[dlSnap.ID].incompletePath
