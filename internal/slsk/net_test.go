@@ -1086,12 +1086,12 @@ type mockBrowseSink struct {
 	files   int
 }
 
-func (s *mockBrowseSink) BeginFolder(_ string, _ bool, _ int) int {
+func (s *mockBrowseSink) BeginFolderBytes(_ []byte, _ bool, _ int) int {
 	s.folders++
 	return s.folders - 1
 }
 
-func (s *mockBrowseSink) AddFile(_ int, _, _ string, _ uint64, _, _, _ uint32, _ uint8, _ bool) {
+func (s *mockBrowseSink) AddFileBytes(_ int, _ []byte, _ uint64, _, _, _ uint32, _ uint8, _ bool) {
 	s.files++
 }
 

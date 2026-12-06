@@ -585,3 +585,43 @@ func TestCompactSearchArenaAndJoinedMatch(t *testing.T) {
 		t.Fatalf("expected cross-boundary dir\\file match, got %+v", joined.Items)
 	}
 }
+
+func TestEvaluateInboundSelectJumpAndHeavyExclusionFallback(t *testing.T) {
+	entries := make([]shares.FileEntry, 0, 1200)
+	for i := range 1200 {
+		prefix := "Blocked"
+		if i < 60 {
+			prefix = "Keep"
+		}
+		entries = append(entries, shares.FileEntry{
+			VirtPath: fmt.Sprintf(`Music\%s\track-%04d.flac`, prefix, i),
+			Size:     1000,
+			BitDepth: 16,
+		})
+	}
+	cat := buildTestCatalog(entries, nil)
+
+	// Select()-jump path without exclusions on > 4*limit hits.
+	resJump := search.EvaluateInbound(cat, "flac", search.EvalOptions{
+		Tier:       shares.PermPublic,
+		MaxResults: 30,
+	})
+	if resJump.Total() != 30 {
+		t.Fatalf("jump Total = %d, want 30", resJump.Total())
+	}
+
+	// Heavy exclusion (95% blocked): random Select() batch falls back cleanly to return all 25 valid hits.
+	resFallback := search.EvaluateInbound(cat, "flac", search.EvalOptions{
+		Tier:            shares.PermPublic,
+		MaxResults:      25,
+		ExcludedPhrases: []string{"blocked"},
+	})
+	if resFallback.Total() != 25 {
+		t.Fatalf("heavy-exclusion Total = %d, want 25", resFallback.Total())
+	}
+	for _, it := range resFallback.Public {
+		if strings.Contains(strings.ToLower(it.VirtPath), "blocked") {
+			t.Fatalf("leaked excluded entry: %q", it.VirtPath)
+		}
+	}
+}

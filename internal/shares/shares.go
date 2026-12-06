@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"maps"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unicode/utf8"
 	"unsafe"
@@ -133,7 +135,6 @@ func emptyCatalog() *ShareCatalog {
 func NewCatalogFromEntries(entries []FileEntry, buddyIDs []uint32) *ShareCatalog {
 	cat := emptyCatalog()
 	cat.files = make([]fileRecord, 0, len(entries))
-	tokBuf := make([]string, 0, 16)
 
 	buddySet := make(map[uint32]struct{}, len(buddyIDs))
 	for _, id := range buddyIDs {
@@ -196,24 +197,12 @@ func NewCatalogFromEntries(entries []FileEntry, buddyIDs []uint32) *ShareCatalog
 			}
 			cat.BuddyMask.Add(fileID)
 		}
-
-		tokBuf = AppendTokens(tokBuf[:0], strings.ToLower(it.entry.VirtPath))
-		for _, tok := range tokBuf {
-			bm := cat.Postings[tok]
-			if bm == nil {
-				bm = roaring.New()
-				cat.Postings[strings.Clone(tok)] = bm
-			}
-			bm.Add(fileID)
-		}
 	}
 	if hasCur {
 		cat.folders[curFid].count = uint32(len(cat.files)) - cat.folders[curFid].start
 	}
 
-	for _, bm := range cat.Postings {
-		bm.RunOptimize()
-	}
+	cat.buildPostingsParallel()
 	if cat.BuddyMask != nil {
 		cat.BuddyMask.RunOptimize()
 	}
@@ -222,6 +211,130 @@ func NewCatalogFromEntries(entries []FileEntry, buddyIDs []uint32) *ShareCatalog
 	cat.dirArena = slices.Clip(cat.dirArena)
 	cat.nameArena = slices.Clip(cat.nameArena)
 	return cat
+}
+
+func (c *ShareCatalog) buildPostingsParallel() {
+	if c == nil || len(c.files) == 0 {
+		return
+	}
+	numFolders := len(c.folders)
+	workers := min(max(1, runtime.GOMAXPROCS(0)), 8)
+	if len(c.files) < 4096 || numFolders < workers*2 {
+		workers = 1
+	}
+
+	if workers == 1 {
+		c.indexFolderRange(c.Postings, 0, numFolders)
+		for _, bm := range c.Postings {
+			bm.RunOptimize()
+		}
+		return
+	}
+
+	shards := make([]map[string]*roaring.Bitmap, workers)
+	var wg sync.WaitGroup
+	for w := range workers {
+		startF := (w * numFolders) / workers
+		endF := ((w + 1) * numFolders) / workers
+		wg.Go(func() {
+			m := make(map[string]*roaring.Bitmap)
+			c.indexFolderRange(m, startF, endF)
+			shards[w] = m
+		})
+	}
+	wg.Wait()
+
+	// Reuse shard 0 as the base map, then merge remaining worker shards.
+	merged := shards[0]
+	for w := 1; w < workers; w++ {
+		for tok, bm := range shards[w] {
+			if existing := merged[tok]; existing == nil {
+				merged[tok] = bm
+			} else {
+				existing.Or(bm)
+			}
+		}
+		shards[w] = nil
+	}
+	c.Postings = merged
+
+	// RunOptimize across bitmaps concurrently in chunks.
+	batchCh := make(chan []*roaring.Bitmap, workers*2)
+	var optWG sync.WaitGroup
+	for range workers {
+		optWG.Go(func() {
+			for batch := range batchCh {
+				for _, bm := range batch {
+					bm.RunOptimize()
+				}
+			}
+		})
+	}
+	batch := make([]*roaring.Bitmap, 0, 256)
+	for _, bm := range merged {
+		batch = append(batch, bm)
+		if len(batch) == cap(batch) {
+			batchCh <- batch
+			batch = make([]*roaring.Bitmap, 0, 256)
+		}
+	}
+	if len(batch) > 0 {
+		batchCh <- batch
+	}
+	close(batchCh)
+	optWG.Wait()
+}
+
+func (c *ShareCatalog) indexFolderRange(dst map[string]*roaring.Bitmap, startFolder, endFolder int) {
+	tokBuf := make([]string, 0, 32)
+	var lowerScratch []byte
+	var isASCII bool
+
+	addUnique := func(tokens []string) []string {
+		n := 0
+		for _, tok := range tokens {
+			if !slices.Contains(tokens[:n], tok) {
+				tokens[n] = tok
+				n++
+			}
+		}
+		return tokens[:n]
+	}
+
+	for fid := startFolder; fid < endFolder; fid++ {
+		f := c.folders[fid]
+		if f.count == 0 {
+			continue
+		}
+		lowerScratch, isASCII = appendLowerScratch(lowerScratch, c.dirBytes(uint32(fid)))
+		_ = isASCII
+		tokBuf = AppendTokens(tokBuf[:0], bytesStringRO(lowerScratch))
+		tokBuf = addUnique(tokBuf)
+		rangeStart := uint64(f.start)
+		rangeEnd := uint64(f.start + f.count)
+		for _, tok := range tokBuf {
+			bm := dst[tok]
+			if bm == nil {
+				bm = roaring.New()
+				dst[strings.Clone(tok)] = bm
+			}
+			bm.AddRange(rangeStart, rangeEnd)
+		}
+
+		for off := range f.count {
+			fileID := f.start + off
+			lowerScratch, _ = appendLowerScratch(lowerScratch, c.nameBytes(c.files[fileID]))
+			tokBuf = AppendTokens(tokBuf[:0], bytesStringRO(lowerScratch))
+			for _, tok := range tokBuf {
+				bm := dst[tok]
+				if bm == nil {
+					bm = roaring.New()
+					dst[strings.Clone(tok)] = bm
+				}
+				bm.Add(fileID)
+			}
+		}
+	}
 }
 
 func (c *ShareCatalog) addFolder(virtPath string, tier PermTier, start, count uint32) uint32 {
@@ -329,6 +442,31 @@ func (c *ShareCatalog) Entry(fileID uint32) (FileEntry, bool) {
 	return c.entryFromRecord(c.files[fileID]), true
 }
 
+// NumFolders returns the total number of indexed folders in c.
+func (c *ShareCatalog) NumFolders() int {
+	if c == nil {
+		return 0
+	}
+	return len(c.folders)
+}
+
+// FolderRange returns the contiguous half-open fileID range [start, end) owned by folderID.
+func (c *ShareCatalog) FolderRange(folderID uint32) (start, end uint32) {
+	if c == nil || int(folderID) >= len(c.folders) {
+		return 0, 0
+	}
+	f := c.folders[folderID]
+	return f.start, f.start + f.count
+}
+
+// FileFolderID returns the folder index owning fileID.
+func (c *ShareCatalog) FileFolderID(fileID uint32) uint32 {
+	if c == nil || int(fileID) >= len(c.files) {
+		return 0
+	}
+	return c.files[fileID].folderID
+}
+
 // HasSuffixToken reports whether fileID's virtual path contains any token ending with suffixLower.
 func (c *ShareCatalog) HasSuffixToken(fileID uint32, suffixLower string) bool {
 	if c == nil || int(fileID) >= len(c.files) || suffixLower == "" {
@@ -337,43 +475,188 @@ func (c *ShareCatalog) HasSuffixToken(fileID uint32, suffixLower string) bool {
 	rec := c.files[fileID]
 	dir := c.dirBytes(rec.folderID)
 	name := c.nameBytes(rec)
-	if hasSuffixTokensFold(dir, suffixLower) {
+	suffixASCII := isASCIIString(suffixLower)
+	if hasSuffixTokensFold(dir, suffixLower, suffixASCII) {
 		return true
 	}
-	return hasSuffixTokensFold(name, suffixLower)
+	return hasSuffixTokensFold(name, suffixLower, suffixASCII)
 }
 
-func hasSuffixTokensFold(b []byte, suffixLower string) bool {
-	if len(b) < len(suffixLower) {
+// FolderHasSuffixToken reports whether folderID's virtual directory contains any token ending with suffixLower.
+func (c *ShareCatalog) FolderHasSuffixToken(folderID uint32, suffixLower string) bool {
+	if c == nil || int(folderID) >= len(c.folders) || suffixLower == "" {
 		return false
 	}
-	s := strings.ToLower(bytesStringRO(b))
+	return hasSuffixTokensFold(c.dirBytes(folderID), suffixLower, isASCIIString(suffixLower))
+}
+
+// FileNameHasSuffixToken reports whether fileID's basename contains any token ending with suffixLower.
+func (c *ShareCatalog) FileNameHasSuffixToken(fileID uint32, suffixLower string) bool {
+	if c == nil || int(fileID) >= len(c.files) || suffixLower == "" {
+		return false
+	}
+	return hasSuffixTokensFold(c.nameBytes(c.files[fileID]), suffixLower, isASCIIString(suffixLower))
+}
+
+func isASCIIString(s string) bool {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func matchSuffixTokenFold(tok []byte, suffixLower string, tokASCII, suffixASCII bool) bool {
+	if tokASCII && suffixASCII {
+		if len(tok) < len(suffixLower) {
+			return false
+		}
+		tail := tok[len(tok)-len(suffixLower):]
+		for i := range len(suffixLower) {
+			cb := tail[i]
+			if cb >= 'A' && cb <= 'Z' {
+				cb += 'a' - 'A'
+			}
+			if cb != suffixLower[i] {
+				return false
+			}
+		}
+		return true
+	}
+	var stack [128]byte
+	lower, _ := appendLowerInto(stack[:0], tok)
+	return bytes.HasSuffix(lower, stringBytesRO(suffixLower))
+}
+
+func hasSuffixTokensFold(b []byte, suffixLower string, suffixASCII bool) bool {
+	if suffixASCII && len(b) < len(suffixLower) {
+		return false
+	}
 	start := -1
-	for i, r := range s {
+	tokASCII := true
+	for i := 0; i < len(b); {
+		c := b[i]
+		if c < utf8.RuneSelf {
+			if isASCIISeparator(c) {
+				if start >= 0 && matchSuffixTokenFold(b[start:i], suffixLower, tokASCII, suffixASCII) {
+					return true
+				}
+				start = -1
+				tokASCII = true
+			} else if start < 0 {
+				start = i
+				tokASCII = true
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(b[i:])
 		if IsSeparator(r) {
-			if start >= 0 && len(s[start:i]) >= len(suffixLower) && strings.HasSuffix(s[start:i], suffixLower) {
+			if start >= 0 && matchSuffixTokenFold(b[start:i], suffixLower, tokASCII, suffixASCII) {
 				return true
 			}
 			start = -1
-			continue
+			tokASCII = true
+		} else {
+			if start < 0 {
+				start = i
+			}
+			tokASCII = false
 		}
-		if start < 0 {
-			start = i
-		}
+		i += size
 	}
-	return start >= 0 && len(s[start:]) >= len(suffixLower) && strings.HasSuffix(s[start:], suffixLower)
+	return start >= 0 && matchSuffixTokenFold(b[start:], suffixLower, tokASCII, suffixASCII)
 }
 
 // ContainsAnyPhraseFold reports whether fileID's virtual path contains any phrase in phrasesLower.
 func (c *ShareCatalog) ContainsAnyPhraseFold(fileID uint32, phrasesLower []string) bool {
+	var stack [256]byte
+	scratch := stack[:0]
+	return c.ContainsAnyPhraseFoldScratch(fileID, phrasesLower, &scratch)
+}
+
+// ContainsAnyPhraseFoldScratch reports whether fileID's virtual path contains any phrase
+// in phrasesLower while reusing scratch across calls.
+func (c *ShareCatalog) ContainsAnyPhraseFoldScratch(fileID uint32, phrasesLower []string, scratch *[]byte) bool {
+	if c == nil || int(fileID) >= len(c.files) || len(phrasesLower) == 0 {
+		return false
+	}
+	rec := c.files[fileID]
+	return containsAnyPhraseJoinedScratch(c.dirBytes(rec.folderID), '\\', c.nameBytes(rec), phrasesLower, scratch)
+}
+
+// FolderContainsAnyPhraseFold reports whether folderID's directory path contains any phrase in phrasesLower.
+func (c *ShareCatalog) FolderContainsAnyPhraseFold(folderID uint32, phrasesLower []string, scratch *[]byte) bool {
+	if c == nil || int(folderID) >= len(c.folders) || len(phrasesLower) == 0 {
+		return false
+	}
+	dir := c.dirBytes(folderID)
+	if !hasNonASCII(dir) {
+		for _, phrase := range phrasesLower {
+			if isASCIIString(phrase) && containsFoldBytesASCII(dir, phrase) {
+				return true
+			}
+		}
+	}
+	folded, _ := appendLowerInto((*scratch)[:0], dir)
+	*scratch = folded
+	for _, phrase := range phrasesLower {
+		if bytes.Contains(folded, stringBytesRO(phrase)) {
+			return true
+		}
+	}
+	return false
+}
+
+// FileTailContainsAnyPhraseFold checks whether fileID's basename (including any boundary overlap
+// up to maxPhraseLen before '\') contains any phrase in phrasesLower.
+func (c *ShareCatalog) FileTailContainsAnyPhraseFold(fileID uint32, maxPhraseLen int, phrasesLower []string, scratch *[]byte) bool {
 	if c == nil || int(fileID) >= len(c.files) || len(phrasesLower) == 0 {
 		return false
 	}
 	rec := c.files[fileID]
 	dir := c.dirBytes(rec.folderID)
 	name := c.nameBytes(rec)
+	keepDir := maxPhraseLen * 3
+	if keepDir < len(dir) {
+		start := len(dir) - keepDir
+		for start > 0 && !utf8.RuneStart(dir[start]) {
+			start--
+		}
+		dir = dir[start:]
+	}
+	return containsAnyPhraseJoinedScratch(dir, '\\', name, phrasesLower, scratch)
+}
+
+func containsAnyPhraseJoinedScratch(a []byte, sep byte, b []byte, phrasesLower []string, scratch *[]byte) bool {
+	if !hasNonASCII(a) && !hasNonASCII(b) {
+		allASCII := true
+		for _, phrase := range phrasesLower {
+			if !isASCIIString(phrase) {
+				allASCII = false
+				break
+			}
+		}
+		if allASCII {
+			for _, phrase := range phrasesLower {
+				if containsFoldJoinedASCII(a, sep, b, phrase) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	buf := *scratch
+	if needCap := len(a) + 1 + len(b) + 16; cap(buf) < needCap {
+		buf = make([]byte, 0, needCap)
+	}
+	full, _ := appendLowerInto(buf[:0], a)
+	full = append(full, sep)
+	full, _ = appendLowerInto(full, b)
+	*scratch = full
 	for _, phrase := range phrasesLower {
-		if containsFoldJoined(dir, '\\', name, phrase) {
+		if bytes.Contains(full, stringBytesRO(phrase)) {
 			return true
 		}
 	}
@@ -558,28 +841,87 @@ func (c *ShareCatalog) HasBuddyShares() bool {
 	return c != nil && (c.numBuddyFolders > 0 || c.numBuddyFiles > 0)
 }
 
+// SortedBrowseFolderIDs returns sorted public and private folder indices visible to tier
+// without allocating FileEntry or FolderFiles slices.
+func (c *ShareCatalog) SortedBrowseFolderIDs(tier PermTier, revealBuddy bool) (pubIDs, privIDs []uint32) {
+	if c == nil || tier == PermBanned || len(c.folders) == 0 {
+		return nil, nil
+	}
+	pubIDs = make([]uint32, 0, c.numPublicFolders)
+	if revealBuddy || tier == PermBuddy {
+		privIDs = make([]uint32, 0, c.numBuddyFolders)
+	}
+	for i, f := range c.folders {
+		fid := uint32(i)
+		if f.tier == PermBuddy {
+			if tier == PermBuddy {
+				pubIDs = append(pubIDs, fid)
+			} else if revealBuddy {
+				privIDs = append(privIDs, fid)
+			}
+			continue
+		}
+		pubIDs = append(pubIDs, fid)
+	}
+	cmpDir := func(a, b uint32) int {
+		return bytes.Compare(c.dirBytes(a), c.dirBytes(b))
+	}
+	slices.SortFunc(pubIDs, cmpDir)
+	slices.SortFunc(privIDs, cmpDir)
+	return pubIDs, privIDs
+}
+
+// FolderPathBytes returns the raw UTF-8 virtual path bytes for folderID.
+func (c *ShareCatalog) FolderPathBytes(folderID uint32) []byte {
+	if c == nil || int(folderID) >= len(c.folders) {
+		return nil
+	}
+	return c.dirBytes(folderID)
+}
+
+// FolderFileCount returns the number of direct files in folderID.
+func (c *ShareCatalog) FolderFileCount(folderID uint32) uint32 {
+	if c == nil || int(folderID) >= len(c.folders) {
+		return 0
+	}
+	return c.folders[folderID].count
+}
+
+// ForEachFolderFile invokes fn for every file in folderID without string/slice allocations.
+func (c *ShareCatalog) ForEachFolderFile(folderID uint32, fn func(name []byte, size uint64, duration, bitrate, sampleRate uint32, bitDepth, flags uint8) error) error {
+	if c == nil || int(folderID) >= len(c.folders) {
+		return nil
+	}
+	f := c.folders[folderID]
+	for i := range f.count {
+		rec := c.files[f.start+i]
+		if err := fn(c.nameBytes(rec), rec.size, rec.duration, rec.bitrate, rec.sampleRate, rec.bitDepth, rec.flags); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // BrowseFolders returns sorted public and private (buddy-only) folder views visible to tier.
 // Each FolderFiles.Files entry retains its full VirtPath; callers formatting wire responses
 // use VirtBase when a relative filename is expected.
 func (c *ShareCatalog) BrowseFolders(tier PermTier, revealBuddy bool) (publicFolders, privateFolders []FolderFiles) {
-	if c == nil || tier == PermBanned {
+	pubIDs, privIDs := c.SortedBrowseFolderIDs(tier, revealBuddy)
+	if len(pubIDs) == 0 && len(privIDs) == 0 {
 		return nil, nil
 	}
-
-	paths := slices.Collect(maps.Keys(c.folderByPath))
-	slices.Sort(paths)
-
-	for _, p := range paths {
-		fid := c.folderByPath[p]
-		f := c.folders[fid]
-		if f.tier == PermBuddy && tier != PermBuddy && !revealBuddy {
-			continue
+	if len(pubIDs) > 0 {
+		publicFolders = make([]FolderFiles, len(pubIDs))
+		for i, fid := range pubIDs {
+			f := c.folders[fid]
+			publicFolders[i] = FolderFiles{Path: string(c.dirBytes(fid)), Files: c.materializeFolderEntries(f)}
 		}
-		ff := FolderFiles{Path: p, Files: c.materializeFolderEntries(f)}
-		if f.tier == PermBuddy && tier != PermBuddy {
-			privateFolders = append(privateFolders, ff)
-		} else {
-			publicFolders = append(publicFolders, ff)
+	}
+	if len(privIDs) > 0 {
+		privateFolders = make([]FolderFiles, len(privIDs))
+		for i, fid := range privIDs {
+			f := c.folders[fid]
+			privateFolders[i] = FolderFiles{Path: string(c.dirBytes(fid)), Files: c.materializeFolderEntries(f)}
 		}
 	}
 	return publicFolders, privateFolders
@@ -648,29 +990,52 @@ func equalFoldBytes(b []byte, s string) bool {
 	return true
 }
 
-func containsFoldJoined(a []byte, sep byte, b []byte, needleLower string) bool {
-	if needleLower == "" {
-		return true
-	}
-	totalLen := len(a) + 1 + len(b)
-	if totalLen < len(needleLower) {
-		return false
-	}
-	for i := range len(needleLower) {
-		if needleLower[i] >= utf8.RuneSelf {
-			return strings.Contains(strings.ToLower(string(a)+string(sep)+string(b)), needleLower)
-		}
-	}
-	for _, c := range a {
-		if c >= utf8.RuneSelf {
-			return strings.Contains(strings.ToLower(string(a)+string(sep)+string(b)), needleLower)
-		}
-	}
+func hasNonASCII(b []byte) bool {
 	for _, c := range b {
 		if c >= utf8.RuneSelf {
-			return strings.Contains(strings.ToLower(string(a)+string(sep)+string(b)), needleLower)
+			return true
 		}
 	}
+	return false
+}
+
+func containsFoldBytesASCII(b []byte, needleLower string) bool {
+	if !isASCIIString(needleLower) || hasNonASCII(b) {
+		return false
+	}
+	if len(b) < len(needleLower) {
+		return false
+	}
+	first := needleLower[0]
+	limit := len(b) - len(needleLower)
+	for i := 0; i <= limit; i++ {
+		c := b[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		match := true
+		for j := 1; j < len(needleLower); j++ {
+			cj := b[i+j]
+			if cj >= 'A' && cj <= 'Z' {
+				cj += 'a' - 'A'
+			}
+			if cj != needleLower[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func containsFoldJoinedASCII(a []byte, sep byte, b []byte, needleLower string) bool {
+	totalLen := len(a) + 1 + len(b)
 	byteAt := func(idx int) byte {
 		if idx < len(a) {
 			return a[idx]

@@ -50,13 +50,12 @@ func (a metaCacheAdapter) PutMetadataBatch(ctx context.Context, items []shares.C
 }
 
 func (a metaCacheAdapter) LoadAllMetadata(ctx context.Context) (map[string]shares.CachedMetadata, error) {
-	all, err := a.db.LoadAllMetadata(ctx)
-	if err != nil {
+	out := make(map[string]shares.CachedMetadata)
+	if err := a.db.ForEachMetadata(ctx, func(rec store.MetadataRecord) error {
+		out[rec.RealPath] = toCachedMeta(rec)
+		return nil
+	}); err != nil {
 		return nil, err
-	}
-	out := make(map[string]shares.CachedMetadata, len(all))
-	for k, rec := range all {
-		out[k] = toCachedMeta(rec)
 	}
 	return out, nil
 }

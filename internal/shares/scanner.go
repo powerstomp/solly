@@ -2,6 +2,7 @@ package shares
 
 import (
 	"context"
+	"hash/fnv"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -141,15 +142,22 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 	}
 	var pendingParse []pendingMeta
 	var dirtyCache []CachedMetadata
-	tokBuf := make([]string, 0, 32)
 
 	seenNames := make(map[string]struct{})
-	visitedDirs := make(map[string]struct{})
-	seenFiles := make(map[string]struct{})
+	priorDirs := make(map[string]struct{})
+	var priorFiles map[string]struct{}
 
 	orderedRoots := orderRoots(opts.Roots)
+	if len(orderedRoots) > 1 {
+		priorFiles = make(map[string]struct{})
+	}
 
-	for _, root := range orderedRoots {
+	walkWorkers := min(max(1, runtime.GOMAXPROCS(0)), 8)
+
+	for rootIdx, root := range orderedRoots {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if root.Tier == PermBanned || root.RealPath == "" {
 			continue
 		}
@@ -158,7 +166,7 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 		if err != nil || !info.IsDir() {
 			continue
 		}
-		if _, dupDir := visitedDirs[cleanReal]; dupDir {
+		if _, dupDir := priorDirs[cleanReal]; dupDir {
 			continue
 		}
 
@@ -180,147 +188,58 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 		}
 		cat.Roots = append(cat.Roots, normalizedRoot)
 
-		type dirWork struct {
-			realPath string
-			virtPath string
+		trackVisited := rootIdx+1 < len(orderedRoots)
+		scannedFolders, visitedDirs, err := walkRootParallel(
+			ctx,
+			cleanReal,
+			vName,
+			opts.IncludeHidden,
+			fileRe,
+			folderRe,
+			priorDirs,
+			priorFiles,
+			walkWorkers,
+		)
+		if err != nil {
+			return nil, err
 		}
-		stack := []dirWork{{realPath: cleanReal, virtPath: vName}}
-
-		for len(stack) > 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+		if trackVisited {
+			for d := range visitedDirs {
+				priorDirs[d] = struct{}{}
 			}
-			cur := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
+		}
 
-			if _, seen := visitedDirs[cur.realPath]; seen {
+		for _, sf := range scannedFolders {
+			if _, seen := cat.folderByPath[sf.virtPath]; seen {
 				continue
 			}
-			visitedDirs[cur.realPath] = struct{}{}
-
-			if _, seen := cat.folderByPath[cur.virtPath]; seen {
-				continue
-			}
-
-			entries, err := os.ReadDir(cur.realPath)
-			if err != nil {
-				continue
-			}
-
-			type pendingFile struct {
-				realPath    string
-				escapedName string
-				virtPath    string
-				info        fs.FileInfo
-			}
-			var subdirs []dirWork
-			var files []pendingFile
-
-			for _, de := range entries {
-				name := de.Name()
-				if name == "" {
-					continue
-				}
-				typ := de.Type()
-
-				// Skip symlinks to match filepath.WalkDir safety and prevent cycles.
-				if typ&fs.ModeSymlink != 0 {
-					continue
-				}
-
-				escapedName := name
-				if strings.IndexByte(name, '\\') >= 0 {
-					escapedName = strings.ReplaceAll(name, `\`, BackslashSentinel)
-				}
-				virtChild := cur.virtPath + `\` + escapedName
-
-				if typ.IsDir() {
-					if folderRe != nil && folderRe.MatchString(`\`+virtChild+`\`) {
-						continue
-					}
-					if !opts.IncludeHidden && isHiddenDirEntry(de) {
-						continue
-					}
-					subdirs = append(subdirs, dirWork{realPath: filepath.Join(cur.realPath, name), virtPath: virtChild})
-					continue
-				}
-				if typ != 0 && !typ.IsRegular() {
-					continue
-				}
-				if typ.IsRegular() && fileRe != nil && fileRe.MatchString(`\`+virtChild) {
-					continue
-				}
-
-				entryInfo, err := de.Info()
-				if err != nil {
-					continue
-				}
-				if !opts.IncludeHidden && isHiddenEntry(entryInfo) {
-					continue
-				}
-				if typ == 0 && entryInfo.IsDir() {
-					if folderRe != nil && folderRe.MatchString(`\`+virtChild+`\`) {
-						continue
-					}
-					subdirs = append(subdirs, dirWork{realPath: filepath.Join(cur.realPath, name), virtPath: virtChild})
-					continue
-				}
-				if !entryInfo.Mode().IsRegular() {
-					continue
-				}
-				if typ == 0 && fileRe != nil && fileRe.MatchString(`\`+virtChild) {
-					continue
-				}
-
-				fullPath := filepath.Join(cur.realPath, name)
-				if _, dup := seenFiles[fullPath]; dup {
-					continue
-				}
-				seenFiles[fullPath] = struct{}{}
-				files = append(files, pendingFile{
-					realPath:    fullPath,
-					escapedName: escapedName,
-					virtPath:    virtChild,
-					info:        entryInfo,
-				})
-			}
-
-			// Push subdirs in reverse order so stack pops alphabetically.
-			slices.SortFunc(subdirs, func(a, b dirWork) int {
-				return strings.Compare(b.virtPath, a.virtPath)
-			})
-			stack = append(stack, subdirs...)
-
-			slices.SortFunc(files, func(a, b pendingFile) int {
-				return strings.Compare(a.escapedName, b.escapedName)
-			})
 
 			startID := uint32(len(cat.files))
-			folderID := cat.addFolder(cur.virtPath, normalizedRoot.Tier, startID, uint32(len(files)))
-			dirTokens := AppendTokens(nil, strings.ToLower(cur.virtPath))
+			folderID := cat.addFolder(sf.virtPath, normalizedRoot.Tier, startID, uint32(len(sf.files)))
 
-			for _, pf := range files {
+			for _, pf := range sf.files {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				size := uint64(max(0, pf.info.Size()))
-				mtimeNs := pf.info.ModTime().UnixNano()
+				if trackVisited {
+					priorFiles[pf.realPath] = struct{}{}
+				}
 
-				meta, hit := s.lookupCache(ctx, preloaded, pf.realPath, mtimeNs, size)
+				meta, hit := s.lookupCache(ctx, preloaded, pf.realPath, pf.mtimeNs, pf.size)
 				fileID := uint32(len(cat.files))
 				if !hit {
-					if s.parser != nil && size > 0 {
+					if s.parser != nil && pf.size > 0 {
 						pendingParse = append(pendingParse, pendingMeta{
 							fileID:   fileID,
 							realPath: pf.realPath,
-							mtimeNs:  mtimeNs,
-							size:     size,
+							mtimeNs:  pf.mtimeNs,
+							size:     pf.size,
 						})
 					} else if s.cache != nil {
 						dirtyCache = append(dirtyCache, CachedMetadata{
 							RealPath: pf.realPath,
-							MtimeNs:  mtimeNs,
-							Size:     size,
+							MtimeNs:  pf.mtimeNs,
+							Size:     pf.size,
 						})
 					}
 				}
@@ -331,7 +250,7 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 				nameOff := uint32(len(cat.nameArena))
 				cat.nameArena = append(cat.nameArena, base...)
 				cat.files = append(cat.files, fileRecord{
-					size:       size,
+					size:       pf.size,
 					folderID:   folderID,
 					nameOff:    nameOff,
 					duration:   meta.Duration,
@@ -341,36 +260,17 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 					bitDepth:   meta.BitDepth,
 					flags:      meta.Flags,
 				})
-
-				if normalizedRoot.Tier == PermBuddy {
-					if cat.BuddyMask == nil {
-						cat.BuddyMask = roaring.New()
-					}
-					cat.BuddyMask.Add(fileID)
-				}
-
-				for _, tok := range dirTokens {
-					bm := cat.Postings[tok]
-					if bm == nil {
-						bm = roaring.New()
-						cat.Postings[strings.Clone(tok)] = bm
-					}
-					bm.Add(fileID)
-				}
-				tokBuf = AppendTokens(tokBuf[:0], strings.ToLower(base))
-				for _, tok := range tokBuf {
-					bm := cat.Postings[tok]
-					if bm == nil {
-						bm = roaring.New()
-						cat.Postings[strings.Clone(tok)] = bm
-					}
-					bm.Add(fileID)
-				}
 			}
 
 			count := uint32(len(cat.files)) - startID
 			cat.folders[folderID].count = count
 			if normalizedRoot.Tier == PermBuddy {
+				if count > 0 {
+					if cat.BuddyMask == nil {
+						cat.BuddyMask = roaring.New()
+					}
+					cat.BuddyMask.AddRange(uint64(startID), uint64(startID+count))
+				}
 				cat.numBuddyFolders++
 				cat.numBuddyFiles += count
 			} else {
@@ -379,6 +279,9 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 			}
 		}
 	}
+
+	// Clear preloaded metadata entries before building bitmaps to lower peak heap.
+	clear(preloaded)
 
 	if len(pendingParse) > 0 && s.parser != nil {
 		parsedMetas := make([]AudioMeta, len(pendingParse))
@@ -436,9 +339,10 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 		}
 	}
 
-	for _, bm := range cat.Postings {
-		bm.RunOptimize()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	cat.buildPostingsParallel()
 	if cat.BuddyMask != nil {
 		cat.BuddyMask.RunOptimize()
 	}
@@ -455,6 +359,280 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 	cat.nameArena = slices.Clip(cat.nameArena)
 
 	return cat, nil
+}
+
+type scannedFile struct {
+	realPath    string
+	escapedName string
+	mtimeNs     int64
+	size        uint64
+}
+
+type scannedFolder struct {
+	virtPath string
+	files    []scannedFile
+}
+
+type dirWork struct {
+	realPath string
+	virtPath string
+}
+
+type walkQueue struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	items  []dirWork
+	active int
+	closed bool
+}
+
+func newWalkQueue(initial dirWork) *walkQueue {
+	q := &walkQueue{items: []dirWork{initial}}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+func (q *walkQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.cond.Broadcast()
+	q.mu.Unlock()
+}
+
+func (q *walkQueue) pop(ctx context.Context) (dirWork, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for len(q.items) == 0 && !q.closed {
+		if ctx.Err() != nil {
+			q.closed = true
+			q.cond.Broadcast()
+			return dirWork{}, false
+		}
+		q.cond.Wait()
+	}
+	if len(q.items) == 0 || ctx.Err() != nil {
+		return dirWork{}, false
+	}
+	n := len(q.items) - 1
+	item := q.items[n]
+	q.items = q.items[:n]
+	q.active++
+	return item, true
+}
+
+func (q *walkQueue) completeAndPush(subdirs []dirWork) {
+	q.mu.Lock()
+	for _, sub := range slices.Backward(subdirs) {
+		q.items = append(q.items, sub)
+	}
+	q.active--
+	if len(q.items) == 0 && q.active == 0 {
+		q.closed = true
+		q.cond.Broadcast()
+	} else if len(subdirs) > 0 {
+		q.cond.Broadcast()
+	}
+	q.mu.Unlock()
+}
+
+type shardedDirSet struct {
+	shards [16]struct {
+		mu sync.Mutex
+		m  map[string]struct{}
+	}
+}
+
+func newShardedDirSet() *shardedDirSet {
+	s := &shardedDirSet{}
+	for i := range s.shards {
+		s.shards[i].m = make(map[string]struct{})
+	}
+	return s
+}
+
+func (s *shardedDirSet) markVisited(path string) bool {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(path))
+	sh := &s.shards[h.Sum32()&15]
+	sh.mu.Lock()
+	_, dup := sh.m[path]
+	if !dup {
+		sh.m[path] = struct{}{}
+	}
+	sh.mu.Unlock()
+	return !dup
+}
+
+func walkRootParallel(
+	ctx context.Context,
+	rootReal, rootVirt string,
+	includeHidden bool,
+	fileRe, folderRe *regexp.Regexp,
+	priorDirs, priorFiles map[string]struct{},
+	workers int,
+) ([]scannedFolder, map[string]struct{}, error) {
+	if workers < 1 {
+		workers = 1
+	}
+	q := newWalkQueue(dirWork{realPath: rootReal, virtPath: rootVirt})
+	stopCancel := context.AfterFunc(ctx, q.close)
+	defer stopCancel()
+
+	visited := newShardedDirSet()
+	workerOut := make([][]scannedFolder, workers)
+	var wg sync.WaitGroup
+
+	for w := range workers {
+		wg.Go(func() {
+			var local []scannedFolder
+			for {
+				cur, ok := q.pop(ctx)
+				if !ok {
+					break
+				}
+				var subdirs []dirWork
+				if _, seenPrior := priorDirs[cur.realPath]; !seenPrior && visited.markVisited(cur.realPath) {
+					sf, subs := scanSingleDir(cur, includeHidden, fileRe, folderRe, priorDirs, priorFiles)
+					subdirs = subs
+					local = append(local, sf)
+				}
+				q.completeAndPush(subdirs)
+			}
+			workerOut[w] = local
+		})
+	}
+	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	total := 0
+	for _, s := range workerOut {
+		total += len(s)
+	}
+	all := make([]scannedFolder, 0, total)
+	for _, s := range workerOut {
+		all = append(all, s...)
+	}
+	slices.SortFunc(all, func(a, b scannedFolder) int {
+		return strings.Compare(a.virtPath, b.virtPath)
+	})
+
+	visitedOut := make(map[string]struct{}, total)
+	for i := range visited.shards {
+		for k := range visited.shards[i].m {
+			visitedOut[k] = struct{}{}
+		}
+	}
+	return all, visitedOut, nil
+}
+
+func scanSingleDir(
+	cur dirWork,
+	includeHidden bool,
+	fileRe, folderRe *regexp.Regexp,
+	priorDirs, priorFiles map[string]struct{},
+) (scannedFolder, []dirWork) {
+	sf := scannedFolder{virtPath: cur.virtPath}
+	entries, err := os.ReadDir(cur.realPath)
+	if err != nil {
+		return sf, nil
+	}
+
+	var subdirs []dirWork
+	var files []scannedFile
+
+	for _, de := range entries {
+		name := de.Name()
+		if name == "" {
+			continue
+		}
+		typ := de.Type()
+
+		// Skip symlinks to match filepath.WalkDir safety and prevent cycles.
+		if typ&fs.ModeSymlink != 0 {
+			continue
+		}
+
+		escapedName := name
+		if strings.IndexByte(name, '\\') >= 0 {
+			escapedName = strings.ReplaceAll(name, `\`, BackslashSentinel)
+		}
+		virtChild := cur.virtPath + `\` + escapedName
+
+		if typ.IsDir() {
+			if folderRe != nil && folderRe.MatchString(`\`+virtChild+`\`) {
+				continue
+			}
+			if !includeHidden && isHiddenDirEntry(de) {
+				continue
+			}
+			childReal := filepath.Join(cur.realPath, name)
+			if _, seen := priorDirs[childReal]; seen {
+				continue
+			}
+			subdirs = append(subdirs, dirWork{realPath: childReal, virtPath: virtChild})
+			continue
+		}
+		if typ != 0 && !typ.IsRegular() {
+			continue
+		}
+		if typ.IsRegular() && fileRe != nil && fileRe.MatchString(`\`+virtChild) {
+			continue
+		}
+
+		entryInfo, err := de.Info()
+		if err != nil {
+			continue
+		}
+		if !includeHidden && isHiddenEntry(entryInfo) {
+			continue
+		}
+		if typ == 0 && entryInfo.IsDir() {
+			if folderRe != nil && folderRe.MatchString(`\`+virtChild+`\`) {
+				continue
+			}
+			childReal := filepath.Join(cur.realPath, name)
+			if _, seen := priorDirs[childReal]; seen {
+				continue
+			}
+			subdirs = append(subdirs, dirWork{realPath: childReal, virtPath: virtChild})
+			continue
+		}
+		if !entryInfo.Mode().IsRegular() {
+			continue
+		}
+		if typ == 0 && fileRe != nil && fileRe.MatchString(`\`+virtChild) {
+			continue
+		}
+
+		fullPath := filepath.Join(cur.realPath, name)
+		if len(priorFiles) > 0 {
+			if _, dup := priorFiles[fullPath]; dup {
+				continue
+			}
+		}
+		files = append(files, scannedFile{
+			realPath:    fullPath,
+			escapedName: escapedName,
+			mtimeNs:     entryInfo.ModTime().UnixNano(),
+			size:        uint64(max(0, entryInfo.Size())),
+		})
+	}
+
+	if len(files) > 1 {
+		slices.SortFunc(files, func(a, b scannedFile) int {
+			return strings.Compare(a.escapedName, b.escapedName)
+		})
+	}
+	if len(subdirs) > 1 {
+		slices.SortFunc(subdirs, func(a, b dirWork) int {
+			return strings.Compare(a.virtPath, b.virtPath)
+		})
+	}
+	sf.files = files
+	return sf, subdirs
 }
 
 func (s *Scanner) lookupCache(ctx context.Context, preloaded map[string]CachedMetadata, realPath string, mtimeNs int64, size uint64) (AudioMeta, bool) {

@@ -470,15 +470,31 @@ func (d *DB) GetMetadataBatch(ctx context.Context, realPaths []string) (map[stri
 
 // LoadAllMetadata loads all cached file metadata records keyed by real_path.
 func (d *DB) LoadAllMetadata(ctx context.Context) (map[string]MetadataRecord, error) {
-	const q = `SELECT real_path, mtime_ns, size, duration, bitrate, sample_rate, bit_depth, flags FROM file_metadata_cache`
 	out := make(map[string]MetadataRecord)
-	if err := d.scanMetadataRows(ctx, q, nil, out); err != nil {
+	if err := d.ForEachMetadata(ctx, func(rec MetadataRecord) error {
+		out[rec.RealPath] = rec
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
+// ForEachMetadata streams all cached file metadata records to fn without forcing
+// callers to materialize an intermediate map.
+func (d *DB) ForEachMetadata(ctx context.Context, fn func(MetadataRecord) error) error {
+	const q = `SELECT real_path, mtime_ns, size, duration, bitrate, sample_rate, bit_depth, flags FROM file_metadata_cache`
+	return d.scanMetadataQuery(ctx, q, nil, fn)
+}
+
 func (d *DB) scanMetadataRows(ctx context.Context, query string, args []any, dst map[string]MetadataRecord) error {
+	return d.scanMetadataQuery(ctx, query, args, func(rec MetadataRecord) error {
+		dst[rec.RealPath] = rec
+		return nil
+	})
+}
+
+func (d *DB) scanMetadataQuery(ctx context.Context, query string, args []any, fn func(MetadataRecord) error) error {
 	rows, err := d.reader.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
@@ -499,7 +515,9 @@ func (d *DB) scanMetadataRows(ctx context.Context, query string, args []any, dst
 		); err != nil {
 			return err
 		}
-		dst[rec.RealPath] = rec
+		if err := fn(rec); err != nil {
+			return err
+		}
 	}
 	return rows.Err()
 }

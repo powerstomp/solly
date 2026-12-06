@@ -10,7 +10,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -94,9 +93,7 @@ type daemon struct {
 	netMgr         *slsk.NetManager
 	netErr         string
 
-	excludedMu      sync.Mutex
-	excludedPhrases []string
-	excludedIndex   atomic.Pointer[search.ExcludedIndex]
+	excludedPhrases atomic.Pointer[[]string]
 
 	roomsMu        sync.RWMutex
 	joinedRooms    map[string]struct{}
@@ -325,6 +322,39 @@ func (d *daemon) getBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) *bro
 	return d.rebuildBrowseCache(cat, revealBuddy)
 }
 
+func packCatalogBrowseZlib(cat *shares.ShareCatalog, tier shares.PermTier, revealBuddy bool) ([]byte, error) {
+	pubIDs, privIDs := cat.SortedBrowseFolderIDs(tier, revealBuddy)
+	enc := slsk.NewBrowseZlibEncoder()
+
+	writeSection := func(ids []uint32) error {
+		if err := enc.WriteSectionCount(uint32(len(ids))); err != nil {
+			return err
+		}
+		for _, fid := range ids {
+			if err := enc.BeginFolder(cat.FolderPathBytes(fid), cat.FolderFileCount(fid)); err != nil {
+				return err
+			}
+			if err := cat.ForEachFolderFile(fid, func(name []byte, size uint64, duration, bitrate, sampleRate uint32, bitDepth, flags uint8) error {
+				return enc.WriteFile(name, size, catalogFileAttrs(duration, bitrate, sampleRate, bitDepth, flags))
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if err := writeSection(pubIDs); err != nil {
+		return nil, err
+	}
+	if err := enc.WriteUnknown(0); err != nil {
+		return nil, err
+	}
+	if err := writeSection(privIDs); err != nil {
+		return nil, err
+	}
+	return enc.Finish()
+}
+
 func (d *daemon) rebuildBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) *browseCache {
 	if cat == nil {
 		d.browseCache.Store(nil)
@@ -335,12 +365,10 @@ func (d *daemon) rebuildBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) 
 	if bc := d.browseCache.Load(); bc != nil && bc.cat == cat && bc.revealBuddy == revealBuddy {
 		return bc
 	}
+	// Release any previous compressed browse blobs so GC can reclaim them before streaming the new one.
+	d.browseCache.Store(nil)
 
-	pub, priv := cat.BrowseFolders(shares.PermPublic, revealBuddy)
-	pubZlib, err := (&slsk.SharedFileListResponse{
-		PublicFolders:  folderFilesToShareFolders(pub),
-		PrivateFolders: folderFilesToShareFolders(priv),
-	}).Pack()
+	pubZlib, err := packCatalogBrowseZlib(cat, shares.PermPublic, revealBuddy)
 	if err != nil {
 		d.log.Warn("pack public browse response", "err", err)
 		return nil
@@ -348,10 +376,7 @@ func (d *daemon) rebuildBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) 
 
 	var budZlib []byte
 	if cat.HasBuddyShares() {
-		bud, _ := cat.BrowseFolders(shares.PermBuddy, false)
-		budZlib, err = (&slsk.SharedFileListResponse{
-			PublicFolders: folderFilesToShareFolders(bud),
-		}).Pack()
+		budZlib, err = packCatalogBrowseZlib(cat, shares.PermBuddy, false)
 		if err != nil {
 			d.log.Warn("pack buddy browse response", "err", err)
 			budZlib = nil
@@ -397,20 +422,18 @@ func (d *daemon) dispatchAsync(timeout time.Duration, fn func(context.Context)) 
 	})
 }
 
-func (d *daemon) rebuildExcludedIndex(cat *shares.ShareCatalog) {
-	d.excludedMu.Lock()
-	phrases := d.excludedPhrases
-	idx := search.NewExcludedIndex(cat, phrases)
-	d.excludedIndex.Store(idx)
-	d.excludedMu.Unlock()
-}
-
 func (d *daemon) setExcludedPhrases(phrases []string) {
-	d.excludedMu.Lock()
-	d.excludedPhrases = slices.Clone(phrases)
-	idx := search.NewExcludedIndex(d.sharesStore.Current(), d.excludedPhrases)
-	d.excludedIndex.Store(idx)
-	d.excludedMu.Unlock()
+	var norm []string
+	for _, p := range phrases {
+		if lp := strings.ToLower(strings.TrimSpace(p)); lp != "" {
+			norm = append(norm, lp)
+		}
+	}
+	if len(norm) == 0 {
+		d.excludedPhrases.Store(nil)
+		return
+	}
+	d.excludedPhrases.Store(&norm)
 }
 
 func (d *daemon) snapshotConfig() config.Config {
@@ -483,12 +506,16 @@ func (d *daemon) runSearchReplyWorker(ctx context.Context) {
 			cat := d.sharesStore.Current()
 			var res search.EvalResult
 			if cat != nil {
+				var excl []string
+				if ep := d.excludedPhrases.Load(); ep != nil {
+					excl = *ep
+				}
 				res = search.EvaluateInbound(cat, task.query, search.EvalOptions{
 					Tier:              tier,
 					RevealBuddyShares: cfg.revealBuddyShares,
 					MaxResults:        cfg.maxResults,
 					MinSearchChars:    cfg.minSearchChars,
-					ExcludedIndex:     d.excludedIndex.Load(),
+					ExcludedPhrases:   excl,
 				})
 			}
 			if debugEnabled {
@@ -767,7 +794,6 @@ func (d *daemon) finishShareScan(ctx context.Context, force bool) error {
 	numFolders, numFiles := cat.Stats(cfg.RevealBuddyShares)
 	d.log.Info("share scan finished", "files", numFiles, "folders", numFolders, "duration_ms", time.Since(scanStart).Milliseconds())
 	d.rebuildBrowseCache(cat, cfg.RevealBuddyShares)
-	d.rebuildExcludedIndex(cat)
 
 	now := time.Now().UTC()
 	d.sharesMu.Lock()

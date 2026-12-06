@@ -47,36 +47,41 @@ func folderFilesToShareFolders(folders []shares.FolderFiles) []slsk.ShareFolder 
 	return out
 }
 
+func catalogFileAttrs(duration, bitrate, sampleRate uint32, bitDepth, flags uint8) slsk.FileAttributes {
+	var attrs slsk.FileAttributes
+	isLossless := flags&shares.FlagLossless != 0 || bitDepth > 0
+	if isLossless {
+		attrs.Length = duration
+		attrs.SampleRate = sampleRate
+		attrs.BitDepth = uint32(bitDepth)
+		if duration > 0 || sampleRate > 0 || bitDepth > 0 {
+			attrs.Present |= slsk.AttrPresentLength
+		}
+		if sampleRate > 0 {
+			attrs.Present |= slsk.AttrPresentSampleRate
+		}
+		if bitDepth > 0 {
+			attrs.Present |= slsk.AttrPresentBitDepth
+		}
+		return attrs
+	}
+	attrs.Bitrate = bitrate
+	attrs.Length = duration
+	if flags&shares.FlagVBR != 0 {
+		attrs.VBR = 1
+	}
+	if bitrate > 0 {
+		attrs.Present |= slsk.AttrPresentBitrate | slsk.AttrPresentVBR
+	}
+	if duration > 0 || bitrate > 0 {
+		attrs.Present |= slsk.AttrPresentLength
+	}
+	return attrs
+}
+
 func entriesToSharedFilesWithPath(entries []shares.FileEntry, baseOnly bool) []slsk.SharedFile {
 	out := make([]slsk.SharedFile, len(entries))
 	for i, e := range entries {
-		var attrs slsk.FileAttributes
-		if e.IsLossless() || e.BitDepth > 0 {
-			attrs.Length = e.Duration
-			attrs.SampleRate = e.SampleRate
-			attrs.BitDepth = uint32(e.BitDepth)
-			if e.Duration > 0 || e.SampleRate > 0 || e.BitDepth > 0 {
-				attrs.Present |= slsk.AttrPresentLength
-			}
-			if e.SampleRate > 0 {
-				attrs.Present |= slsk.AttrPresentSampleRate
-			}
-			if e.BitDepth > 0 {
-				attrs.Present |= slsk.AttrPresentBitDepth
-			}
-		} else {
-			attrs.Bitrate = e.Bitrate
-			attrs.Length = e.Duration
-			if e.IsVBR() {
-				attrs.VBR = 1
-			}
-			if e.Bitrate > 0 {
-				attrs.Present |= slsk.AttrPresentBitrate | slsk.AttrPresentVBR
-			}
-			if e.Duration > 0 || e.Bitrate > 0 {
-				attrs.Present |= slsk.AttrPresentLength
-			}
-		}
 		wirePath := e.VirtPath
 		if baseOnly {
 			wirePath = shares.VirtBase(e.VirtPath)
@@ -85,7 +90,7 @@ func entriesToSharedFilesWithPath(entries []shares.FileEntry, baseOnly bool) []s
 			Code:  1,
 			Path:  wirePath,
 			Size:  e.Size,
-			Attrs: attrs,
+			Attrs: catalogFileAttrs(e.Duration, e.Bitrate, e.SampleRate, e.BitDepth, e.Flags),
 		}
 	}
 	return out

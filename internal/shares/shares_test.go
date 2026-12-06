@@ -487,3 +487,44 @@ func TestRescanAndSwapConcurrentReadsRaceFree(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+func TestUnicodeAndExcludedFolderHelpers(t *testing.T) {
+	cat := shares.NewCatalogFromEntries([]shares.FileEntry{
+		{VirtPath: `Music\AlbumPromo\02 - Track.flac`, Size: 1000, BitDepth: 16, Flags: shares.FlagLossless},
+		{VirtPath: `Music\Clean\03 - Edge.flac`, Size: 1000, BitDepth: 16, Flags: shares.FlagLossless},
+		{VirtPath: `Music\アニメーション\01 - テーマ.FLAC`, Size: 1000, BitDepth: 16, Flags: shares.FlagLossless},
+	}, nil)
+
+	const (
+		promoID = 0
+		cleanID = 1
+		jpID    = 2
+	)
+	if !cat.HasSuffixToken(jpID, "flac") {
+		t.Fatal("expected Unicode path .FLAC to match flac suffix")
+	}
+	if !cat.HasSuffixToken(jpID, "マ") {
+		t.Fatal("expected Japanese katakana suffix token match")
+	}
+	if cat.HasSuffixToken(jpID, "mp3") {
+		t.Fatal("unexpected mp3 suffix match on flac path")
+	}
+
+	var scratch []byte
+	if !cat.ContainsAnyPhraseFoldScratch(jpID, []string{"anim", "テーマ"}, &scratch) {
+		t.Fatal("expected Japanese phrase match")
+	}
+	if cat.ContainsAnyPhraseFoldScratch(jpID, []string{"promo", "bootleg"}, &scratch) {
+		t.Fatal("unexpected phrase match on Unicode path")
+	}
+	if !cat.FolderContainsAnyPhraseFold(cat.FileFolderID(promoID), []string{"albumpromo"}, &scratch) {
+		t.Fatal("expected folder-level phrase match")
+	}
+	// Straddling dir\name phrase ("clean\03") must match via FileTailContainsAnyPhraseFold even when dir alone doesn't match.
+	if cat.FolderContainsAnyPhraseFold(cat.FileFolderID(cleanID), []string{`clean\03`}, &scratch) {
+		t.Fatal("did not expect dir alone to match straddling phrase")
+	}
+	if !cat.FileTailContainsAnyPhraseFold(cleanID, len(`clean\03`), []string{`clean\03`}, &scratch) {
+		t.Fatal("expected straddling dir\\file tail match")
+	}
+}

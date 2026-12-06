@@ -201,6 +201,16 @@ func (w *Writer) WriteString(s string) {
 	w.buf = append(w.buf, s...)
 }
 
+// WriteValidUTF8Bytes appends a uint32-length-prefixed UTF-8 byte slice without copying
+// on valid UTF-8, sanitizing invalid sequences identically to WriteString.
+func (w *Writer) WriteValidUTF8Bytes(b []byte) {
+	if utf8.Valid(b) {
+		w.WriteBytes(b)
+		return
+	}
+	w.WriteString(strings.ToValidUTF8(string(b), "\uFFFD"))
+}
+
 // WriteLegacyString encodes s as ISO-8859-1 (latin-1) if all runes fit in 0..255,
 // falling back to UTF-8 otherwise (matching nicotine-plus pack_string is_legacy).
 func (w *Writer) WriteLegacyString(s string) {
@@ -537,16 +547,19 @@ type ShareFolder struct {
 // otherwise lossy (Bitrate/Length/VBR) vs lossless (Length/SampleRate/BitDepth)
 // attributes are inferred from non-zero fields, matching nicotine-plus pack_file_info.
 func PackFileInfo(w *Writer, f SharedFile) {
-	code := f.Code
+	PackFileInfoBytes(w, f.Code, []byte(f.Path), f.Size, f.Attrs)
+}
+
+// PackFileInfoBytes encodes a file record in the Soulseek FileInfo wire format without
+// requiring string conversion of path.
+func PackFileInfoBytes(w *Writer, code uint8, path []byte, size uint64, a FileAttributes) {
 	if code == 0 {
 		code = 1
 	}
 	w.WriteUint8(code)
-	w.WriteString(f.Path)
-	w.WriteUint64(f.Size)
+	w.WriteValidUTF8Bytes(path)
+	w.WriteUint64(size)
 	w.WriteUint32(0) // obsolete extension string (empty)
-
-	a := f.Attrs
 	if a.Present != 0 {
 		var count uint32
 		if a.Present&AttrPresentBitrate != 0 {

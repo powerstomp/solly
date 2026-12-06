@@ -156,10 +156,86 @@ func (m *SharedFileListResponse) Pack() ([]byte, error) {
 	return CompressZlib(w.Bytes())
 }
 
+// BrowseZlibEncoder streams a SharedFileListResponse straight into zlib without
+// materializing intermediate folder/file slices or a large uncompressed buffer.
+type BrowseZlibEncoder struct {
+	buf bytes.Buffer
+	zw  *zlib.Writer
+	w   *Writer
+}
+
+// NewBrowseZlibEncoder returns a streaming zlib encoder for SharedFileListResponse payloads.
+func NewBrowseZlibEncoder() *BrowseZlibEncoder {
+	e := &BrowseZlibEncoder{
+		w: NewWriter(16 * 1024),
+	}
+	e.zw = zlib.NewWriter(&e.buf)
+	return e
+}
+
+func (e *BrowseZlibEncoder) flushChunk() error {
+	if e.w.Len() == 0 {
+		return nil
+	}
+	_, err := e.zw.Write(e.w.Bytes())
+	e.w.Reset()
+	return err
+}
+
+// WriteSectionCount writes a folder section count header (public or private folders).
+func (e *BrowseZlibEncoder) WriteSectionCount(count uint32) error {
+	e.w.WriteUint32(count)
+	if e.w.Len() >= 12*1024 {
+		return e.flushChunk()
+	}
+	return nil
+}
+
+// WriteUnknown writes the trailing uint32 unknown header between public and private sections.
+func (e *BrowseZlibEncoder) WriteUnknown(v uint32) error {
+	e.w.WriteUint32(v)
+	if e.w.Len() >= 12*1024 {
+		return e.flushChunk()
+	}
+	return nil
+}
+
+// BeginFolder writes one folder header and its file count.
+func (e *BrowseZlibEncoder) BeginFolder(path []byte, fileCount uint32) error {
+	e.w.WriteValidUTF8Bytes(path)
+	e.w.WriteUint32(fileCount)
+	if e.w.Len() >= 12*1024 {
+		return e.flushChunk()
+	}
+	return nil
+}
+
+// WriteFile writes one file entry in Soulseek FileInfo wire format.
+func (e *BrowseZlibEncoder) WriteFile(name []byte, size uint64, attrs FileAttributes) error {
+	PackFileInfoBytes(e.w, 1, name, size, attrs)
+	if e.w.Len() >= 12*1024 {
+		return e.flushChunk()
+	}
+	return nil
+}
+
+// Finish flushes remaining buffered data, closes the zlib stream, and returns compressed bytes.
+func (e *BrowseZlibEncoder) Finish() ([]byte, error) {
+	if err := e.flushChunk(); err != nil {
+		_ = e.zw.Close()
+		return nil, err
+	}
+	if err := e.zw.Close(); err != nil {
+		return nil, err
+	}
+	return e.buf.Bytes(), nil
+}
+
 // BrowseStreamSink receives folders and files directly while streaming a SharedFileListResponse.
+// Slice arguments are borrowed from internal scratch buffers and must not be retained after return.
 type BrowseStreamSink interface {
-	BeginFolder(path string, isPrivate bool, fileCap int) int
-	AddFile(folderIdx int, name, ext string, size uint64, duration, bitrate, sampleRate uint32, bitDepth uint8, isVBR bool)
+	BeginFolderBytes(path []byte, isPrivate bool, fileCap int) int
+	AddFileBytes(folderIdx int, name []byte, size uint64, duration, bitrate, sampleRate uint32, bitDepth uint8, isVBR bool)
 }
 
 // UnpackSharedFileListResponseInto streams, decompresses, and parses a SharedFileListResponse
@@ -275,10 +351,25 @@ func newZlibStreamReader(r io.Reader, maxDecompressed int64) (*streamReader, fun
 }
 
 type streamReader struct {
-	br       *bufio.Reader
-	lr       *io.LimitedReader
-	max      int64
-	consumed int64
+	br           *bufio.Reader
+	lr           *io.LimitedReader
+	max          int64
+	consumed     int64
+	scratch8     [8]byte
+	strScratch   []byte
+	latinScratch []byte
+}
+
+func (sr *streamReader) readExact(dst []byte) error {
+	for len(dst) > 0 {
+		n, err := sr.br.Read(dst)
+		sr.consumed += int64(n)
+		dst = dst[n:]
+		if err != nil {
+			return sr.mapErr(err)
+		}
+	}
+	return nil
 }
 
 func (sr *streamReader) account(n int64) error {
@@ -336,63 +427,101 @@ func (sr *streamReader) readBool() (bool, error) {
 }
 
 func (sr *streamReader) readUint32() (uint32, error) {
-	var b [4]byte
-	if n, err := io.ReadFull(sr.br, b[:]); err != nil {
-		sr.consumed += int64(n)
-		return 0, sr.mapErr(err)
-	}
-	if err := sr.account(4); err != nil {
+	b := sr.scratch8[:4]
+	if err := sr.readExact(b); err != nil {
 		return 0, err
 	}
-	return binary.LittleEndian.Uint32(b[:]), nil
+	if sr.consumed > sr.max {
+		return 0, ErrDecompressedTooLarge
+	}
+	return binary.LittleEndian.Uint32(b), nil
 }
 
 func (sr *streamReader) readFileSize() (uint64, error) {
-	var b [8]byte
-	if n, err := io.ReadFull(sr.br, b[:]); err != nil {
-		sr.consumed += int64(n)
-		return 0, sr.mapErr(err)
-	}
-	if err := sr.account(8); err != nil {
+	b := sr.scratch8[:8]
+	if err := sr.readExact(b); err != nil {
 		return 0, err
+	}
+	if sr.consumed > sr.max {
+		return 0, ErrDecompressedTooLarge
 	}
 	if b[7] == 0xFF {
 		return uint64(binary.LittleEndian.Uint32(b[:4])), nil
 	}
-	return binary.LittleEndian.Uint64(b[:]), nil
+	return binary.LittleEndian.Uint64(b), nil
 }
 
-func (sr *streamReader) readString() (string, error) {
+func (sr *streamReader) readStringBytes() ([]byte, error) {
 	n, err := sr.readUint32()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if n == 0 {
-		return "", nil
+		return nil, nil
 	}
 	const streamChunk = 32 * 1024
 	total := int(n)
 	if total < 0 {
-		return "", ErrUnexpectedEOF
+		return nil, ErrUnexpectedEOF
 	}
-	buf := make([]byte, 0, min(total, streamChunk))
+	buf := sr.strScratch[:0]
 	for len(buf) < total {
 		step := min(total-len(buf), streamChunk)
 		off := len(buf)
+		if cap(buf) < off+step {
+			growCap := max(off+step, min(total, off*2+step))
+			grown := make([]byte, off, growCap)
+			copy(grown, buf)
+			buf = grown
+		}
 		buf = buf[:off+step]
-		rn, err := io.ReadFull(sr.br, buf[off:])
+		rn, err := sr.br.Read(buf[off:])
 		sr.consumed += int64(rn)
-		if err != nil {
-			return "", sr.mapErr(err)
+		if err != nil && !errors.Is(err, io.EOF) {
+			sr.strScratch = buf[:0]
+			return nil, sr.mapErr(err)
+		}
+		if rn == 0 && len(buf) < total {
+			sr.strScratch = buf[:0]
+			return nil, sr.mapErr(io.EOF)
+		}
+		if rn < step {
+			// Finish remaining bytes in this step if Read returned a partial chunk.
+			if err := sr.readExact(buf[off+rn:]); err != nil {
+				sr.strScratch = buf[:0]
+				return nil, err
+			}
 		}
 		if sr.consumed > sr.max {
-			return "", ErrDecompressedTooLarge
+			sr.strScratch = buf[:0]
+			return nil, ErrDecompressedTooLarge
 		}
 	}
+	sr.strScratch = buf
 	if utf8.Valid(buf) {
-		return string(buf), nil
+		return buf, nil
 	}
-	return decodeLatin1(buf), nil
+	return sr.decodeLatin1Scratch(buf), nil
+}
+
+func (sr *streamReader) decodeLatin1Scratch(b []byte) []byte {
+	dst := sr.latinScratch[:0]
+	if need := len(b) * 2; cap(dst) < need {
+		dst = make([]byte, 0, need)
+	}
+	for _, c := range b {
+		dst = utf8.AppendRune(dst, rune(c))
+	}
+	sr.latinScratch = dst
+	return dst
+}
+
+func (sr *streamReader) readString() (string, error) {
+	b, err := sr.readStringBytes()
+	if err != nil || len(b) == 0 {
+		return "", err
+	}
+	return string(b), nil
 }
 
 func (sr *streamReader) skipString() error {
@@ -450,32 +579,40 @@ func (sr *streamReader) readFileAttributes() (FileAttributes, error) {
 	return attrs, nil
 }
 
-func (sr *streamReader) readOneFile() (SharedFile, error) {
-	code, err := sr.readUint8()
+func (sr *streamReader) readOneFileBytes() (code uint8, name []byte, size uint64, attrs FileAttributes, err error) {
+	code, err = sr.readUint8()
 	if err != nil {
-		return SharedFile{}, err
+		return 0, nil, 0, attrs, err
 	}
 	if code == 0 {
-		return SharedFile{}, ErrInvalidCode
+		return 0, nil, 0, attrs, ErrInvalidCode
 	}
-	path, err := sr.readString()
+	name, err = sr.readStringBytes()
 	if err != nil {
-		return SharedFile{}, err
+		return 0, nil, 0, attrs, err
 	}
-	size, err := sr.readFileSize()
+	size, err = sr.readFileSize()
 	if err != nil {
-		return SharedFile{}, err
+		return 0, nil, 0, attrs, err
 	}
 	if err := sr.skipString(); err != nil {
-		return SharedFile{}, err
+		return 0, nil, 0, attrs, err
 	}
-	attrs, err := sr.readFileAttributes()
+	attrs, err = sr.readFileAttributes()
+	if err != nil {
+		return 0, nil, 0, attrs, err
+	}
+	return code, name, size, attrs, nil
+}
+
+func (sr *streamReader) readOneFile() (SharedFile, error) {
+	code, name, size, attrs, err := sr.readOneFileBytes()
 	if err != nil {
 		return SharedFile{}, err
 	}
 	return SharedFile{
 		Code:  code,
-		Path:  path,
+		Path:  string(name),
 		Size:  size,
 		Attrs: attrs,
 	}, nil
@@ -488,7 +625,7 @@ func (sr *streamReader) streamFoldersToSink(isPrivate bool, sink BrowseStreamSin
 	}
 	var lastReported int64
 	for range count {
-		dir, err := sr.readString()
+		dir, err := sr.readStringBytes()
 		if err != nil {
 			return err
 		}
@@ -496,22 +633,21 @@ func (sr *streamReader) streamFoldersToSink(isPrivate bool, sink BrowseStreamSin
 		if err != nil {
 			return err
 		}
-		folderIdx := sink.BeginFolder(dir, isPrivate, min(int(fileCount), 4096))
+		folderIdx := sink.BeginFolderBytes(dir, isPrivate, min(int(fileCount), 4096))
 		for range fileCount {
-			sf, err := sr.readOneFile()
+			_, name, size, attrs, err := sr.readOneFileBytes()
 			if err != nil {
 				return err
 			}
-			sink.AddFile(
+			sink.AddFileBytes(
 				folderIdx,
-				sf.Path,
-				"",
-				sf.Size,
-				sf.Attrs.Length,
-				sf.Attrs.Bitrate,
-				sf.Attrs.SampleRate,
-				uint8(sf.Attrs.BitDepth),
-				sf.Attrs.VBR != 0,
+				name,
+				size,
+				attrs.Length,
+				attrs.Bitrate,
+				attrs.SampleRate,
+				uint8(attrs.BitDepth),
+				attrs.VBR != 0,
 			)
 			if onProgress != nil && sr.consumed-lastReported >= 1<<20 {
 				lastReported = sr.consumed

@@ -2,9 +2,12 @@ package search
 
 import (
 	"cmp"
+	"math"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/RoaringBitmap/roaring/v2"
@@ -114,14 +117,68 @@ func NewExcludedIndex(cat *shares.ShareCatalog, phrases []string) *ExcludedIndex
 		return nil
 	}
 	var bm *roaring.Bitmap
-	if cat != nil {
-		n := cat.NumFiles()
-		for i := range n {
-			if cat.ContainsAnyPhraseFold(uint32(i), excludedLower) {
-				if bm == nil {
-					bm = roaring.New()
+	if cat != nil && cat.NumFolders() > 0 && cat.NumFiles() > 0 {
+		maxPhraseLen := 0
+		for _, p := range excludedLower {
+			if len(p) > maxPhraseLen {
+				maxPhraseLen = len(p)
+			}
+		}
+		numFolders := cat.NumFolders()
+		workers := min(max(1, runtime.GOMAXPROCS(0)), 8)
+		if cat.NumFiles() < 4096 || numFolders < workers*2 {
+			workers = 1
+		}
+
+		scanRange := func(startF, endF int) *roaring.Bitmap {
+			var local *roaring.Bitmap
+			var scratch []byte
+			for fid := startF; fid < endF; fid++ {
+				startID, endID := cat.FolderRange(uint32(fid))
+				if startID >= endID {
+					continue
 				}
-				bm.Add(uint32(i))
+				if cat.FolderContainsAnyPhraseFold(uint32(fid), excludedLower, &scratch) {
+					if local == nil {
+						local = roaring.New()
+					}
+					local.AddRange(uint64(startID), uint64(endID))
+					continue
+				}
+				for id := startID; id < endID; id++ {
+					if cat.FileTailContainsAnyPhraseFold(id, maxPhraseLen, excludedLower, &scratch) {
+						if local == nil {
+							local = roaring.New()
+						}
+						local.Add(id)
+					}
+				}
+			}
+			return local
+		}
+
+		if workers == 1 {
+			bm = scanRange(0, numFolders)
+		} else {
+			shards := make([]*roaring.Bitmap, workers)
+			var wg sync.WaitGroup
+			for w := range workers {
+				sf := (w * numFolders) / workers
+				ef := ((w + 1) * numFolders) / workers
+				wg.Go(func() {
+					shards[w] = scanRange(sf, ef)
+				})
+			}
+			wg.Wait()
+			for _, sb := range shards {
+				if sb == nil {
+					continue
+				}
+				if bm == nil {
+					bm = sb
+				} else {
+					bm.Or(sb)
+				}
 			}
 		}
 		if bm != nil {
@@ -281,13 +338,20 @@ func filterBitmapBySuffix(cat *shares.ShareCatalog, bm *roaring.Bitmap, suffix s
 	keep := roaring.New()
 	buf := make([]uint32, 256)
 	it := bm.ManyIterator()
+	prevFolder := uint32(math.MaxUint32)
+	prevFolderMatched := false
 	for {
 		n := it.NextMany(buf)
 		if n == 0 {
 			break
 		}
 		for _, id := range buf[:n] {
-			if cat.HasSuffixToken(id, suffix) {
+			fid := cat.FileFolderID(id)
+			if fid != prevFolder {
+				prevFolder = fid
+				prevFolderMatched = cat.FolderHasSuffixToken(fid, suffix)
+			}
+			if prevFolderMatched || cat.FileNameHasSuffixToken(id, suffix) {
 				keep.Add(id)
 			}
 		}
@@ -295,39 +359,92 @@ func filterBitmapBySuffix(cat *shares.ShareCatalog, bm *roaring.Bitmap, suffix s
 	return keep
 }
 
+// floydSampleIndices picks k distinct uniformly random indices from [0, n) sorted ascending.
+func floydSampleIndices(n, k int) []uint32 {
+	picked := make(map[uint32]struct{}, k)
+	out := make([]uint32, 0, k)
+	for i := n - k; i < n; i++ {
+		r := uint32(rand.IntN(i + 1))
+		if _, exists := picked[r]; exists {
+			r = uint32(i)
+		}
+		picked[r] = struct{}{}
+		out = append(out, r)
+	}
+	slices.Sort(out)
+	return out
+}
+
 func collectBitmapEntries(cat *shares.ShareCatalog, bm *roaring.Bitmap, limit int, excludedLower []string) []shares.FileEntry {
 	if bm == nil || bm.IsEmpty() || limit <= 0 {
 		return nil
 	}
 
-	selected := make([]uint32, 0, min(int(bm.GetCardinality()), limit))
-	buf := make([]uint32, 256)
-	it := bm.ManyIterator()
-	seen := 0
 	numFiles := cat.NumFiles()
+	card := bm.GetCardinality()
+	var selected []uint32
+	var scratch []byte
 
-	for {
-		n := it.NextMany(buf)
-		if n == 0 {
-			break
+	// Jump straight to random ranks via Roaring Select() when candidate set is much larger
+	// than limit, avoiding a full bitmap scan + per-element RNG calls.
+	if card > uint64(limit*4) && card <= uint64(math.MaxUint32) {
+		sampleCount := limit
+		if len(excludedLower) > 0 {
+			sampleCount = min(int(card), max(limit*3, limit+32))
 		}
-		for _, id := range buf[:n] {
-			if int(id) >= numFiles {
+		ranks := floydSampleIndices(int(card), sampleCount)
+		selected = make([]uint32, 0, limit)
+		droppedByExcl := 0
+		for _, rank := range ranks {
+			id, err := bm.Select(rank)
+			if err != nil || int(id) >= numFiles {
 				continue
 			}
-			if len(excludedLower) > 0 && cat.ContainsAnyPhraseFold(id, excludedLower) {
+			if len(excludedLower) > 0 && cat.ContainsAnyPhraseFoldScratch(id, excludedLower, &scratch) {
+				droppedByExcl++
 				continue
 			}
-			if len(selected) < limit {
-				selected = append(selected, id)
-			} else {
-				// Reservoir sampling guarantees <= limit uniform random hits without full materialization.
-				j := rand.IntN(seen + 1)
-				if j < limit {
-					selected[j] = id
+			selected = append(selected, id)
+			if len(selected) == limit {
+				break
+			}
+		}
+		// Only fall back to sequential reservoir sampling if excluded filtering trimmed too many hits
+		// and there are still unvisited items in bm.
+		if len(selected) < limit && droppedByExcl > 0 && sampleCount < int(card) {
+			selected = nil
+		}
+	}
+
+	if selected == nil {
+		selected = make([]uint32, 0, min(int(card), limit))
+		buf := make([]uint32, 256)
+		it := bm.ManyIterator()
+		seen := 0
+
+		for {
+			n := it.NextMany(buf)
+			if n == 0 {
+				break
+			}
+			for _, id := range buf[:n] {
+				if int(id) >= numFiles {
+					continue
 				}
+				if len(excludedLower) > 0 && cat.ContainsAnyPhraseFoldScratch(id, excludedLower, &scratch) {
+					continue
+				}
+				if len(selected) < limit {
+					selected = append(selected, id)
+				} else {
+					// Reservoir sampling guarantees <= limit uniform random hits without full materialization.
+					j := rand.IntN(seen + 1)
+					if j < limit {
+						selected[j] = id
+					}
+				}
+				seen++
 			}
-			seen++
 		}
 	}
 

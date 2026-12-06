@@ -671,24 +671,24 @@ type captureBrowseSink struct {
 	folders []sinkFolder
 }
 
-func (c *captureBrowseSink) BeginFolder(path string, isPrivate bool, fileCap int) int {
+func (c *captureBrowseSink) BeginFolderBytes(path []byte, isPrivate bool, fileCap int) int {
 	idx := len(c.folders)
 	c.folders = append(c.folders, sinkFolder{
-		dir:       path,
+		dir:       string(path),
 		isPrivate: isPrivate,
 		files:     make([]SharedFile, 0, fileCap),
 	})
 	return idx
 }
 
-func (c *captureBrowseSink) AddFile(folderIdx int, name, _ string, size uint64, duration, bitrate, sampleRate uint32, bitDepth uint8, isVBR bool) {
+func (c *captureBrowseSink) AddFileBytes(folderIdx int, name []byte, size uint64, duration, bitrate, sampleRate uint32, bitDepth uint8, isVBR bool) {
 	var vbr uint32
 	if isVBR {
 		vbr = 1
 	}
 	c.folders[folderIdx].files = append(c.folders[folderIdx].files, SharedFile{
 		Code: 1,
-		Path: name,
+		Path: string(name),
 		Size: size,
 		Attrs: FileAttributes{
 			Length:     duration,

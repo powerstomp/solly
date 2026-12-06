@@ -869,3 +869,51 @@ func TestDaemonConcurrentLifecycleAndShutdownRaceFree(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+func TestPackCatalogBrowseZlibMatchesLegacy(t *testing.T) {
+	entries := []shares.FileEntry{
+		{VirtPath: `Music\Alpha\01 - Track.flac`, Size: 12345, Duration: 210, SampleRate: 44100, BitDepth: 16, Flags: shares.FlagLossless},
+		{VirtPath: `Music\Alpha\02 - Lossy.mp3`, Size: 5432, Duration: 180, Bitrate: 320, Flags: shares.FlagVBR},
+		{VirtPath: `Music\日本語\03 - テスト.flac`, Size: 9999, Duration: 95, SampleRate: 96000, BitDepth: 24, Flags: shares.FlagLossless},
+		{VirtPath: `VIP\Secret\04 - Private.flac`, Size: 7777, Duration: 300, SampleRate: 44100, BitDepth: 16, Flags: shares.FlagLossless},
+	}
+	cat := shares.NewCatalogFromEntries(entries, []uint32{3})
+	// Check streamed public view matches legacy ShareFolder pack byte-for-byte after unpack.
+	for _, reveal := range []bool{false, true} {
+		pub, priv := cat.BrowseFolders(shares.PermPublic, reveal)
+		legacyZlib, err := (&slsk.SharedFileListResponse{
+			PublicFolders:  folderFilesToShareFolders(pub),
+			PrivateFolders: folderFilesToShareFolders(priv),
+		}).Pack()
+		if err != nil {
+			t.Fatalf("legacy Pack(reveal=%v): %v", reveal, err)
+		}
+		streamZlib, err := packCatalogBrowseZlib(cat, shares.PermPublic, reveal)
+		if err != nil {
+			t.Fatalf("packCatalogBrowseZlib(reveal=%v): %v", reveal, err)
+		}
+		got, err := slsk.UnpackSharedFileListResponse(streamZlib)
+		if err != nil {
+			t.Fatalf("UnpackSharedFileListResponse(stream): %v", err)
+		}
+		want, err := slsk.UnpackSharedFileListResponse(legacyZlib)
+		if err != nil {
+			t.Fatalf("UnpackSharedFileListResponse(legacy): %v", err)
+		}
+		if len(got.PublicFolders) != len(want.PublicFolders) || len(got.PrivateFolders) != len(want.PrivateFolders) {
+			t.Fatalf("reveal=%v folder count mismatch: got=(%d,%d) want=(%d,%d)",
+				reveal, len(got.PublicFolders), len(got.PrivateFolders), len(want.PublicFolders), len(want.PrivateFolders))
+		}
+		for i := range want.PublicFolders {
+			if got.PublicFolders[i].Path != want.PublicFolders[i].Path || len(got.PublicFolders[i].Files) != len(want.PublicFolders[i].Files) {
+				t.Fatalf("public folder %d mismatch: got=%+v want=%+v", i, got.PublicFolders[i], want.PublicFolders[i])
+			}
+			for j, wf := range want.PublicFolders[i].Files {
+				gf := got.PublicFolders[i].Files[j]
+				if gf != wf {
+					t.Fatalf("public file (%d,%d) mismatch:\n got=%+v\nwant=%+v", i, j, gf, wf)
+				}
+			}
+		}
+	}
+}

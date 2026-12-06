@@ -93,6 +93,11 @@ func NewBuilder(username string, folderCap int) *Builder {
 
 // BeginFolder reserves a folder entry and returns its index for subsequent AddFile calls.
 func (b *Builder) BeginFolder(path string, isPrivate bool, fileCap int) int {
+	return b.BeginFolderBytes(unsafe.Slice(unsafe.StringData(path), len(path)), isPrivate, fileCap)
+}
+
+// BeginFolderBytes reserves a folder entry from raw UTF-8 path bytes without copying path.
+func (b *Builder) BeginFolderBytes(path []byte, isPrivate bool, fileCap int) int {
 	if fileCap > 0 && cap(b.files)-len(b.files) < fileCap {
 		b.files = slices.Grow(b.files, fileCap)
 	}
@@ -110,15 +115,27 @@ func (b *Builder) BeginFolder(path string, isPrivate bool, fileCap int) int {
 
 // AddFile appends one remote file into folderIdx (must be the active folder from BeginFolder).
 func (b *Builder) AddFile(folderIdx int, name, ext string, size uint64, duration, bitrate, sampleRate uint32, bitDepth uint8, isVBR bool) {
+	b.addFileCore(
+		folderIdx,
+		unsafe.Slice(unsafe.StringData(name), len(name)),
+		unsafe.Slice(unsafe.StringData(ext), len(ext)),
+		size, duration, bitrate, sampleRate, bitDepth, isVBR,
+	)
+}
+
+// AddFileBytes appends one remote file from borrowed UTF-8 name bytes into folderIdx.
+func (b *Builder) AddFileBytes(folderIdx int, name []byte, size uint64, duration, bitrate, sampleRate uint32, bitDepth uint8, isVBR bool) {
+	b.addFileCore(folderIdx, name, nil, size, duration, bitrate, sampleRate, bitDepth, isVBR)
+}
+
+func (b *Builder) addFileCore(folderIdx int, name, ext []byte, size uint64, duration, bitrate, sampleRate uint32, bitDepth uint8, isVBR bool) {
 	if folderIdx < 0 || folderIdx >= len(b.folders) {
 		return
 	}
-	if ext == "" {
-		if dot := strings.LastIndexByte(name, '.'); dot >= 0 && dot+1 < len(name) {
-			ext = strings.ToLower(name[dot+1:])
+	if len(ext) == 0 {
+		if dot := bytes.LastIndexByte(name, '.'); dot >= 0 && dot+1 < len(name) {
+			ext = name[dot+1:]
 		}
-	} else {
-		ext = strings.ToLower(ext)
 	}
 	if len(name) > 0xffff {
 		name = name[:0xffff]
@@ -136,23 +153,55 @@ func (b *Builder) AddFile(folderIdx int, name, ext string, size uint64, duration
 		bitrate:    bitrate,
 		sampleRate: sampleRate,
 		nameLen:    uint16(len(name)),
-		extID:      b.internExt(ext),
+		extID:      b.internExtBytes(ext),
 		bitDepth:   bitDepth,
 		flags:      flags,
 	})
 	b.folders[folderIdx].fileCount++
 }
 
-func (b *Builder) internExt(ext string) uint16 {
-	if id, ok := b.extByName[ext]; ok {
+func (b *Builder) internExtBytes(ext []byte) uint16 {
+	if len(ext) == 0 {
+		return 0
+	}
+	var stack [32]byte
+	if len(ext) <= len(stack) {
+		ascii := true
+		for i, c := range ext {
+			if c >= utf8.RuneSelf {
+				ascii = false
+				break
+			}
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			stack[i] = c
+		}
+		if ascii {
+			lower := stack[:len(ext)]
+			if id, ok := b.extByName[string(lower)]; ok {
+				return id
+			}
+			if len(b.exts) >= 0xffff {
+				return 0
+			}
+			id := uint16(len(b.exts))
+			s := string(lower)
+			b.exts = append(b.exts, s)
+			b.extByName[s] = id
+			return id
+		}
+	}
+	lowerStr := strings.ToLower(string(ext))
+	if id, ok := b.extByName[lowerStr]; ok {
 		return id
 	}
 	if len(b.exts) >= 0xffff {
 		return 0
 	}
 	id := uint16(len(b.exts))
-	b.exts = append(b.exts, strings.Clone(ext))
-	b.extByName[b.exts[id]] = id
+	b.exts = append(b.exts, lowerStr)
+	b.extByName[lowerStr] = id
 	return id
 }
 
