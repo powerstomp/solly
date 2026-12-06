@@ -592,12 +592,13 @@ func (c *ShareCatalog) FolderContainsAnyPhraseFold(folderID uint32, phrasesLower
 		return false
 	}
 	dir := c.dirBytes(folderID)
-	if !hasNonASCII(dir) {
+	if allASCIIPhrases(phrasesLower) && !hasASCIIFoldCollision(dir) {
 		for _, phrase := range phrasesLower {
-			if isASCIIString(phrase) && containsFoldBytesASCII(dir, phrase) {
+			if containsFoldBytesASCII(dir, phrase) {
 				return true
 			}
 		}
+		return false
 	}
 	folded, _ := appendLowerInto((*scratch)[:0], dir)
 	*scratch = folded
@@ -629,23 +630,23 @@ func (c *ShareCatalog) FileTailContainsAnyPhraseFold(fileID uint32, maxPhraseLen
 	return containsAnyPhraseJoinedScratch(dir, '\\', name, phrasesLower, scratch)
 }
 
-func containsAnyPhraseJoinedScratch(a []byte, sep byte, b []byte, phrasesLower []string, scratch *[]byte) bool {
-	if !hasNonASCII(a) && !hasNonASCII(b) {
-		allASCII := true
-		for _, phrase := range phrasesLower {
-			if !isASCIIString(phrase) {
-				allASCII = false
-				break
-			}
-		}
-		if allASCII {
-			for _, phrase := range phrasesLower {
-				if containsFoldJoinedASCII(a, sep, b, phrase) {
-					return true
-				}
-			}
+func allASCIIPhrases(phrasesLower []string) bool {
+	for _, phrase := range phrasesLower {
+		if !isASCIIString(phrase) {
 			return false
 		}
+	}
+	return true
+}
+
+func containsAnyPhraseJoinedScratch(a []byte, sep byte, b []byte, phrasesLower []string, scratch *[]byte) bool {
+	if allASCIIPhrases(phrasesLower) && !hasASCIIFoldCollision(a) && !hasASCIIFoldCollision(b) {
+		for _, phrase := range phrasesLower {
+			if containsFoldJoinedASCII(a, sep, b, phrase) {
+				return true
+			}
+		}
+		return false
 	}
 	buf := *scratch
 	if needCap := len(a) + 1 + len(b) + 16; cap(buf) < needCap {
@@ -990,18 +991,28 @@ func equalFoldBytes(b []byte, s string) bool {
 	return true
 }
 
-func hasNonASCII(b []byte) bool {
-	for _, c := range b {
-		if c >= utf8.RuneSelf {
-			return true
+// hasASCIIFoldCollision reports whether UTF-8 bytes contain the only two non-ASCII runes
+// whose simple Unicode lowercase folds to ASCII (< 0x80): U+0130 ('İ') or U+212A ('K').
+// All other UTF-8 multi-byte sequences never share bytes with ASCII needle matches.
+func hasASCIIFoldCollision(b []byte) bool {
+	for i := range len(b) {
+		switch b[i] {
+		case 0xC4:
+			if i+1 < len(b) && b[i+1] == 0xB0 {
+				return true
+			}
+		case 0xE2:
+			if i+2 < len(b) && b[i+1] == 0x84 && b[i+2] == 0xAA {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 func containsFoldBytesASCII(b []byte, needleLower string) bool {
-	if !isASCIIString(needleLower) || hasNonASCII(b) {
-		return false
+	if len(needleLower) == 0 {
+		return true
 	}
 	if len(b) < len(needleLower) {
 		return false

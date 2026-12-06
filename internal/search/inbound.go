@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/RoaringBitmap/roaring/v2"
@@ -99,10 +100,13 @@ type EvalOptions struct {
 	MaxResults        int
 	MinSearchChars    int
 	ExcludedPhrases   []string
-	ExcludedIndex     *ExcludedIndex
+	// Deprecated: Excluded phrases are evaluated at query time via ExcludedPhrases.
+	ExcludedIndex *ExcludedIndex
 }
 
 // ExcludedIndex caches a precomputed Roaring mask of excluded files bound to a ShareCatalog.
+//
+// Deprecated: Excluded phrases are evaluated at query time in collectBitmapEntries; retained as reference.
 type ExcludedIndex struct {
 	cat     *shares.ShareCatalog
 	phrases []string
@@ -111,6 +115,8 @@ type ExcludedIndex struct {
 
 // NewExcludedIndex precomputes a Roaring bitmap of all FileIDs in cat whose VirtPath
 // contains any phrase in phrases (case-insensitive).
+//
+// Deprecated: Excluded phrases are evaluated at query time in collectBitmapEntries; retained as reference.
 func NewExcludedIndex(cat *shares.ShareCatalog, phrases []string) *ExcludedIndex {
 	excludedLower := normalizeExcludedPhrases(phrases)
 	if len(excludedLower) == 0 {
@@ -193,7 +199,20 @@ func NewExcludedIndex(cat *shares.ShareCatalog, phrases []string) *ExcludedIndex
 }
 
 func normalizeExcludedPhrases(phrases []string) []string {
-	var out []string
+	if len(phrases) == 0 {
+		return nil
+	}
+	clean := true
+	for _, p := range phrases {
+		if p == "" || strings.TrimSpace(p) != p || strings.ContainsFunc(p, unicode.IsUpper) {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return phrases
+	}
+	out := make([]string, 0, len(phrases))
 	for _, p := range phrases {
 		if lp := strings.ToLower(strings.TrimSpace(p)); lp != "" {
 			out = append(out, lp)
@@ -375,6 +394,40 @@ func floydSampleIndices(n, k int) []uint32 {
 	return out
 }
 
+type exclusionMemoFilter struct {
+	cat          *shares.ShareCatalog
+	phrases      []string
+	maxPhraseLen int
+	scratch      []byte
+	prevFolder   uint32
+	prevExcluded bool
+}
+
+func newExclusionMemoFilter(cat *shares.ShareCatalog, excludedLower []string) *exclusionMemoFilter {
+	maxLen := 0
+	for _, p := range excludedLower {
+		maxLen = max(maxLen, len(p))
+	}
+	return &exclusionMemoFilter{
+		cat:          cat,
+		phrases:      excludedLower,
+		maxPhraseLen: maxLen,
+		prevFolder:   math.MaxUint32,
+	}
+}
+
+func (f *exclusionMemoFilter) isExcluded(id uint32) bool {
+	fid := f.cat.FileFolderID(id)
+	if fid != f.prevFolder {
+		f.prevFolder = fid
+		f.prevExcluded = f.cat.FolderContainsAnyPhraseFold(fid, f.phrases, &f.scratch)
+	}
+	if f.prevExcluded {
+		return true
+	}
+	return f.cat.FileTailContainsAnyPhraseFold(id, f.maxPhraseLen, f.phrases, &f.scratch)
+}
+
 func collectBitmapEntries(cat *shares.ShareCatalog, bm *roaring.Bitmap, limit int, excludedLower []string) []shares.FileEntry {
 	if bm == nil || bm.IsEmpty() || limit <= 0 {
 		return nil
@@ -383,13 +436,85 @@ func collectBitmapEntries(cat *shares.ShareCatalog, bm *roaring.Bitmap, limit in
 	numFiles := cat.NumFiles()
 	card := bm.GetCardinality()
 	var selected []uint32
-	var scratch []byte
+	var filter *exclusionMemoFilter
+	if len(excludedLower) > 0 {
+		filter = newExclusionMemoFilter(cat, excludedLower)
+	}
 
-	// Jump straight to random ranks via Roaring Select() when candidate set is much larger
-	// than limit, avoiding a full bitmap scan + per-element RNG calls.
-	if card > uint64(limit*4) && card <= uint64(math.MaxUint32) {
+	switch {
+	case card <= uint64(limit*4):
+		var stackBuf [512]uint32
+		var allIDs []uint32
+		if int(card) <= len(stackBuf) {
+			allIDs = stackBuf[:0]
+		} else {
+			allIDs = make([]uint32, 0, int(card))
+		}
+		var iterBuf [256]uint32
+		it := bm.ManyIterator()
+		for {
+			n := it.NextMany(iterBuf[:])
+			if n == 0 {
+				break
+			}
+			for _, id := range iterBuf[:n] {
+				if int(id) < numFiles {
+					allIDs = append(allIDs, id)
+				}
+			}
+		}
+		if len(allIDs) <= limit {
+			if filter == nil {
+				selected = allIDs
+			} else {
+				selected = allIDs[:0]
+				for _, id := range allIDs {
+					if !filter.isExcluded(id) {
+						selected = append(selected, id)
+					}
+				}
+			}
+			break
+		}
+		// Partial Fisher-Yates selects limit random candidates into allIDs[:limit].
+		for i := range limit {
+			j := i + rand.IntN(len(allIDs)-i)
+			allIDs[i], allIDs[j] = allIDs[j], allIDs[i]
+		}
+		picked := allIDs[:limit]
+		if filter == nil {
+			selected = picked
+			break
+		}
+		// Sort picked IDs by fileID (= ascending folderID) so folder exclusion checks once per album.
+		slices.Sort(picked)
+		selected = make([]uint32, 0, limit)
+		for _, id := range picked {
+			if !filter.isExcluded(id) {
+				selected = append(selected, id)
+			}
+		}
+		// Refill from remaining pool only if excluded files dropped us below limit.
+		for remStart := limit; len(selected) < limit && remStart < len(allIDs); {
+			batchEnd := min(remStart+(limit-len(selected)), len(allIDs))
+			for i := remStart; i < batchEnd; i++ {
+				j := i + rand.IntN(len(allIDs)-i)
+				allIDs[i], allIDs[j] = allIDs[j], allIDs[i]
+			}
+			extra := allIDs[remStart:batchEnd]
+			slices.Sort(extra)
+			for _, id := range extra {
+				if !filter.isExcluded(id) {
+					selected = append(selected, id)
+				}
+			}
+			remStart = batchEnd
+		}
+
+	case card <= uint64(math.MaxUint32):
+		// Jump straight to sorted random ranks via Roaring Select(), preserving ascending folder order.
 		sampleCount := limit
-		if len(excludedLower) > 0 {
+		if filter != nil {
 			sampleCount = min(int(card), max(limit*3, limit+32))
 		}
 		ranks := floydSampleIndices(int(card), sampleCount)
@@ -400,7 +525,7 @@ func collectBitmapEntries(cat *shares.ShareCatalog, bm *roaring.Bitmap, limit in
 			if err != nil || int(id) >= numFiles {
 				continue
 			}
-			if len(excludedLower) > 0 && cat.ContainsAnyPhraseFoldScratch(id, excludedLower, &scratch) {
+			if filter != nil && filter.isExcluded(id) {
 				droppedByExcl++
 				continue
 			}
@@ -409,35 +534,36 @@ func collectBitmapEntries(cat *shares.ShareCatalog, bm *roaring.Bitmap, limit in
 				break
 			}
 		}
-		// Only fall back to sequential reservoir sampling if excluded filtering trimmed too many hits
-		// and there are still unvisited items in bm.
 		if len(selected) < limit && droppedByExcl > 0 && sampleCount < int(card) {
 			selected = nil
 		}
 	}
 
 	if selected == nil {
+		// Fallback for huge/overflow bitmaps or heavy exclusions (>2/3 rejected in random sample).
+		if filter != nil {
+			filter.prevFolder = math.MaxUint32
+		}
 		selected = make([]uint32, 0, min(int(card), limit))
-		buf := make([]uint32, 256)
+		var iterBuf [256]uint32
 		it := bm.ManyIterator()
 		seen := 0
 
 		for {
-			n := it.NextMany(buf)
+			n := it.NextMany(iterBuf[:])
 			if n == 0 {
 				break
 			}
-			for _, id := range buf[:n] {
+			for _, id := range iterBuf[:n] {
 				if int(id) >= numFiles {
 					continue
 				}
-				if len(excludedLower) > 0 && cat.ContainsAnyPhraseFoldScratch(id, excludedLower, &scratch) {
+				if filter != nil && filter.isExcluded(id) {
 					continue
 				}
 				if len(selected) < limit {
 					selected = append(selected, id)
 				} else {
-					// Reservoir sampling guarantees <= limit uniform random hits without full materialization.
 					j := rand.IntN(seen + 1)
 					if j < limit {
 						selected[j] = id

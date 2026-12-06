@@ -113,24 +113,14 @@ func TestEvaluateInboundRoaringAndBuddyMask(t *testing.T) {
 		t.Fatalf("PermBuddy unexpected: %+v", resBuddy)
 	}
 
-	// Precomputed ExcludedIndex matches identical behavior when bound to cat or falling back across swaps.
-	exIdx := search.NewExcludedIndex(cat, []string{"Linux Distro"})
+	// Query-time ExcludedPhrases filters matching virtual paths cleanly.
 	resEx := search.EvaluateInbound(cat, "iso *stem -debian", search.EvalOptions{
-		Tier:          shares.PermPublic,
-		MaxResults:    100,
-		ExcludedIndex: exIdx,
+		Tier:            shares.PermPublic,
+		MaxResults:      100,
+		ExcludedPhrases: []string{"Linux Distro"},
 	})
 	if len(resEx.Public) != 1 || resEx.Public[0].VirtPath != `Music\Linux\arch-system.iso` {
-		t.Fatalf("ExcludedIndex mismatch: %+v", resEx)
-	}
-	otherCat := buildTestCatalog(entries, []uint32{5})
-	resFallback := search.EvaluateInbound(otherCat, "iso *stem -debian", search.EvalOptions{
-		Tier:          shares.PermPublic,
-		MaxResults:    100,
-		ExcludedIndex: exIdx,
-	})
-	if len(resFallback.Public) != 1 || resFallback.Public[0].VirtPath != `Music\Linux\arch-system.iso` {
-		t.Fatalf("ExcludedIndex stale-catalog fallback mismatch: %+v", resFallback)
+		t.Fatalf("ExcludedPhrases mismatch: %+v", resEx)
 	}
 }
 
@@ -622,6 +612,21 @@ func TestEvaluateInboundSelectJumpAndHeavyExclusionFallback(t *testing.T) {
 	for _, it := range resFallback.Public {
 		if strings.Contains(strings.ToLower(it.VirtPath), "blocked") {
 			t.Fatalf("leaked excluded entry: %q", it.VirtPath)
+		}
+	}
+
+	// Medium-card branch (limit < card <= 4*limit) with heavy exclusion triggers sorted refill cleanly.
+	resMedium := search.EvaluateInbound(cat, "flac", search.EvalOptions{
+		Tier:            shares.PermPublic,
+		MaxResults:      350,
+		ExcludedPhrases: []string{"blocked"},
+	})
+	if resMedium.Total() != 60 {
+		t.Fatalf("medium-card heavy-exclusion Total = %d, want 60", resMedium.Total())
+	}
+	for _, it := range resMedium.Public {
+		if strings.Contains(strings.ToLower(it.VirtPath), "blocked") {
+			t.Fatalf("leaked excluded entry in medium branch: %q", it.VirtPath)
 		}
 	}
 }
