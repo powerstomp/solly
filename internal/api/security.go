@@ -94,6 +94,7 @@ func isPublicStaticRequest(r *http.Request) bool {
 	}
 	p := r.URL.Path
 	if p == "/api" || strings.HasPrefix(p, "/api/") ||
+		p == "/debug" || strings.HasPrefix(p, "/debug/") ||
 		strings.HasPrefix(p, "/openapi") ||
 		p == "/docs" || strings.HasPrefix(p, "/docs/") ||
 		p == "/schemas" || strings.HasPrefix(p, "/schemas/") {

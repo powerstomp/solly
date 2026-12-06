@@ -21,12 +21,12 @@
   } from '@lucide/svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
+  import FolderContentsModal from '$lib/components/FolderContentsModal.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
   import RankingEditor from '$lib/components/RankingEditor.svelte';
   import { unwrap } from '$lib/api/client';
   import {
-    downloadBrowseFolder,
     listSearchGroupedResults,
     listSearchHistory,
     listSearchResults,
@@ -84,7 +84,17 @@
   let modeInput = $state<NonNullable<StartSearchRequest['mode']>>('global');
   let targetInput = $state('');
   let starting = $state(false);
-  let downloadingFolderKey = $state('');
+  let folderModal = $state<{
+    open: boolean;
+    username: string;
+    folderPath: string;
+    fallbackFiles: SearchHitDto[];
+  }>({
+    open: false,
+    username: '',
+    folderPath: '',
+    fallbackFiles: [],
+  });
 
   let showHistory = $state(false);
   let showRankPopover = $state(false);
@@ -388,33 +398,14 @@
     });
   }
 
-  async function downloadSearchFolder(
-    username: string,
-    folder: SearchFolderGroupDto,
-    key: string,
-  ): Promise<void> {
-    if (!username || !folder.dir || downloadingFolderKey) return;
-    downloadingFolderKey = key;
-    try {
-      const res = await unwrap(
-        downloadBrowseFolder({
-          path: { username },
-          body: { folder_path: folder.dir, recursive: false },
-        }),
-      );
-      await transfersStore.refresh();
-      const items = res.items ?? [];
-      if (items.length === 0) {
-        toasts.error('Remote folder is empty or unavailable');
-        return;
-      }
-      const label = folder.dir.split(/[\\/]/).filter(Boolean).pop() ?? folder.dir;
-      toasts.success(`Queued ${items.length} file${items.length === 1 ? '' : 's'} from ${label}`);
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Folder download failed');
-    } finally {
-      downloadingFolderKey = '';
-    }
+  function openSearchFolderModal(username: string, folder: SearchFolderGroupDto): void {
+    if (!username || !folder.dir) return;
+    folderModal = {
+      open: true,
+      username,
+      folderPath: folder.dir,
+      fallbackFiles: folder.files ?? [],
+    };
   }
 
   function clearFilters(): void {
@@ -788,6 +779,9 @@
         >
           {hit.username}
         </button>
+        {#if hit.is_buddy}
+          <span class="badge badge-accent">Buddy</span>
+        {/if}
         {#if hit.country}
           <span class="muted">{hit.country}</span>
         {/if}
@@ -908,6 +902,9 @@
                   >
                     {ug.username}
                   </button>
+                  {#if ug.is_buddy}
+                    <span class="badge badge-accent">Buddy</span>
+                  {/if}
                   {#if ug.slot_available}
                     <span class="badge badge-ok">Free</span>
                   {:else}
@@ -992,6 +989,14 @@
                               >
                               <span class="meta-sep" aria-hidden="true">·</span>
                             {/if}
+                            {#if fg.has_mixed_formats}
+                              <span
+                                class="badge badge-warn"
+                                title="Folder contains multiple audio formats (e.g. FLAC + MP3)"
+                                >Mixed</span
+                              >
+                              <span class="meta-sep" aria-hidden="true">·</span>
+                            {/if}
                             <span class="muted">
                               {fg.file_count} file{fg.file_count === 1 ? '' : 's'} ·{' '}
                               {formatBytes(fg.total_size)}
@@ -1002,22 +1007,14 @@
                             <button
                               type="button"
                               class="btn btn-sm btn-accent-soft"
-                              title="Download entire folder from peer"
-                              disabled={downloadingFolderKey === fKey}
+                              title="Inspect folder contents and pick files to download"
                               onclick={(e) => {
                                 e.stopPropagation();
-                                void downloadSearchFolder(ug.username, fg, fKey);
+                                openSearchFolderModal(ug.username, fg);
                               }}
                             >
-                              {#if downloadingFolderKey === fKey}
-                                <span class="spin" aria-hidden="true"
-                                  ><LoaderCircle size={12} /></span
-                                >
-                                Queueing...
-                              {:else}
-                                <FolderDown size={12} />
-                                Download Folder
-                              {/if}
+                              <FolderDown size={12} />
+                              Download Folder
                             </button>
                             <button
                               type="button"
@@ -1161,6 +1158,17 @@
     </div>
   {/if}
 </PageFrame>
+
+<FolderContentsModal
+  open={folderModal.open}
+  username={folderModal.username}
+  folderPath={folderModal.folderPath}
+  preferredExts={filterFormat ? filterFormat.split(',') : []}
+  fallbackFiles={folderModal.fallbackFiles}
+  onClose={() => {
+    folderModal = { ...folderModal, open: false };
+  }}
+/>
 
 <style>
   .query-input {

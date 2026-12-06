@@ -1,6 +1,6 @@
 export type SearchLayout = 'grouped' | 'flat';
 export type TransfersLayout = 'grouped' | 'flat';
-export type RankRuleId = 'format' | 'bitdepth' | 'log' | 'slot' | 'speed' | 'queue';
+export type RankRuleId = 'format' | 'bitdepth' | 'log' | 'buddy' | 'slot' | 'speed' | 'queue';
 export type BitDepthPreference = '16' | '24';
 
 export interface RankRule {
@@ -24,6 +24,7 @@ const DEFAULT_RULE_ORDER: ReadonlyArray<{ id: RankRuleId; enabled: boolean }> = 
   { id: 'format', enabled: true },
   { id: 'bitdepth', enabled: true },
   { id: 'log', enabled: true },
+  { id: 'buddy', enabled: true },
   { id: 'slot', enabled: true },
   { id: 'speed', enabled: true },
   { id: 'queue', enabled: false },
@@ -52,6 +53,7 @@ function isRuleId(value: string): value is RankRuleId {
     value === 'format' ||
     value === 'bitdepth' ||
     value === 'log' ||
+    value === 'buddy' ||
     value === 'slot' ||
     value === 'speed' ||
     value === 'queue'
@@ -131,6 +133,7 @@ export function serializeRankSpec(cfg: SearchRankConfig): string {
         tokens.push(`bitdepth:${normalized.bitDepth}`);
         break;
       case 'log':
+      case 'buddy':
       case 'slot':
       case 'speed':
       case 'queue':

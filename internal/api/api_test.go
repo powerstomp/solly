@@ -297,6 +297,32 @@ type stubBrowse struct {
 	tm *transfers.Manager
 }
 
+func (s *stubBrowse) ListCached(_ context.Context) []CachedBrowseDTO {
+	return []CachedBrowseDTO{{Username: "alice", NumFolders: 1, NumFiles: 1}}
+}
+
+func (s *stubBrowse) CloseCached(_ context.Context, _ string) bool {
+	return true
+}
+
+func (s *stubBrowse) GetFolder(_ context.Context, _ string, folderPath string) (BrowseFolderDTO, error) {
+	return BrowseFolderDTO{
+		Path:  folderPath,
+		Files: []RemoteFileDTO{{Name: "01.flac", Ext: "flac", Size: 2048}},
+	}, nil
+}
+
+func (s *stubBrowse) SearchTree(_ context.Context, username, query string, _ int) (BrowseSearchDTO, error) {
+	return BrowseSearchDTO{
+		Username: username,
+		Query:    query,
+		Matches: []BrowseSearchHitDTO{{
+			FolderPath: `music\album`,
+			File:       RemoteFileDTO{Name: "01.flac", Ext: "flac", Size: 2048},
+		}},
+	}, nil
+}
+
 func (s *stubBrowse) GetTree(_ context.Context, username, _ string, _ bool) (BrowseTreeDTO, error) {
 	return BrowseTreeDTO{
 		Username:  username,
@@ -912,5 +938,89 @@ func TestUIHandlerAndStaticAuthBypass(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("GET /api/v1/status without token = %d, want 401", resp.StatusCode)
+	}
+}
+
+func TestDebugPprofSecurityGateAndBrowseEndpoints(t *testing.T) {
+	srvNoPprof, _, _ := newTestServer(t, SecurityConfig{ListenAddr: "127.0.0.1:8080"})
+	defer srvNoPprof.Close()
+
+	resp := doJSON(t, http.MethodGet, srvNoPprof.URL+"/debug/pprof/", "", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		t.Fatalf("expected /debug/pprof/ disabled when WithDebugHandlers(false), got 200")
+	}
+
+	// Enabled pprof must require Bearer token when AuthToken is configured.
+	dlDir := t.TempDir()
+	tmCfg := transfers.DefaultConfig()
+	tmCfg.DownloadDir = dlDir
+	tmCfg.IncompleteDir = dlDir
+	tm := transfers.NewManager(transfers.WithConfig(tmCfg))
+	h := NewHandler(
+		WithDependencies(Dependencies{
+			Browse: &stubBrowse{tm: tm},
+			Config: &stubConfig{cfg: config.Default()},
+		}),
+		WithDebugHandlers(true),
+		WithSecurity(SecurityConfig{
+			ListenAddr: "0.0.0.0:8080",
+			AuthToken:  "pprof-secret",
+		}),
+	)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	resp = doJSON(t, http.MethodGet, srv.URL+"/debug/pprof/", "", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("GET /debug/pprof/ without token = %d, want 401", resp.StatusCode)
+	}
+
+	resp = doJSON(t, http.MethodGet, srv.URL+"/debug/pprof/", "pprof-secret", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /debug/pprof/ with token = %d, want 200", resp.StatusCode)
+	}
+
+	// Verify new browse cache list, folder inspect, tree search, and close endpoints.
+	resp = doJSON(t, http.MethodGet, srv.URL+"/api/v1/browse", "pprof-secret", nil)
+	var listed struct {
+		Items []CachedBrowseDTO `json:"items"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&listed)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(listed.Items) != 1 {
+		t.Fatalf("GET /api/v1/browse unexpected: status=%d items=%+v", resp.StatusCode, listed.Items)
+	}
+
+	resp = doJSON(t, http.MethodGet, srv.URL+"/api/v1/browse/alice/folder?path=music%5Calbum", "pprof-secret", nil)
+	var folder BrowseFolderDTO
+	_ = json.NewDecoder(resp.Body).Decode(&folder)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(folder.Files) != 1 {
+		t.Fatalf("GET /api/v1/browse/alice/folder unexpected: status=%d folder=%+v", resp.StatusCode, folder)
+	}
+
+	resp = doJSON(t, http.MethodGet, srv.URL+"/api/v1/browse/alice/search?q=flac", "pprof-secret", nil)
+	var bsearch BrowseSearchDTO
+	_ = json.NewDecoder(resp.Body).Decode(&bsearch)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(bsearch.Matches) != 1 {
+		t.Fatalf("GET /api/v1/browse/alice/search unexpected: status=%d body=%+v", resp.StatusCode, bsearch)
+	}
+
+	resp = doJSON(t, http.MethodDelete, srv.URL+"/api/v1/browse/alice", "pprof-secret", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/browse/alice status = %d, want 200", resp.StatusCode)
+	}
+
+	// Verify ErrTooLarge / ErrTimeout status mapping.
+	if err := mapErr(ErrTooLarge); err == nil || err.(interface{ GetStatus() int }).GetStatus() != http.StatusRequestEntityTooLarge {
+		t.Fatalf("mapErr(ErrTooLarge) unexpected: %v", err)
+	}
+	if err := mapErr(ErrTimeout); err == nil || err.(interface{ GetStatus() int }).GetStatus() != http.StatusGatewayTimeout {
+		t.Fatalf("mapErr(ErrTimeout) unexpected: %v", err)
 	}
 }

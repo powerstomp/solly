@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -189,6 +190,8 @@ type Handlers struct {
 	OnFileSearchResponse     func(username string, msg *FileSearchResponse)
 	OnSharedFileListRequest  func(ctx context.Context, username string, addr netip.AddrPort) (*SharedFileListResponse, error)
 	OnSharedFileListResponse func(username string, msg *SharedFileListResponse)
+	OnSharedFileListStream   func(username string) (sink BrowseStreamSink, onProgress func(int64), complete func(err error))
+	OnSharedFileListError    func(username string, err error)
 	OnFolderContentsRequest  func(ctx context.Context, username string, addr netip.AddrPort, msg *FolderContentsRequest) (*FolderContentsResponse, error)
 	OnFolderContentsResponse func(username string, msg *FolderContentsResponse)
 	OnExcludedSearchPhrases  func(phrases []string)
@@ -293,6 +296,7 @@ type NetManager struct {
 	allowedBrowse       map[string]time.Time
 	allowedUserInfo     map[string]time.Time
 	allowedFolders      map[string]time.Time
+	allowedFolderTokens map[folderTokenKey]time.Time
 	allowedSearchTokens map[uint32]struct{}
 
 	// Distributed overlay
@@ -326,6 +330,7 @@ func NewNetManager(cfg Config, handlers Handlers) *NetManager {
 		allowedBrowse:       make(map[string]time.Time),
 		allowedUserInfo:     make(map[string]time.Time),
 		allowedFolders:      make(map[string]time.Time),
+		allowedFolderTokens: make(map[folderTokenKey]time.Time),
 		allowedSearchTokens: make(map[uint32]struct{}),
 		potentialParents:    make(map[string]*parentCandidateState),
 		distribChildren:     make(map[string]*distribConn),
@@ -503,10 +508,33 @@ func (m *NetManager) ExpectUserInfo(username string) {
 	m.peerMu.Unlock()
 }
 
+type folderTokenKey struct {
+	username string
+	token    uint32
+}
+
+// NormalizeFolderKey canonicalizes a Soulseek virtual folder path for resilient matching.
+func NormalizeFolderKey(folderPath string) string {
+	norm := strings.ReplaceAll(strings.TrimSpace(folderPath), "/", `\`)
+	norm = strings.TrimRight(norm, `\`)
+	return strings.ToLower(norm)
+}
+
 // ExpectFolderContents marks a FolderContentsResponse for (username, folderPath) as expected.
 func (m *NetManager) ExpectFolderContents(username, folderPath string) {
+	m.ExpectFolderContentsToken(username, 0, folderPath)
+}
+
+// ExpectFolderContentsToken marks a FolderContentsResponse matching folderPath or token as expected.
+func (m *NetManager) ExpectFolderContentsToken(username string, token uint32, folderPath string) {
+	exp := time.Now().Add(2 * time.Minute)
 	m.peerMu.Lock()
-	m.allowedFolders[username+"\x00"+folderPath] = time.Now().Add(2 * time.Minute)
+	if folderPath != "" {
+		m.allowedFolders[username+"\x00"+NormalizeFolderKey(folderPath)] = exp
+	}
+	if token != 0 {
+		m.allowedFolderTokens[folderTokenKey{username: username, token: token}] = exp
+	}
 	m.peerMu.Unlock()
 }
 

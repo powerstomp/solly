@@ -17,6 +17,8 @@ var (
 	ErrInvalidInput = errors.New("invalid input")
 	ErrUnavailable  = errors.New("service unavailable")
 	ErrConflict     = errors.New("conflict")
+	ErrTooLarge     = errors.New("payload too large")
+	ErrTimeout      = errors.New("timeout")
 )
 
 // StatusSnapshot summarizes daemon runtime and Soulseek network state.
@@ -364,6 +366,7 @@ type SearchHitDTO struct {
 	UploadSpeed   uint32 `json:"upload_speed"`
 	QueueLen      uint32 `json:"queue_len"`
 	SlotAvailable bool   `json:"slot_available"`
+	IsBuddy       bool   `json:"is_buddy"`
 	VirtPath      string `json:"virt_path"`
 	Dir           string `json:"dir"`
 	Filename      string `json:"filename"`
@@ -389,17 +392,18 @@ type SearchResultsPage struct {
 
 // SearchFolderGroupDTO represents one directory from a peer in grouped search results.
 type SearchFolderGroupDTO struct {
-	Dir        string         `json:"dir"`
-	FileCount  int            `json:"file_count"`
-	TotalSize  uint64         `json:"total_size"`
-	Ext        string         `json:"ext"`
-	Bitrate    uint32         `json:"bitrate"`
-	SampleRate uint32         `json:"sample_rate"`
-	BitDepth   uint8          `json:"bit_depth"`
-	IsVBR      bool           `json:"is_vbr"`
-	IsPrivate  bool           `json:"is_private"`
-	HasLog     bool           `json:"has_log"`
-	Files      []SearchHitDTO `json:"files"`
+	Dir             string         `json:"dir"`
+	FileCount       int            `json:"file_count"`
+	TotalSize       uint64         `json:"total_size"`
+	Ext             string         `json:"ext"`
+	Bitrate         uint32         `json:"bitrate"`
+	SampleRate      uint32         `json:"sample_rate"`
+	BitDepth        uint8          `json:"bit_depth"`
+	IsVBR           bool           `json:"is_vbr"`
+	IsPrivate       bool           `json:"is_private"`
+	HasLog          bool           `json:"has_log"`
+	HasMixedFormats bool           `json:"has_mixed_formats"`
+	Files           []SearchHitDTO `json:"files"`
 }
 
 // SearchUserGroupDTO aggregates all matching folders and files for a responding peer.
@@ -409,6 +413,7 @@ type SearchUserGroupDTO struct {
 	UploadSpeed   uint32                 `json:"upload_speed"`
 	QueueLen      uint32                 `json:"queue_len"`
 	SlotAvailable bool                   `json:"slot_available"`
+	IsBuddy       bool                   `json:"is_buddy"`
 	FolderCount   int                    `json:"folder_count"`
 	FileCount     int                    `json:"file_count"`
 	TotalSize     uint64                 `json:"total_size"`
@@ -496,11 +501,38 @@ type BrowseUpdatedEvent struct {
 	FolderCount int    `json:"folder_count"`
 }
 
-// DownloadFolderRequest requests downloading all files in a remote folder.
+// CachedBrowseDTO summarizes a remote user's cached browse tree held in memory.
+type CachedBrowseDTO struct {
+	Username    string    `json:"username"`
+	FetchedAt   time.Time `json:"fetched_at"`
+	LastUsedAt  time.Time `json:"last_used_at"`
+	NumFolders  int       `json:"num_folders"`
+	NumFiles    int       `json:"num_files"`
+	TotalSize   uint64    `json:"total_size"`
+	ApproxBytes int64     `json:"approx_bytes"`
+}
+
+// BrowseSearchHitDTO pairs a matching file with its folder path inside a cached browse tree.
+type BrowseSearchHitDTO struct {
+	FolderPath string        `json:"folder_path"`
+	IsPrivate  bool          `json:"is_private"`
+	File       RemoteFileDTO `json:"file"`
+}
+
+// BrowseSearchDTO contains search hits within a peer's cached browse tree.
+type BrowseSearchDTO struct {
+	Username string               `json:"username"`
+	Query    string               `json:"query"`
+	Matches  []BrowseSearchHitDTO `json:"matches"`
+}
+
+// DownloadFolderRequest requests downloading all or selected files in a remote folder.
 type DownloadFolderRequest struct {
-	FolderPath string `json:"folder_path" minLength:"1"`
-	DestSubdir string `json:"dest_subdir,omitempty"`
-	Recursive  bool   `json:"recursive,omitempty"`
+	FolderPath string   `json:"folder_path" minLength:"1"`
+	DestSubdir string   `json:"dest_subdir,omitempty"`
+	Recursive  bool     `json:"recursive,omitempty"`
+	Exts       []string `json:"exts,omitempty"`
+	Files      []string `json:"files,omitempty"`
 }
 
 // ChatMessageDTO represents a room or private chat message.
@@ -590,10 +622,14 @@ type SearchService interface {
 	ClearHistory(ctx context.Context) error
 }
 
-// BrowseService retrieves remote users' shared trees and triggers folder downloads.
+// BrowseService retrieves remote users' shared trees, single-folder listings, and folder downloads.
 type BrowseService interface {
+	ListCached(ctx context.Context) []CachedBrowseDTO
+	CloseCached(ctx context.Context, username string) bool
 	GetTree(ctx context.Context, username string, pathFilter string, refresh bool) (BrowseTreeDTO, error)
 	GetChildren(ctx context.Context, username string, parentPath string, refresh bool) (BrowseChildrenDTO, error)
+	GetFolder(ctx context.Context, username string, folderPath string) (BrowseFolderDTO, error)
+	SearchTree(ctx context.Context, username string, query string, limit int) (BrowseSearchDTO, error)
 	RefreshTree(ctx context.Context, username string) error
 	DownloadFolder(ctx context.Context, username string, req DownloadFolderRequest) ([]transfers.Snapshot, error)
 }

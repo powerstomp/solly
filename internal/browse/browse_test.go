@@ -3,6 +3,7 @@ package browse_test
 import (
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/powerstomp/sovlseek/internal/browse"
 )
@@ -123,5 +124,74 @@ func TestBrowseManagerConcurrent(t *testing.T) {
 	}
 	if !mgr.Remove("a") || mgr.Remove("a") {
 		t.Fatal("Remove behavior unexpected")
+	}
+}
+
+func TestBrowseManagerLRUBudgetAndIdleTTL(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	mgr := browse.NewManagerWithConfig(browse.ManagerConfig{
+		MaxTrees: 2,
+		MaxBytes: 1024,
+		IdleTTL:  10 * time.Minute,
+		Now:      func() time.Time { return now },
+	})
+
+	t1 := browse.NewTree("alice", []browse.Folder{{
+		Path:  `Music\Album1`,
+		Files: []browse.RemoteFile{{Name: "01.flac", Ext: "flac", Size: 100}},
+	}})
+	t2 := browse.NewTree("bob", []browse.Folder{{
+		Path:  `Music\Album2`,
+		Files: []browse.RemoteFile{{Name: "02.flac", Ext: "flac", Size: 100}},
+	}})
+	t3 := browse.NewTree("carol", []browse.Folder{{
+		Path:  `Music\Album3`,
+		Files: []browse.RemoteFile{{Name: "03.flac", Ext: "flac", Size: 100}},
+	}})
+
+	mgr.Set(t1)
+	now = now.Add(time.Minute)
+	mgr.Set(t2)
+
+	// Touch alice so bob becomes the least-recently-used tree.
+	now = now.Add(time.Minute)
+	if got, ok := mgr.Get("alice"); !ok || got != t1 {
+		t.Fatalf("expected alice cached, got ok=%v", ok)
+	}
+
+	// Inserting carol must evict bob (LRU) while keeping alice and carol.
+	now = now.Add(time.Minute)
+	mgr.Set(t3)
+	if _, ok := mgr.Get("bob"); ok {
+		t.Fatal("expected bob evicted by LRU MaxTrees")
+	}
+	if _, ok := mgr.Get("alice"); !ok {
+		t.Fatal("expected alice retained after LRU touch")
+	}
+
+	// Advancing past IdleTTL expires entries on read/prune.
+	now = now.Add(11 * time.Minute)
+	if removed := mgr.PruneExpired(); removed != 2 {
+		t.Fatalf("PruneExpired = %d, want 2", removed)
+	}
+	if len(mgr.ListCached()) != 0 {
+		t.Fatalf("expected empty cache after TTL expiry")
+	}
+
+	// Inserting one tree larger than MaxBytes still keeps that 1 active tree instead of self-evicting.
+	if t1.ApproxBytes() <= 1024 {
+		// Create a multi-file tree exceeding MaxBytes=1024.
+		var many []browse.RemoteFile
+		for i := range 64 {
+			many = append(many, browse.RemoteFile{Name: string(rune('a'+i%26)) + "-track-name-padding.flac", Ext: "flac", Size: 100})
+		}
+		big := browse.NewTree("giant", []browse.Folder{{Path: `Music\Big`, Files: many}})
+		if big.ApproxBytes() <= 1024 {
+			t.Fatalf("expected big.ApproxBytes() > 1024, got %d", big.ApproxBytes())
+		}
+		mgr.Set(big)
+		if _, ok := mgr.Get("giant"); !ok {
+			t.Fatal("expected active oversized single tree to remain cached until idle or replaced")
+		}
 	}
 }

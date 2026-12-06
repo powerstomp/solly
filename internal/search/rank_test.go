@@ -178,3 +178,59 @@ func TestSearchUserBestFolderFollowsRank(t *testing.T) {
 			res.Users[0].Folders[0].Dir, res.Users[0].BitDepth)
 	}
 }
+
+func TestSearchRankBuddyRuleAndMixedFormats(t *testing.T) {
+	mgr := search.NewManager()
+	sess, err := mgr.StartSession("album", search.ModeGlobal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stranger is faster with identical 16-bit FLAC + .log.
+	sess.AddResponse(search.PeerResponse{
+		Username:      "stranger_fast",
+		UploadSpeed:   5_000_000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Music\LP\01.flac`, Size: 30_000_000, BitDepth: 16, SampleRate: 44100},
+			{VirtPath: `Music\LP\rip.log`, Size: 4_000},
+		},
+	})
+	// Buddy is slower, mixed FLAC + MP3 in same folder.
+	sess.AddResponse(search.PeerResponse{
+		Username:      "my_buddy",
+		UploadSpeed:   500_000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Music\LP\01.flac`, Size: 30_000_000, BitDepth: 16, SampleRate: 44100},
+			{VirtPath: `Music\LP\01.mp3`, Size: 8_000_000, Bitrate: 320},
+			{VirtPath: `Music\LP\rip.log`, Size: 4_000},
+		},
+	})
+
+	res := sess.QueryGroupedResults(search.QueryParams{
+		Sort:    search.SortRank,
+		Limit:   10,
+		IsBuddy: func(u string) bool { return u == "my_buddy" },
+	})
+	if len(res.Users) != 2 || res.Users[0].Username != "my_buddy" || !res.Users[0].IsBuddy {
+		t.Fatalf("expected my_buddy ranked first under DefaultRankSpec: %+v", res.Users)
+	}
+	if !res.Users[0].Folders[0].HasMixedFormats {
+		t.Fatalf("expected HasMixedFormats=true on mixed FLAC+MP3 folder")
+	}
+	if res.Users[1].IsBuddy || res.Users[1].Folders[0].HasMixedFormats {
+		t.Fatalf("unexpected buddy/mixed flags on stranger_fast: %+v", res.Users[1])
+	}
+
+	// Disabling buddy from rank spec lets faster speed win.
+	noBuddyRank := sess.QueryGroupedResults(search.QueryParams{
+		Sort:    search.SortRank,
+		Rank:    "format:flac|lossless,bitdepth:16,log,slot,speed",
+		Limit:   10,
+		IsBuddy: func(u string) bool { return u == "my_buddy" },
+	})
+	if noBuddyRank.Users[0].Username != "stranger_fast" {
+		t.Fatalf("expected stranger_fast first when buddy rule omitted, got %+v", noBuddyRank.Users)
+	}
+}

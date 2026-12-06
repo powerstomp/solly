@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { Debounced, PersistedState, resource, watch } from 'runed';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import {
@@ -13,14 +14,22 @@
     MessageSquare,
     RefreshCw,
     RotateCcw,
+    Search,
+    X,
   } from '@lucide/svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
   import { unwrap } from '$lib/api/client';
-  import { browseUserChildren, downloadBrowseFolder } from '$lib/api/generated/sdk.gen';
-  import type { RemoteFileDto } from '$lib/api/generated/types.gen';
+  import {
+    browseUserChildren,
+    closeBrowseUser,
+    downloadBrowseFolder,
+    listCachedBrowses,
+    searchBrowseUser,
+  } from '$lib/api/generated/sdk.gen';
+  import type { BrowseSearchHitDto, RemoteFileDto } from '$lib/api/generated/types.gen';
   import {
     ancestorChain,
     breadcrumbsForPath,
@@ -44,6 +53,11 @@
   let folderFilterInput = $state('');
   const debouncedFilter = new Debounced(() => folderFilterInput, 120);
   let folderFilter = $derived(folderFilterInput.trim() ? debouncedFilter.current : '');
+  let treeSearchInput = $state('');
+  const debouncedTreeSearch = new Debounced(() => treeSearchInput.trim(), 200);
+  let treeSearchQuery = $derived(treeSearchInput.trim() ? debouncedTreeSearch.current : '');
+
+  const rememberedPaths = new Map<string, string>();
 
   let refreshSeq = $state(0);
   let forceNextRefresh = false;
@@ -103,7 +117,34 @@
     childLimits.clear();
     folderFilterInput = '';
     debouncedFilter.setImmediately('');
+    treeSearchInput = '';
+    debouncedTreeSearch.setImmediately('');
   }
+
+  onMount(() => {
+    if (router.current.params['user']) {
+      rememberedPaths.set(router.current.params['user'], router.current.params['path'] ?? '');
+      return;
+    }
+    void (async () => {
+      try {
+        const res = await unwrap(listCachedBrowses());
+        const cached = res.items?.[0];
+        if (!cached || activeUser) return;
+        const savedPath = rememberedPaths.get(cached.username) ?? '';
+        usernameInput = cached.username;
+        activeUser = cached.username;
+        currentPath = savedPath;
+        router.navigate(
+          'browse',
+          savedPath ? { user: cached.username, path: savedPath } : { user: cached.username },
+          true,
+        );
+      } catch {
+        // Ignore background restore errors when offline or unauthenticated.
+      }
+    })();
+  });
 
   watch(
     () => [router.current.params['user'] ?? '', router.current.params['path'] ?? ''] as const,
@@ -207,23 +248,60 @@
     },
   );
 
+  const searchTreeRes = resource(
+    () => ({ user: activeUser, q: treeSearchQuery }),
+    async (params, _prev, { signal }) => {
+      if (!params.user || !params.q) {
+        return null;
+      }
+      return unwrap(
+        searchBrowseUser({
+          path: { username: params.user },
+          query: { q: params.q, limit: 150 },
+          signal,
+        }),
+      );
+    },
+  );
+
   function openUser(event: SubmitEvent): void {
     event.preventDefault();
     const u = usernameInput.trim();
     if (!u) return;
     activeUser = u;
     currentPath = '';
+    rememberedPaths.set(u, '');
     resetTreeState();
     router.navigate('browse', { user: u }, true);
   }
 
   function enterFolder(folderPath: string): void {
     currentPath = folderPath;
+    if (activeUser) {
+      rememberedPaths.set(activeUser, folderPath);
+    }
     router.navigate(
       'browse',
       folderPath ? { user: activeUser, path: folderPath } : { user: activeUser },
       true,
     );
+  }
+
+  async function closeActiveBrowse(): Promise<void> {
+    if (!activeUser) return;
+    const target = activeUser;
+    try {
+      await unwrap(closeBrowseUser({ path: { username: target } }));
+    } catch {
+      // Clear client state even if cache already expired.
+    }
+    rememberedPaths.delete(target);
+    activeUser = '';
+    currentPath = '';
+    usernameInput = '';
+    resetTreeState();
+    router.navigate('browse', undefined, true);
+    toasts.success(`Closed browse session for ${target}`);
   }
 
   async function toggleExpand(folderPath: string): Promise<void> {
@@ -389,6 +467,16 @@
         Message
       </button>
 
+      <button
+        type="button"
+        class="btn btn-ghost"
+        title="Unload browse cache and close session"
+        onclick={() => void closeActiveBrowse()}
+      >
+        <X size={13} />
+        Close
+      </button>
+
       <div class="spacer"></div>
 
       {#if currentPath}
@@ -443,6 +531,16 @@
             {crumb.label}
           </button>
         {/each}
+      </div>
+      <div class="share-search-box">
+        <Search size={13} class="share-search-ico" />
+        <input
+          class="field field-sm share-search-input"
+          type="search"
+          bind:value={treeSearchInput}
+          placeholder="Search all shared files..."
+          aria-label="Search inside peer shares"
+        />
       </div>
     </nav>
 
@@ -623,64 +721,132 @@
           ></button>
 
           <div class="files-pane">
-            <div class="files-head">
-              <span class="files-folder-name" title={currentPath}>{currentFolderName}</span>
-              <span class="muted tabular-nums">
-                {files.length} file{files.length === 1 ? '' : 's'}
-                {#if files.length > 0}
-                  · {formatBytes(currentFolderBytes)}
-                {/if}
-              </span>
-            </div>
+            {#if treeSearchQuery}
+              {@const searchMatches = searchTreeRes.current?.matches ?? []}
+              <div class="files-head">
+                <span class="files-folder-name">Search: "{treeSearchQuery}"</span>
+                <span class="muted tabular-nums">
+                  {searchMatches.length} match{searchMatches.length === 1 ? '' : 'es'}
+                </span>
+              </div>
 
-            {#snippet nameCell(f: RemoteFileDto)}
-              <span class="browse-file-cell" title={f.name}>
-                <FileTypeIcon ext={f.ext} name={f.name} />
-                <span class="browse-file-name">{f.name}</span>
-              </span>
-            {/snippet}
+              {#snippet matchFileCell(m: BrowseSearchHitDto)}
+                <span class="browse-file-cell" title="{m.folder_path}\{m.file.name}">
+                  <FileTypeIcon ext={m.file.ext} name={m.file.name} />
+                  <span class="match-path-stack">
+                    <span class="browse-file-name">{m.file.name}</span>
+                    <button
+                      type="button"
+                      class="match-folder-link"
+                      onclick={() => {
+                        treeSearchInput = '';
+                        enterFolder(m.folder_path);
+                      }}
+                    >
+                      {m.folder_path}
+                    </button>
+                  </span>
+                </span>
+              {/snippet}
 
-            {#snippet qualCell(f: RemoteFileDto)}
-              <span class="tabular-nums">{formatAudioQuality(f)}</span>
-            {/snippet}
+              {#snippet matchQualCell(m: BrowseSearchHitDto)}
+                <span class="tabular-nums">{formatAudioQuality(m.file)}</span>
+              {/snippet}
 
-            {#snippet sizeCell(f: RemoteFileDto)}
-              <span class="tabular-nums">{formatBytes(f.size)}</span>
-            {/snippet}
+              {#snippet matchSizeCell(m: BrowseSearchHitDto)}
+                <span class="tabular-nums">{formatBytes(m.file.size)}</span>
+              {/snippet}
 
-            {#snippet lenCell(f: RemoteFileDto)}
-              <span class="tabular-nums">{formatDuration(f.duration)}</span>
-            {/snippet}
+              {#snippet matchDlCell(m: BrowseSearchHitDto)}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost btn-icon row-dl-btn"
+                  title="Download file"
+                  aria-label="Download {m.file.name}"
+                  onclick={() =>
+                    void transfersStore.enqueue({
+                      username: activeUser,
+                      virt_path: joinVirtPath(m.folder_path, m.file.name),
+                      size: m.file.size,
+                    })}
+                >
+                  <Download size={13} />
+                </button>
+              {/snippet}
 
-            {#snippet dlCell(f: RemoteFileDto)}
-              <button
-                type="button"
-                class="btn btn-sm btn-ghost btn-icon row-dl-btn"
-                title="Download file"
-                aria-label="Download {f.name}"
-                onclick={() => downloadFile(f)}
-              >
-                <Download size={13} />
-              </button>
-            {/snippet}
+              <DataTable
+                rows={searchMatches}
+                rowKey={(m) => `${m.folder_path}\0${m.file.name}`}
+                loading={searchTreeRes.loading}
+                loadingText="Searching cached share list..."
+                columns={[
+                  { key: 'name', label: 'File / Folder', width: '58%', cell: matchFileCell },
+                  { key: 'quality', label: 'Quality', width: '20%', cell: matchQualCell },
+                  { key: 'size', label: 'Size', align: 'right', width: '14%', cell: matchSizeCell },
+                  { key: 'dl', label: '', align: 'right', width: '44px', cell: matchDlCell },
+                ] satisfies Array<TableColumn<BrowseSearchHitDto>>}
+                emptyText="No matching files found in cached shares"
+              />
+            {:else}
+              <div class="files-head">
+                <span class="files-folder-name" title={currentPath}>{currentFolderName}</span>
+                <span class="muted tabular-nums">
+                  {files.length} file{files.length === 1 ? '' : 's'}
+                  {#if files.length > 0}
+                    · {formatBytes(currentFolderBytes)}
+                  {/if}
+                </span>
+              </div>
 
-            <DataTable
-              rows={files}
-              rowKey={(f) => f.name}
-              loading={childrenRes.loading}
-              loadingText="Loading folder contents..."
-              columns={[
-                { key: 'name', label: 'File', width: '48%', cell: nameCell },
-                { key: 'quality', label: 'Quality', width: '22%', cell: qualCell },
-                { key: 'size', label: 'Size', align: 'right', width: '14%', cell: sizeCell },
-                { key: 'len', label: 'Length', align: 'right', width: '10%', cell: lenCell },
-                { key: 'dl', label: '', align: 'right', width: '44px', cell: dlCell },
-              ] satisfies Array<TableColumn<RemoteFileDto>>}
-              onRowDoubleClick={downloadFile}
-              emptyText={treeRows.length > 0
-                ? 'Select a folder in the tree to view its files'
-                : 'No files in this directory'}
-            />
+              {#snippet nameCell(f: RemoteFileDto)}
+                <span class="browse-file-cell" title={f.name}>
+                  <FileTypeIcon ext={f.ext} name={f.name} />
+                  <span class="browse-file-name">{f.name}</span>
+                </span>
+              {/snippet}
+
+              {#snippet qualCell(f: RemoteFileDto)}
+                <span class="tabular-nums">{formatAudioQuality(f)}</span>
+              {/snippet}
+
+              {#snippet sizeCell(f: RemoteFileDto)}
+                <span class="tabular-nums">{formatBytes(f.size)}</span>
+              {/snippet}
+
+              {#snippet lenCell(f: RemoteFileDto)}
+                <span class="tabular-nums">{formatDuration(f.duration)}</span>
+              {/snippet}
+
+              {#snippet dlCell(f: RemoteFileDto)}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost btn-icon row-dl-btn"
+                  title="Download file"
+                  aria-label="Download {f.name}"
+                  onclick={() => downloadFile(f)}
+                >
+                  <Download size={13} />
+                </button>
+              {/snippet}
+
+              <DataTable
+                rows={files}
+                rowKey={(f) => f.name}
+                loading={childrenRes.loading}
+                loadingText="Loading folder contents..."
+                columns={[
+                  { key: 'name', label: 'File', width: '48%', cell: nameCell },
+                  { key: 'quality', label: 'Quality', width: '22%', cell: qualCell },
+                  { key: 'size', label: 'Size', align: 'right', width: '14%', cell: sizeCell },
+                  { key: 'len', label: 'Length', align: 'right', width: '10%', cell: lenCell },
+                  { key: 'dl', label: '', align: 'right', width: '44px', cell: dlCell },
+                ] satisfies Array<TableColumn<RemoteFileDto>>}
+                onRowDoubleClick={downloadFile}
+                emptyText={treeRows.length > 0
+                  ? 'Select a folder in the tree to view its files'
+                  : 'No files in this directory'}
+              />
+            {/if}
           </div>
         </div>
       {/if}
@@ -718,7 +884,52 @@
     flex-wrap: nowrap;
     overflow-x: auto;
     gap: 0.2rem;
+    flex: 1;
     min-width: 0;
+  }
+
+  .share-search-box {
+    position: relative;
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
+    width: 15rem;
+  }
+
+  :global(.share-search-ico) {
+    position: absolute;
+    left: 0.5rem;
+    color: var(--color-text-dim);
+    pointer-events: none;
+  }
+
+  .share-search-input {
+    padding-left: 1.65rem;
+    width: 100%;
+  }
+
+  .match-path-stack {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .match-folder-link {
+    border: none;
+    background: transparent;
+    padding: 0;
+    text-align: left;
+    font-size: 11px;
+    color: var(--color-text-muted);
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .match-folder-link:hover {
+    color: var(--color-accent);
+    text-decoration: underline;
   }
 
   .crumb {

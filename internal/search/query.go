@@ -60,6 +60,7 @@ type QueryParams struct {
 	SlotOnly      bool
 	PublicOnly    bool
 	Country       string
+	IsBuddy       func(username string) bool
 }
 
 // ResultItem is a denormalized search hit joined with its responding peer metadata.
@@ -69,6 +70,7 @@ type ResultItem struct {
 	UploadSpeed   uint32 `json:"upload_speed"`
 	QueueLen      uint32 `json:"queue_len"`
 	SlotAvailable bool   `json:"slot_available"`
+	IsBuddy       bool   `json:"is_buddy"`
 	Dir           string `json:"dir"`
 	Filename      string `json:"filename"`
 	Ext           string `json:"ext"`
@@ -316,7 +318,8 @@ func (s *Session) QueryResults(params QueryParams) QueryResult {
 	}
 	snap := s.snapshot()
 	totalHits := len(snap.hits)
-	companions := scanFolderCompanions(&snap, params.RequireExts, useRank && ranker.needsLog)
+	companions := scanFolderCompanions(&snap, params.RequireExts, useRank && ranker.needsLog, false)
+	peerBuddies := resolvePeerBuddies(snap.peers, params.IsBuddy)
 
 	matched := make([]uint32, 0, min(totalHits, 1024))
 	for i := range snap.hits {
@@ -369,10 +372,13 @@ func (s *Session) QueryResults(params QueryParams) QueryResult {
 		cmpID := func(ia, ib uint32) int {
 			if useRank {
 				a, b := snap.hits[ia], snap.hits[ib]
-				pa, pb := snap.peers[snap.hitPeerID(a)], snap.peers[snap.hitPeerID(b)]
+				pidA, pidB := snap.hitPeerID(a), snap.hitPeerID(b)
+				pa, pb := snap.peers[pidA], snap.peers[pidB]
+				buddyA := len(peerBuddies) > int(pidA) && peerBuddies[pidA]
+				buddyB := len(peerBuddies) > int(pidB) && peerBuddies[pidB]
 				if c := ranker.compareCandidates(
-					&snap, a, pa, companions.folderHasLog(a.FolderID),
-					b, pb, companions.folderHasLog(b.FolderID),
+					&snap, a, pa, companions.folderHasLog(a.FolderID), buddyA,
+					b, pb, companions.folderHasLog(b.FolderID), buddyB,
 				); c != 0 {
 					return c
 				}
@@ -392,7 +398,10 @@ func (s *Session) QueryResults(params QueryParams) QueryResult {
 	items := make([]ResultItem, len(pageIDs))
 	for i, idx := range pageIDs {
 		h := snap.hits[idx]
-		items[i] = makeResultItem(&snap, h, snap.peers[snap.hitPeerID(h)])
+		pid := snap.hitPeerID(h)
+		item := makeResultItem(&snap, h, snap.peers[pid])
+		item.IsBuddy = len(peerBuddies) > int(pid) && peerBuddies[pid]
+		items[i] = item
 	}
 
 	return QueryResult{

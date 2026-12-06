@@ -156,6 +156,56 @@ func (m *SharedFileListResponse) Pack() ([]byte, error) {
 	return CompressZlib(w.Bytes())
 }
 
+// BrowseStreamSink receives folders and files directly while streaming a SharedFileListResponse.
+type BrowseStreamSink interface {
+	BeginFolder(path string, isPrivate bool, fileCap int) int
+	AddFile(folderIdx int, name, ext string, size uint64, duration, bitrate, sampleRate uint32, bitDepth uint8, isVBR bool)
+}
+
+// UnpackSharedFileListResponseInto streams, decompresses, and parses a SharedFileListResponse
+// directly into sink without intermediate folder/file slice allocations or extra sorts.
+func UnpackSharedFileListResponseInto(
+	r io.Reader,
+	maxDecompressed int64,
+	sink BrowseStreamSink,
+	onProgress func(consumed int64),
+) error {
+	if sink == nil {
+		return errors.New("slsk: browse stream sink must not be nil")
+	}
+	sr, closeZlib, err := newZlibStreamReader(r, maxDecompressed)
+	if err != nil {
+		return err
+	}
+	defer closeZlib()
+
+	if err := sr.streamFoldersToSink(false, sink, onProgress); err != nil {
+		return err
+	}
+	hasMore, err := sr.hasRemaining()
+	if err != nil {
+		return err
+	}
+	if hasMore {
+		if _, err := sr.readUint32(); err != nil {
+			return err
+		}
+	}
+	hasMore, err = sr.hasRemaining()
+	if err != nil {
+		return err
+	}
+	if hasMore {
+		if err := sr.streamFoldersToSink(true, sink, onProgress); err != nil {
+			return err
+		}
+	}
+	if _, err := sr.hasRemaining(); err != nil {
+		return err
+	}
+	return nil
+}
+
 // UnpackSharedFileListResponse decompresses and parses a SharedFileListResponse body
 // subject to the 128 MiB decompression bomb guard.
 func UnpackSharedFileListResponse(zlibBody []byte) (*SharedFileListResponse, error) {
@@ -400,6 +450,81 @@ func (sr *streamReader) readFileAttributes() (FileAttributes, error) {
 	return attrs, nil
 }
 
+func (sr *streamReader) readOneFile() (SharedFile, error) {
+	code, err := sr.readUint8()
+	if err != nil {
+		return SharedFile{}, err
+	}
+	if code == 0 {
+		return SharedFile{}, ErrInvalidCode
+	}
+	path, err := sr.readString()
+	if err != nil {
+		return SharedFile{}, err
+	}
+	size, err := sr.readFileSize()
+	if err != nil {
+		return SharedFile{}, err
+	}
+	if err := sr.skipString(); err != nil {
+		return SharedFile{}, err
+	}
+	attrs, err := sr.readFileAttributes()
+	if err != nil {
+		return SharedFile{}, err
+	}
+	return SharedFile{
+		Code:  code,
+		Path:  path,
+		Size:  size,
+		Attrs: attrs,
+	}, nil
+}
+
+func (sr *streamReader) streamFoldersToSink(isPrivate bool, sink BrowseStreamSink, onProgress func(int64)) error {
+	count, err := sr.readUint32()
+	if err != nil {
+		return err
+	}
+	var lastReported int64
+	for range count {
+		dir, err := sr.readString()
+		if err != nil {
+			return err
+		}
+		fileCount, err := sr.readUint32()
+		if err != nil {
+			return err
+		}
+		folderIdx := sink.BeginFolder(dir, isPrivate, min(int(fileCount), 4096))
+		for range fileCount {
+			sf, err := sr.readOneFile()
+			if err != nil {
+				return err
+			}
+			sink.AddFile(
+				folderIdx,
+				sf.Path,
+				"",
+				sf.Size,
+				sf.Attrs.Length,
+				sf.Attrs.Bitrate,
+				sf.Attrs.SampleRate,
+				uint8(sf.Attrs.BitDepth),
+				sf.Attrs.VBR != 0,
+			)
+			if onProgress != nil && sr.consumed-lastReported >= 1<<20 {
+				lastReported = sr.consumed
+				onProgress(sr.consumed)
+			}
+		}
+	}
+	if onProgress != nil && sr.consumed != lastReported {
+		onProgress(sr.consumed)
+	}
+	return nil
+}
+
 func (sr *streamReader) readFiles() ([]SharedFile, error) {
 	count, err := sr.readUint32()
 	if err != nil {
@@ -407,34 +532,11 @@ func (sr *streamReader) readFiles() ([]SharedFile, error) {
 	}
 	files := make([]SharedFile, 0, min(int(count), 256))
 	for range count {
-		code, err := sr.readUint8()
+		sf, err := sr.readOneFile()
 		if err != nil {
 			return nil, err
 		}
-		if code == 0 {
-			return nil, ErrInvalidCode
-		}
-		path, err := sr.readString()
-		if err != nil {
-			return nil, err
-		}
-		size, err := sr.readFileSize()
-		if err != nil {
-			return nil, err
-		}
-		if err := sr.skipString(); err != nil {
-			return nil, err
-		}
-		attrs, err := sr.readFileAttributes()
-		if err != nil {
-			return nil, err
-		}
-		files = append(files, SharedFile{
-			Code:  code,
-			Path:  path,
-			Size:  size,
-			Attrs: attrs,
-		})
+		files = append(files, sf)
 	}
 	if len(files) > 1 {
 		slices.SortFunc(files, func(a, b SharedFile) int {

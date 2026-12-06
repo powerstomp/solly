@@ -22,6 +22,10 @@
       title: 'Folder has .log',
       hint: 'Prefer folders with a .log companion file',
     },
+    buddy: {
+      title: 'Buddy peer',
+      hint: 'Prefer peers on your buddies list',
+    },
     slot: {
       title: 'Free upload slot',
       hint: 'Prefer peers without a transfer queue',

@@ -51,9 +51,25 @@ type searchEvalConfig struct {
 	username          string
 }
 
+type browseResult struct {
+	tree *browse.Tree
+	err  error
+}
+
+type browseWaiter struct {
+	ch         chan browseResult
+	progressCh chan struct{}
+}
+
+type folderTokenKey struct {
+	username string
+	token    uint32
+}
+
 type daemon struct {
-	log     *slog.Logger
-	cfgPath string
+	log         *slog.Logger
+	cfgPath     string
+	enableDebug bool
 
 	cfgMu sync.RWMutex
 	cfg   config.Config
@@ -86,13 +102,14 @@ type daemon struct {
 	joinedRooms    map[string]struct{}
 	availableRooms []api.RoomInfo
 
-	userMetaMu      sync.RWMutex
-	userStats       map[string]slsk.UserStats
-	userInfo        map[string]*slsk.UserInfoResponse
-	userInfoWaiters map[string][]chan *slsk.UserInfoResponse
-	browseWaiters   map[string][]chan *browse.Tree
-	folderWaiters   map[string][]chan *slsk.FolderContentsResponse
-	folderTokenSeq  atomic.Uint32
+	userMetaMu         sync.RWMutex
+	userStats          map[string]slsk.UserStats
+	userInfo           map[string]*slsk.UserInfoResponse
+	userInfoWaiters    map[string][]chan *slsk.UserInfoResponse
+	browseWaiters      map[string][]*browseWaiter
+	folderWaiters      map[string][]chan *slsk.FolderContentsResponse
+	folderTokenWaiters map[folderTokenKey][]chan *slsk.FolderContentsResponse
+	folderTokenSeq     atomic.Uint32
 
 	shuttingDown   atomic.Bool
 	searchReplyCh  chan searchReplyTask
@@ -139,25 +156,30 @@ func newDaemon(ctx context.Context, logger *slog.Logger, cfgPath string, cfg con
 
 	sharesStore := shares.NewStore()
 	scanner := shares.NewScanner(metaCacheAdapter{db: db}, metaParserAdapter{})
-	browseMgr := browse.NewManager()
+	browseMgr := browse.NewManagerWithConfig(browse.ManagerConfig{
+		MaxTrees: 8,
+		MaxBytes: 256 << 20,
+		IdleTTL:  20 * time.Minute,
+	})
 
 	d := &daemon{
-		log:             logger,
-		cfgPath:         cfgPath,
-		cfg:             cfg.Clone(),
-		db:              db,
-		broker:          broker,
-		sharesStore:     sharesStore,
-		scanner:         scanner,
-		browseMgr:       browseMgr,
-		policy:          policy,
-		joinedRooms:     make(map[string]struct{}),
-		userStats:       make(map[string]slsk.UserStats),
-		userInfo:        make(map[string]*slsk.UserInfoResponse),
-		userInfoWaiters: make(map[string][]chan *slsk.UserInfoResponse),
-		browseWaiters:   make(map[string][]chan *browse.Tree),
-		folderWaiters:   make(map[string][]chan *slsk.FolderContentsResponse),
-		searchReplyCh:   make(chan searchReplyTask, searchReplyQueueSize),
+		log:                logger,
+		cfgPath:            cfgPath,
+		cfg:                cfg.Clone(),
+		db:                 db,
+		broker:             broker,
+		sharesStore:        sharesStore,
+		scanner:            scanner,
+		browseMgr:          browseMgr,
+		policy:             policy,
+		joinedRooms:        make(map[string]struct{}),
+		userStats:          make(map[string]slsk.UserStats),
+		userInfo:           make(map[string]*slsk.UserInfoResponse),
+		userInfoWaiters:    make(map[string][]chan *slsk.UserInfoResponse),
+		browseWaiters:      make(map[string][]*browseWaiter),
+		folderWaiters:      make(map[string][]chan *slsk.FolderContentsResponse),
+		folderTokenWaiters: make(map[folderTokenKey][]chan *slsk.FolderContentsResponse),
+		searchReplyCh:      make(chan searchReplyTask, searchReplyQueueSize),
 	}
 	d.searchMgr = search.NewManagerWithOptions(search.ManagerOptions{
 		Publisher: searchEventAdapter{d: d},
@@ -199,6 +221,9 @@ func (d *daemon) Start(ctx context.Context, noConnect, noScan bool) {
 	d.transferMgr.Start(bgCtx)
 	d.spawnBackground(func(ctx context.Context) {
 		d.searchMgr.Run(ctx)
+	})
+	d.spawnBackground(func(ctx context.Context) {
+		d.runBrowsePruneLoop(ctx)
 	})
 	for range searchReplyWorkers {
 		d.spawnBackground(func(ctx context.Context) {
@@ -274,6 +299,7 @@ func (d *daemon) httpHandler() http.Handler {
 	return api.NewHandler(
 		api.WithDependencies(deps),
 		api.WithUIHandler(webui.Handler()),
+		api.WithDebugHandlers(d.enableDebug),
 		api.WithSecurity(api.SecurityConfig{
 			ListenAddr:     cfg.HTTPListenAddr,
 			AuthToken:      cfg.HTTPAuthToken,
@@ -885,6 +911,22 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 			return &slsk.SharedFileListResponse{RawZlib: bc.publicZlib}, nil
 		},
 
+		OnSharedFileListStream: func(username string) (slsk.BrowseStreamSink, func(int64), func(error)) {
+			b := browse.NewBuilder(username, 0)
+			onProgress := func(_ int64) {
+				d.notifyBrowseProgress(username)
+			}
+			complete := func(err error) {
+				if err != nil {
+					d.failBrowseWaiters(username, err)
+					return
+				}
+				tree := b.Build()
+				d.publishBrowseTree(username, tree)
+			}
+			return b, onProgress, complete
+		},
+
 		OnSharedFileListResponse: func(username string, msg *slsk.SharedFileListResponse) {
 			b := browse.NewBuilder(username, len(msg.PublicFolders)+len(msg.PrivateFolders))
 			addShareFolders := func(src []slsk.ShareFolder, priv bool) {
@@ -898,20 +940,11 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 			addShareFolders(msg.PublicFolders, false)
 			addShareFolders(msg.PrivateFolders, true)
 			tree := b.Build()
-			d.browseMgr.Set(tree)
+			d.publishBrowseTree(username, tree)
+		},
 
-			d.userMetaMu.Lock()
-			waiters := d.browseWaiters[username]
-			delete(d.browseWaiters, username)
-			d.userMetaMu.Unlock()
-			for _, ch := range waiters {
-				ch <- tree
-			}
-
-			d.broker.Publish(events.TypeBrowseUpdated, api.BrowseUpdatedEvent{
-				Username:    username,
-				FolderCount: tree.FolderCount(),
-			})
+		OnSharedFileListError: func(username string, err error) {
+			d.failBrowseWaiters(username, err)
 		},
 
 		OnFolderContentsResponse: func(username string, msg *slsk.FolderContentsResponse) {
@@ -919,11 +952,27 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 				return
 			}
 			key := folderWaiterKey(username, msg.FolderPath)
+			tokKey := folderTokenKey{username: username, token: msg.Token}
 			d.userMetaMu.Lock()
-			waiters := d.folderWaiters[key]
-			delete(d.folderWaiters, key)
+			var pathWaiters, tokWaiters []chan *slsk.FolderContentsResponse
+			if msg.FolderPath != "" {
+				pathWaiters = d.folderWaiters[key]
+				delete(d.folderWaiters, key)
+			}
+			if msg.Token != 0 {
+				tokWaiters = d.folderTokenWaiters[tokKey]
+				delete(d.folderTokenWaiters, tokKey)
+			}
 			d.userMetaMu.Unlock()
-			for _, ch := range waiters {
+			sent := make(map[chan *slsk.FolderContentsResponse]struct{}, len(pathWaiters)+len(tokWaiters))
+			for _, ch := range pathWaiters {
+				sent[ch] = struct{}{}
+				ch <- msg
+			}
+			for _, ch := range tokWaiters {
+				if _, ok := sent[ch]; ok {
+					continue
+				}
 				ch <- msg
 			}
 		},
@@ -1167,8 +1216,63 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 	}
 }
 
+func (d *daemon) runBrowsePruneLoop(ctx context.Context) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.browseMgr.PruneExpired()
+		}
+	}
+}
+
+func (d *daemon) notifyBrowseProgress(username string) {
+	d.userMetaMu.RLock()
+	waiters := d.browseWaiters[username]
+	for _, w := range waiters {
+		select {
+		case w.progressCh <- struct{}{}:
+		default:
+		}
+	}
+	d.userMetaMu.RUnlock()
+}
+
+func (d *daemon) publishBrowseTree(username string, tree *browse.Tree) {
+	d.browseMgr.Set(tree)
+
+	d.userMetaMu.Lock()
+	waiters := d.browseWaiters[username]
+	delete(d.browseWaiters, username)
+	d.userMetaMu.Unlock()
+	for _, w := range waiters {
+		w.ch <- browseResult{tree: tree}
+	}
+
+	d.broker.Publish(events.TypeBrowseUpdated, api.BrowseUpdatedEvent{
+		Username:    username,
+		FolderCount: tree.FolderCount(),
+	})
+}
+
+func (d *daemon) failBrowseWaiters(username string, err error) {
+	if err == nil {
+		return
+	}
+	d.userMetaMu.Lock()
+	waiters := d.browseWaiters[username]
+	delete(d.browseWaiters, username)
+	d.userMetaMu.Unlock()
+	for _, w := range waiters {
+		w.ch <- browseResult{err: err}
+	}
+}
+
 func folderWaiterKey(username, folderPath string) string {
-	return username + "\x00" + folderPath
+	return username + "\x00" + slsk.NormalizeFolderKey(folderPath)
 }
 
 func (d *daemon) handleDownloadLifecycle(ctx context.Context, stage, username, virtPath string) {

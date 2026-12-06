@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"net/http"
+	"net/http/pprof"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
@@ -14,9 +15,10 @@ import (
 type Option func(*options)
 
 type options struct {
-	deps      Dependencies
-	security  SecurityConfig
-	uiHandler http.Handler
+	deps        Dependencies
+	security    SecurityConfig
+	uiHandler   http.Handler
+	enableDebug bool
 }
 
 // WithDependencies attaches backend services to the HTTP API.
@@ -37,6 +39,13 @@ func WithSecurity(sec SecurityConfig) Option {
 func WithUIHandler(h http.Handler) Option {
 	return func(o *options) {
 		o.uiHandler = h
+	}
+}
+
+// WithDebugHandlers mounts runtime debug/pprof endpoints under /debug/pprof/.
+func WithDebugHandlers(enable bool) Option {
+	return func(o *options) {
+		o.enableDebug = enable
 	}
 }
 
@@ -84,6 +93,14 @@ func NewAPI(opts ...Option) (http.Handler, huma.API) {
 	registerPeerRoutes(api, cfg.deps)
 	registerSSERoute(api, cfg.deps)
 
+	if cfg.enableDebug {
+		mux.HandleFunc("/debug/pprof/", pprof.Index)
+		mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	}
+
 	if cfg.uiHandler != nil {
 		mux.Handle("/", cfg.uiHandler)
 	}
@@ -114,6 +131,10 @@ func mapErr(err error) error {
 		return huma.Error400BadRequest(err.Error())
 	case errors.Is(err, ErrConflict), errors.Is(err, transfers.ErrInvalidState):
 		return huma.Error409Conflict(err.Error())
+	case errors.Is(err, ErrTooLarge):
+		return huma.NewError(http.StatusRequestEntityTooLarge, err.Error())
+	case errors.Is(err, ErrTimeout):
+		return huma.NewError(http.StatusGatewayTimeout, err.Error())
 	case errors.Is(err, ErrUnavailable):
 		return huma.Error503ServiceUnavailable(err.Error())
 	default:

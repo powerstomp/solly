@@ -3,6 +3,7 @@ package slsk
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -114,7 +115,7 @@ func (m *NetManager) SendPeer(ctx context.Context, username string, msg PeerMess
 	case *UserInfoRequest:
 		m.ExpectUserInfo(username)
 	case *FolderContentsRequest:
-		m.ExpectFolderContents(username, v.FolderPath)
+		m.ExpectFolderContentsToken(username, v.Token, v.FolderPath)
 	}
 
 	pc, err := m.getOrDialPeer(ctx, username)
@@ -726,15 +727,30 @@ func (m *NetManager) isSearchTokenAllowed(token uint32) bool {
 	return ok
 }
 
-func (m *NetManager) isFolderAllowed(username string, folderPath string) bool {
+func (m *NetManager) isFolderAllowed(username string, token uint32, folderPath string) bool {
 	if !m.cfg.StrictResponseFilter {
 		return true
 	}
 	now := time.Now()
 	m.peerMu.Lock()
-	exp, ok := m.allowedFolders[username+"\x00"+folderPath]
-	m.peerMu.Unlock()
-	return ok && now.Before(exp)
+	defer m.peerMu.Unlock()
+	if folderPath != "" {
+		if exp, ok := m.allowedFolders[username+"\x00"+NormalizeFolderKey(folderPath)]; ok && now.Before(exp) {
+			return true
+		}
+	}
+	if token != 0 {
+		if exp, ok := m.allowedFolderTokens[folderTokenKey{username: username, token: token}]; ok && now.Before(exp) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *NetManager) reportBrowseError(username string, err error) {
+	if err != nil && m.handlers.OnSharedFileListError != nil {
+		m.handlers.OnSharedFileListError(username, err)
+	}
 }
 
 func (m *NetManager) streamZlibPeerMessage(pc *peerConn, code uint32, msgLen uint32) bool {
@@ -745,7 +761,21 @@ func (m *NetManager) streamZlibPeerMessage(pc *peerConn, code uint32, msgLen uin
 			return false
 		}
 	}
-	if msgLen > maxSize || msgLen <= 4 {
+	if msgLen <= 4 {
+		if code == CodeSharedFileListResponse {
+			m.reportBrowseError(pc.username, ErrFrameTooSmall)
+		}
+		return false
+	}
+	if msgLen > maxSize {
+		if code == CodeSharedFileListResponse {
+			m.reportBrowseError(pc.username, fmt.Errorf(
+				"%w: compressed share list (%d MiB) exceeds max_browse_frame_mb (%d MiB)",
+				ErrFrameTooLarge,
+				(msgLen+(1<<20)-1)>>20,
+				maxSize>>20,
+			))
+		}
 		return false
 	}
 
@@ -763,8 +793,44 @@ func (m *NetManager) streamZlibPeerMessage(pc *peerConn, code uint32, msgLen uin
 	)
 	switch code {
 	case CodeSharedFileListResponse:
+		if m.handlers.OnSharedFileListStream != nil {
+			sink, onProgress, complete := m.handlers.OnSharedFileListStream(pc.username)
+			if sink != nil {
+				err = UnpackSharedFileListResponseInto(lr, m.cfg.MaxDecompressedBytes, sink, onProgress)
+				if err == nil {
+					_, err = io.Copy(io.Discard, lr)
+				} else if errors.Is(err, ErrDecompressedTooLarge) {
+					err = fmt.Errorf(
+						"%w: decompressed share list exceeds max_browse_decompressed_mb (%d MiB)",
+						err,
+						m.cfg.MaxDecompressedBytes>>20,
+					)
+				}
+				_ = pc.conn.SetReadDeadline(time.Time{})
+				if err != nil {
+					if complete != nil {
+						complete(err)
+					} else {
+						m.reportBrowseError(pc.username, err)
+					}
+					return false
+				}
+				pc.touch()
+				if complete != nil {
+					complete(nil)
+				}
+				return true
+			}
+		}
 		var msg *SharedFileListResponse
 		msg, err = UnpackSharedFileListResponseReader(lr, m.cfg.MaxDecompressedBytes)
+		if errors.Is(err, ErrDecompressedTooLarge) {
+			err = fmt.Errorf(
+				"%w: decompressed share list exceeds max_browse_decompressed_mb (%d MiB)",
+				err,
+				m.cfg.MaxDecompressedBytes>>20,
+			)
+		}
 		if err == nil && m.handlers.OnSharedFileListResponse != nil {
 			deliver = func() { m.handlers.OnSharedFileListResponse(pc.username, msg) }
 		}
@@ -781,8 +847,8 @@ func (m *NetManager) streamZlibPeerMessage(pc *peerConn, code uint32, msgLen uin
 	case CodeFolderContentsResponse:
 		var filter func(uint32, string) bool
 		if m.cfg.StrictResponseFilter {
-			filter = func(_ uint32, fp string) bool {
-				return m.isFolderAllowed(pc.username, fp)
+			filter = func(tok uint32, fp string) bool {
+				return m.isFolderAllowed(pc.username, tok, fp)
 			}
 		}
 		var msg *FolderContentsResponse
@@ -798,6 +864,9 @@ func (m *NetManager) streamZlibPeerMessage(pc *peerConn, code uint32, msgLen uin
 	}
 	_ = pc.conn.SetReadDeadline(time.Time{})
 	if err != nil {
+		if code == CodeSharedFileListResponse {
+			m.reportBrowseError(pc.username, err)
+		}
 		return false
 	}
 	pc.touch()

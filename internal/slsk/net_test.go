@@ -1080,3 +1080,124 @@ func TestNetManagerConcurrentSendPeerDuringCloseRaceFree(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+type mockBrowseSink struct {
+	folders int
+	files   int
+}
+
+func (s *mockBrowseSink) BeginFolder(_ string, _ bool, _ int) int {
+	s.folders++
+	return s.folders - 1
+}
+
+func (s *mockBrowseSink) AddFile(_ int, _, _ string, _ uint64, _, _, _ uint32, _ uint8, _ bool) {
+	s.files++
+}
+
+func TestNetManagerBrowseStreamErrorAndNormalizedFolder(t *testing.T) {
+	ms := startMockServer(t, func(c net.Conn, code uint32, _ []byte) {
+		if code == CodeLogin {
+			sendServerFrame(c, CodeLogin, packLoginSuccess("ok", netip.MustParseAddr("127.0.0.1")))
+		}
+	})
+
+	onlineCh := make(chan struct{}, 1)
+	streamDone := make(chan error, 4)
+	gotFolder := make(chan *FolderContentsResponse, 1)
+
+	nm := NewNetManager(Config{
+		ServerAddr:           ms.addr(),
+		Username:             "alice",
+		Password:             "pw",
+		ListenAddr:           "127.0.0.1:0",
+		DialTimeout:          time.Second,
+		MaxBrowseFrameBytes:  64,
+		MaxDecompressedBytes: 256,
+		StrictResponseFilter: true,
+	}, Handlers{
+		OnStateChange: func(state ConnState, _ error) {
+			if state == StateOnline {
+				select {
+				case onlineCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+		OnSharedFileListStream: func(_ string) (BrowseStreamSink, func(int64), func(error)) {
+			sink := &mockBrowseSink{}
+			return sink, nil, func(err error) {
+				streamDone <- err
+			}
+		},
+		OnSharedFileListError: func(_ string, err error) {
+			streamDone <- err
+		},
+		OnFolderContentsResponse: func(_ string, msg *FolderContentsResponse) {
+			gotFolder <- msg
+		},
+	})
+	if err := nm.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = nm.Close() }()
+	<-onlineCh
+
+	// 1. Oversized frame immediately delivers ErrFrameTooLarge via OnSharedFileListError.
+	nm.ExpectBrowse("bigpeer")
+	bigSFL, _ := (&SharedFileListResponse{
+		PublicFolders: []ShareFolder{{
+			Path: `Music\Huge`,
+			Files: []SharedFile{
+				{Code: 1, Path: "01 - A Very Long Track Filename To Exceed Tiny Frame Cap.flac", Size: 1000},
+				{Code: 1, Path: "02 - Another Long Track Filename To Exceed Tiny Frame Cap.flac", Size: 1000},
+			},
+		}},
+	}).Pack()
+	var d net.Dialer
+	c1, err := d.DialContext(t.Context(), "tcp", netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), nm.ListenPort()).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pi1, _ := (&PeerInit{InitUsername: "bigpeer", ConnType: ConnPeer}).Pack()
+	_ = WriteUint8Frame(c1, CodePeerInit, pi1)
+	_ = WriteUint32Frame(c1, CodeSharedFileListResponse, bigSFL)
+	_ = c1.Close()
+
+	select {
+	case bErr := <-streamDone:
+		if !errors.Is(bErr, ErrFrameTooLarge) {
+			t.Fatalf("expected ErrFrameTooLarge, got %v", bErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for immediate ErrFrameTooLarge browse callback")
+	}
+
+	// 2. FolderContentsResponse with mixed slashes/trailing slash matches normalized expectation + token.
+	nm.ExpectFolderContentsToken("folderpeer", 77, `Music\Sub\`)
+	fcrBody, _ := (&FolderContentsResponse{
+		Token:      77,
+		FolderPath: `music/sub`,
+		Folders: []ShareFolder{{
+			Path:  `music/sub`,
+			Files: []SharedFile{{Code: 1, Path: "01.flac", Size: 512}},
+		}},
+	}).Pack()
+	c2, err := d.DialContext(t.Context(), "tcp", netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), nm.ListenPort()).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pi2, _ := (&PeerInit{InitUsername: "folderpeer", ConnType: ConnPeer}).Pack()
+	_ = WriteUint8Frame(c2, CodePeerInit, pi2)
+	_ = WriteUint32Frame(c2, CodeFolderContentsResponse, fcrBody)
+	_ = c2.Close()
+
+	select {
+	case resp := <-gotFolder:
+		if resp.Token != 77 || len(resp.Folders) != 1 {
+			t.Fatalf("unexpected folder response: %+v", resp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for normalized FolderContentsResponse")
+	}
+}

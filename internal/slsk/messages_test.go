@@ -661,6 +661,105 @@ func TestUnpackFileSearchAndFolderContentsReader(t *testing.T) {
 	}
 }
 
+type sinkFolder struct {
+	dir       string
+	isPrivate bool
+	files     []SharedFile
+}
+
+type captureBrowseSink struct {
+	folders []sinkFolder
+}
+
+func (c *captureBrowseSink) BeginFolder(path string, isPrivate bool, fileCap int) int {
+	idx := len(c.folders)
+	c.folders = append(c.folders, sinkFolder{
+		dir:       path,
+		isPrivate: isPrivate,
+		files:     make([]SharedFile, 0, fileCap),
+	})
+	return idx
+}
+
+func (c *captureBrowseSink) AddFile(folderIdx int, name, _ string, size uint64, duration, bitrate, sampleRate uint32, bitDepth uint8, isVBR bool) {
+	var vbr uint32
+	if isVBR {
+		vbr = 1
+	}
+	c.folders[folderIdx].files = append(c.folders[folderIdx].files, SharedFile{
+		Code: 1,
+		Path: name,
+		Size: size,
+		Attrs: FileAttributes{
+			Length:     duration,
+			Bitrate:    bitrate,
+			SampleRate: sampleRate,
+			BitDepth:   uint32(bitDepth),
+			VBR:        vbr,
+		},
+	})
+}
+
+func TestUnpackSharedFileListResponseIntoMatchesReader(t *testing.T) {
+	orig := &SharedFileListResponse{
+		PublicFolders: []ShareFolder{{
+			Path: `Music\Public`,
+			Files: []SharedFile{{
+				Code: 1,
+				Path: "01 - Track.flac",
+				Size: 42_000,
+				Attrs: FileAttributes{
+					Length:     215,
+					SampleRate: 44100,
+					BitDepth:   16,
+				},
+			}},
+		}},
+		Unknown: 0,
+		PrivateFolders: []ShareFolder{{
+			Path: `Private\Set`,
+			Files: []SharedFile{{
+				Code: 1,
+				Path: "02 - Secret.mp3",
+				Size: 9_000,
+				Attrs: FileAttributes{
+					Length:  180,
+					Bitrate: 320,
+					VBR:     1,
+				},
+			}},
+		}},
+	}
+	packed, err := orig.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sink := &captureBrowseSink{}
+	var progressCalls int
+	if err := UnpackSharedFileListResponseInto(&oneByteReader{r: bytes.NewReader(packed)}, 1<<20, sink, func(_ int64) {
+		progressCalls++
+	}); err != nil {
+		t.Fatalf("UnpackSharedFileListResponseInto: %v", err)
+	}
+	if progressCalls == 0 {
+		t.Fatal("expected at least one progress callback")
+	}
+	if len(sink.folders) != 2 || sink.folders[0].isPrivate || !sink.folders[1].isPrivate {
+		t.Fatalf("unexpected sink folders: %+v", sink.folders)
+	}
+	if sink.folders[0].files[0].Path != "01 - Track.flac" || sink.folders[0].files[0].Attrs.BitDepth != 16 {
+		t.Fatalf("unexpected public file decoded: %+v", sink.folders[0].files[0])
+	}
+	if sink.folders[1].files[0].Path != "02 - Secret.mp3" || sink.folders[1].files[0].Attrs.VBR != 1 {
+		t.Fatalf("unexpected private file decoded: %+v", sink.folders[1].files[0])
+	}
+
+	if err := UnpackSharedFileListResponseInto(bytes.NewReader(packed), 16, &captureBrowseSink{}, nil); !errors.Is(err, ErrDecompressedTooLarge) {
+		t.Fatalf("expected ErrDecompressedTooLarge, got %v", err)
+	}
+}
+
 type oneByteReader struct{ r io.Reader }
 
 func (o *oneByteReader) Read(p []byte) (int, error) {

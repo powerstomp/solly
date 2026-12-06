@@ -8,17 +8,18 @@ import (
 
 // FolderGroup represents one directory from a responding peer in grouped search results.
 type FolderGroup struct {
-	Dir        string       `json:"dir"`
-	FileCount  int          `json:"file_count"`
-	TotalSize  uint64       `json:"total_size"`
-	Ext        string       `json:"ext"`
-	Bitrate    uint32       `json:"bitrate"`
-	SampleRate uint32       `json:"sample_rate"`
-	BitDepth   uint8        `json:"bit_depth"`
-	IsVBR      bool         `json:"is_vbr"`
-	IsPrivate  bool         `json:"is_private"`
-	HasLog     bool         `json:"has_log"`
-	Files      []ResultItem `json:"files"`
+	Dir             string       `json:"dir"`
+	FileCount       int          `json:"file_count"`
+	TotalSize       uint64       `json:"total_size"`
+	Ext             string       `json:"ext"`
+	Bitrate         uint32       `json:"bitrate"`
+	SampleRate      uint32       `json:"sample_rate"`
+	BitDepth        uint8        `json:"bit_depth"`
+	IsVBR           bool         `json:"is_vbr"`
+	IsPrivate       bool         `json:"is_private"`
+	HasLog          bool         `json:"has_log"`
+	HasMixedFormats bool         `json:"has_mixed_formats"`
+	Files           []ResultItem `json:"files"`
 }
 
 // UserGroup aggregates all matching folders and files for a single responding peer.
@@ -28,6 +29,7 @@ type UserGroup struct {
 	UploadSpeed   uint32        `json:"upload_speed"`
 	QueueLen      uint32        `json:"queue_len"`
 	SlotAvailable bool          `json:"slot_available"`
+	IsBuddy       bool          `json:"is_buddy"`
 	FolderCount   int           `json:"folder_count"`
 	FileCount     int           `json:"file_count"`
 	TotalSize     uint64        `json:"total_size"`
@@ -53,18 +55,20 @@ type GroupedQueryResult struct {
 }
 
 type folderNode struct {
-	folderID   uint32
-	totalSize  uint64
-	bestHit    uint32
-	isPrivate  bool
-	hasLog     bool
-	hitHead    int32
-	fileCount  int32
-	nextFolder int32
+	folderID        uint32
+	totalSize       uint64
+	bestHit         uint32
+	isPrivate       bool
+	hasLog          bool
+	hasMixedFormats bool
+	hitHead         int32
+	fileCount       int32
+	nextFolder      int32
 }
 
 type userNode struct {
 	peerID      uint32
+	isBuddy     bool
 	folderHead  int32
 	bestFolder  int32
 	folderCount int
@@ -85,7 +89,8 @@ func (s *Session) QueryGroupedResults(params QueryParams) GroupedQueryResult {
 		ranker = compileRanker(params.Rank)
 	}
 	snap := s.snapshot()
-	companions := scanFolderCompanions(&snap, params.RequireExts, true)
+	companions := scanFolderCompanions(&snap, params.RequireExts, true, true)
+	peerBuddies := resolvePeerBuddies(snap.peers, params.IsBuddy)
 
 	userIndex := make([]int32, len(snap.peers))
 	for i := range userIndex {
@@ -123,6 +128,7 @@ func (s *Session) QueryGroupedResults(params QueryParams) GroupedQueryResult {
 			userIndex[peerID] = ui
 			users = append(users, userNode{
 				peerID:     peerID,
+				isBuddy:    len(peerBuddies) > int(peerID) && peerBuddies[peerID],
 				folderHead: -1,
 				bestFolder: -1,
 			})
@@ -140,12 +146,13 @@ func (s *Session) QueryGroupedResults(params QueryParams) GroupedQueryResult {
 			fi = int32(len(folderSlab))
 			folderIndex[h.FolderID] = fi
 			folderSlab = append(folderSlab, folderNode{
-				folderID:   h.FolderID,
-				bestHit:    uint32(i),
-				isPrivate:  h.isPrivate(),
-				hasLog:     companions.folderHasLog(h.FolderID),
-				hitHead:    -1,
-				nextFolder: u.folderHead,
+				folderID:        h.FolderID,
+				bestHit:         uint32(i),
+				isPrivate:       h.isPrivate(),
+				hasLog:          companions.folderHasLog(h.FolderID),
+				hasMixedFormats: companions.folderHasMixedAudio(h.FolderID),
+				hitHead:         -1,
+				nextFolder:      u.folderHead,
 			})
 			u.folderHead = fi
 			u.folderCount++
@@ -266,8 +273,8 @@ func compareFolderNodes(
 	if useRank {
 		if c := ranker.compareCandidates(
 			snap,
-			snap.hits[fa.bestHit], p, fa.hasLog,
-			snap.hits[fb.bestHit], p, fb.hasLog,
+			snap.hits[fa.bestHit], p, fa.hasLog, false,
+			snap.hits[fb.bestHit], p, fb.hasLog, false,
 		); c != 0 {
 			return c
 		}
@@ -291,8 +298,8 @@ func compareRankedUsers(
 	fb := slab[b.bestFolder]
 	if c := ranker.compareCandidates(
 		snap,
-		snap.hits[fa.bestHit], pa, fa.hasLog,
-		snap.hits[fb.bestHit], pb, fb.hasLog,
+		snap.hits[fa.bestHit], pa, fa.hasLog, a.isBuddy,
+		snap.hits[fb.bestHit], pb, fb.hasLog, b.isBuddy,
 	); c != 0 {
 		return c
 	}
@@ -397,21 +404,24 @@ func buildUserGroupFromSlabs(
 
 		files := make([]ResultItem, len(hitIDs))
 		for j, hid := range hitIDs {
-			files[j] = makeResultItem(snap, snap.hits[hid], p)
+			it := makeResultItem(snap, snap.hits[hid], p)
+			it.IsBuddy = u.isBuddy
+			files[j] = it
 		}
 
 		folders[i] = FolderGroup{
-			Dir:        snap.dirString(fg.folderID),
-			FileCount:  len(files),
-			TotalSize:  fg.totalSize,
-			Ext:        snap.extString(fBest.ExtID),
-			Bitrate:    fBest.Bitrate,
-			SampleRate: fBest.SampleRate,
-			BitDepth:   fBest.BitDepth,
-			IsVBR:      fBest.isVBR(),
-			IsPrivate:  fg.isPrivate,
-			HasLog:     fg.hasLog,
-			Files:      files,
+			Dir:             snap.dirString(fg.folderID),
+			FileCount:       len(files),
+			TotalSize:       fg.totalSize,
+			Ext:             snap.extString(fBest.ExtID),
+			Bitrate:         fBest.Bitrate,
+			SampleRate:      fBest.SampleRate,
+			BitDepth:        fBest.BitDepth,
+			IsVBR:           fBest.isVBR(),
+			IsPrivate:       fg.isPrivate,
+			HasLog:          fg.hasLog,
+			HasMixedFormats: fg.hasMixedFormats,
+			Files:           files,
 		}
 	}
 
@@ -421,6 +431,7 @@ func buildUserGroupFromSlabs(
 		UploadSpeed:   p.UploadSpeed,
 		QueueLen:      p.QueueLen,
 		SlotAvailable: p.SlotAvailable,
+		IsBuddy:       u.isBuddy,
 		FolderCount:   len(folders),
 		FileCount:     u.fileCount,
 		TotalSize:     u.totalSize,

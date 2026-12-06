@@ -140,6 +140,31 @@ type browseRefreshInput struct {
 	Username string `path:"username" minLength:"1"`
 }
 
+type listCachedBrowsesOutput struct {
+	Body struct {
+		Items []CachedBrowseDTO `json:"items"`
+	}
+}
+
+type browseFolderInput struct {
+	Username string `path:"username" minLength:"1"`
+	Path     string `query:"path" minLength:"1"`
+}
+
+type browseFolderOutput struct {
+	Body BrowseFolderDTO
+}
+
+type browseSearchInput struct {
+	Username string `path:"username" minLength:"1"`
+	Query    string `query:"q" minLength:"1"`
+	Limit    int    `query:"limit" minimum:"1" maximum:"500" default:"100"`
+}
+
+type browseSearchOutput struct {
+	Body BrowseSearchDTO
+}
+
 type downloadFolderInput struct {
 	Username string `path:"username" minLength:"1"`
 	Body     DownloadFolderRequest
@@ -365,6 +390,39 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 
 func registerBrowseRoutes(api huma.API, deps Dependencies) {
 	huma.Register(api, huma.Operation{
+		OperationID: "list-cached-browses",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/browse",
+		Summary:     "List cached remote user browse sessions currently in memory",
+		Tags:        []string{"Browse"},
+	}, func(ctx context.Context, _ *struct{}) (*listCachedBrowsesOutput, error) {
+		if deps.Browse == nil {
+			return nil, mapErr(ErrUnavailable)
+		}
+		items := deps.Browse.ListCached(ctx)
+		if items == nil {
+			items = []CachedBrowseDTO{}
+		}
+		out := &listCachedBrowsesOutput{}
+		out.Body.Items = items
+		return out, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "close-browse-user",
+		Method:      http.MethodDelete,
+		Path:        "/api/v1/browse/{username}",
+		Summary:     "Evict a cached remote user browse tree from memory",
+		Tags:        []string{"Browse"},
+	}, func(ctx context.Context, in *browseRefreshInput) (*statusMessageOutput, error) {
+		if deps.Browse == nil {
+			return nil, mapErr(ErrUnavailable)
+		}
+		deps.Browse.CloseCached(ctx, in.Username)
+		return okStatus(), nil
+	})
+
+	huma.Register(api, huma.Operation{
 		OperationID: "browse-user",
 		Method:      http.MethodGet,
 		Path:        "/api/v1/browse/{username}",
@@ -382,6 +440,46 @@ func registerBrowseRoutes(api huma.API, deps Dependencies) {
 			tree.Folders = []BrowseFolderDTO{}
 		}
 		return &browseOutput{Body: tree}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "browse-user-folder",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/browse/{username}/folder",
+		Summary:     "Fetch contents of a single remote folder without fetching the user's full share list",
+		Tags:        []string{"Browse"},
+	}, func(ctx context.Context, in *browseFolderInput) (*browseFolderOutput, error) {
+		if deps.Browse == nil {
+			return nil, mapErr(ErrUnavailable)
+		}
+		folder, err := deps.Browse.GetFolder(ctx, in.Username, in.Path)
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		if folder.Files == nil {
+			folder.Files = []RemoteFileDTO{}
+		}
+		return &browseFolderOutput{Body: folder}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "search-browse-user",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/browse/{username}/search",
+		Summary:     "Search files inside a remote user's cached browse tree",
+		Tags:        []string{"Browse"},
+	}, func(ctx context.Context, in *browseSearchInput) (*browseSearchOutput, error) {
+		if deps.Browse == nil {
+			return nil, mapErr(ErrUnavailable)
+		}
+		res, err := deps.Browse.SearchTree(ctx, in.Username, in.Query, in.Limit)
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		if res.Matches == nil {
+			res.Matches = []BrowseSearchHitDTO{}
+		}
+		return &browseSearchOutput{Body: res}, nil
 	})
 
 	huma.Register(api, huma.Operation{

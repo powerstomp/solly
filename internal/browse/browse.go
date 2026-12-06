@@ -3,11 +3,13 @@ package browse
 
 import (
 	"bytes"
+	"cmp"
 	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 	"unsafe"
 
@@ -454,18 +456,43 @@ func (t *Tree) Search(query string, limit int) []SearchMatch {
 	if len(includes) == 0 && len(suffixes) == 0 {
 		return nil
 	}
+	// Check longer/more selective include terms first so non-matching folders & files reject early.
+	slices.SortFunc(includes, func(a, b string) int {
+		return cmp.Compare(len(b), len(a))
+	})
 
-	var matches []SearchMatch
-	var tokenBuf []string
+	var (
+		matches      []SearchMatch
+		tokenBuf     []string
+		scratch      []byte
+		dirLower     []byte
+		joinedBuf    []byte
+		nameLowerBuf []byte
+	)
 	for _, folder := range t.folders {
 		dir := t.dirBytes(folder)
-		if dirContainsAnyFold(dir, excludes) {
+		dirLowerReady := false
+		dirMatches := func(needleLower string) bool {
+			return containsFoldBytesScratch(dir, needleLower, &dirLower, &dirLowerReady)
+		}
+		if dirContainsAnyFoldScratch(excludes, dirMatches) {
 			continue
 		}
+
+		// Evaluate folder-level include/exclude hits once per folder instead of per file.
+		var folderIncMask uint64
+		if len(includes) <= 64 {
+			for idx, inc := range includes {
+				if !strings.ContainsRune(inc, '\\') && dirMatches(inc) {
+					folderIncMask |= uint64(1) << idx
+				}
+			}
+		}
+
 		end := folder.fileStart + folder.fileCount
 		for _, cf := range t.files[folder.fileStart:end] {
 			name := t.nameBytes(cf)
-			if !matchesBrowseArena(dir, name, excludes, includes, suffixes, &tokenBuf) {
+			if !matchesBrowseArenaFast(dir, name, excludes, includes, folderIncMask, suffixes, &tokenBuf, &scratch, &dirLower, &dirLowerReady, &joinedBuf, &nameLowerBuf) {
 				continue
 			}
 			matches = append(matches, SearchMatch{
@@ -481,35 +508,58 @@ func (t *Tree) Search(query string, limit int) []SearchMatch {
 	return matches
 }
 
-func dirContainsAnyFold(dir []byte, excludes []string) bool {
-	if len(excludes) == 0 {
-		return false
-	}
+func dirContainsAnyFoldScratch(excludes []string, dirMatches func(string) bool) bool {
 	for _, exc := range excludes {
-		if containsFoldBytes(dir, exc) {
+		if !strings.ContainsRune(exc, '\\') && dirMatches(exc) {
 			return true
 		}
 	}
 	return false
 }
 
-func matchesBrowseArena(dir, name []byte, excludes, includes, suffixes []string, tokBuf *[]string) bool {
+func matchesBrowseArenaFast(
+	dir, name []byte,
+	excludes, includes []string,
+	folderIncMask uint64,
+	suffixes []string,
+	tokBuf *[]string,
+	scratch, dirLower *[]byte,
+	dirLowerReady *bool,
+	joinedBuf, nameLowerBuf *[]byte,
+) bool {
+	nameLowerReady := false
 	for _, exc := range excludes {
-		if containsFoldJoined(dir, '\\', name, exc) {
+		if strings.ContainsRune(exc, '\\') {
+			if containsFoldJoinedScratch(dir, '\\', name, exc, dirLower, dirLowerReady, joinedBuf) {
+				return false
+			}
+		} else if containsFoldBytesScratch(name, exc, nameLowerBuf, &nameLowerReady) {
 			return false
 		}
 	}
-	for _, inc := range includes {
-		if !containsFoldJoined(dir, '\\', name, inc) {
-			return false
+
+	for idx, inc := range includes {
+		if idx < 64 && folderIncMask&(uint64(1)<<idx) != 0 {
+			continue
+		}
+		if strings.ContainsRune(inc, '\\') {
+			if !containsFoldJoinedScratch(dir, '\\', name, inc, dirLower, dirLowerReady, joinedBuf) {
+				return false
+			}
+		} else if !containsFoldBytesScratch(name, inc, nameLowerBuf, &nameLowerReady) {
+			// Skip re-checking dir when folderIncMask already checked idx < 64.
+			if idx < 64 || !containsFoldBytesScratch(dir, inc, dirLower, dirLowerReady) {
+				return false
+			}
 		}
 	}
+
 	if len(suffixes) > 0 {
-		full := make([]byte, 0, len(dir)+1+len(name))
-		full = append(full, dir...)
-		full = append(full, '\\')
-		full = append(full, name...)
-		*tokBuf = shares.AppendTokens((*tokBuf)[:0], strings.ToLower(string(full)))
+		*scratch = append((*scratch)[:0], dir...)
+		*scratch = append(*scratch, '\\')
+		*scratch = append(*scratch, name...)
+		appendLowerBytes(joinedBuf, *scratch)
+		*tokBuf = shares.AppendTokens((*tokBuf)[:0], bytesStringRO(*joinedBuf))
 		for _, suf := range suffixes {
 			found := false
 			for _, tok := range *tokBuf {
@@ -526,15 +576,42 @@ func matchesBrowseArena(dir, name []byte, excludes, includes, suffixes []string,
 	return true
 }
 
-func containsFoldBytes(s []byte, needleLower string) bool {
+func appendLowerBytes(dst *[]byte, src []byte) {
+	buf := (*dst)[:0]
+	if cap(buf) < len(src) {
+		buf = make([]byte, 0, len(src))
+	}
+	for i := 0; i < len(src); {
+		b := src[i]
+		if b < utf8.RuneSelf {
+			buf = append(buf, asciiLower(b))
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRune(src[i:])
+		buf = utf8.AppendRune(buf, unicode.ToLower(r))
+		i += sz
+	}
+	*dst = buf
+}
+
+func bytesStringRO(b []byte) string {
+	return unsafe.String(unsafe.SliceData(b), len(b))
+}
+
+func containsFoldBytesScratch(s []byte, needleLower string, lowerCache *[]byte, lowerReady *bool) bool {
 	if needleLower == "" {
 		return true
 	}
-	if len(s) < len(needleLower) {
+	if len(s) < len(needleLower) && !hasNonASCIIBytes(s) {
 		return false
 	}
 	if hasNonASCII(needleLower) || hasNonASCIIBytes(s) {
-		return strings.Contains(strings.ToLower(string(s)), needleLower)
+		if !*lowerReady {
+			appendLowerBytes(lowerCache, s)
+			*lowerReady = true
+		}
+		return bytes.Contains(*lowerCache, unsafe.Slice(unsafe.StringData(needleLower), len(needleLower)))
 	}
 	first := needleLower[0]
 	limit := len(s) - len(needleLower)
@@ -556,44 +633,20 @@ func containsFoldBytes(s []byte, needleLower string) bool {
 	return false
 }
 
-func containsFoldJoined(a []byte, sep byte, b []byte, needleLower string) bool {
+func containsFoldJoinedScratch(a []byte, sep byte, b []byte, needleLower string, _ *[]byte, _ *bool, scratch *[]byte) bool {
 	if needleLower == "" {
 		return true
 	}
-	totalLen := len(a) + 1 + len(b)
-	if totalLen < len(needleLower) {
-		return false
+	*scratch = append((*scratch)[:0], a...)
+	*scratch = append(*scratch, sep)
+	*scratch = append(*scratch, b...)
+	ready := false
+	var lowered []byte
+	if hasNonASCII(needleLower) || hasNonASCIIBytes(*scratch) {
+		appendLowerBytes(&lowered, *scratch)
+		return bytes.Contains(lowered, unsafe.Slice(unsafe.StringData(needleLower), len(needleLower)))
 	}
-	if hasNonASCII(needleLower) || hasNonASCIIBytes(a) || hasNonASCIIBytes(b) {
-		return strings.Contains(strings.ToLower(string(a)+string(sep)+string(b)), needleLower)
-	}
-	byteAt := func(idx int) byte {
-		if idx < len(a) {
-			return a[idx]
-		}
-		if idx == len(a) {
-			return sep
-		}
-		return b[idx-len(a)-1]
-	}
-	first := needleLower[0]
-	limit := totalLen - len(needleLower)
-	for i := 0; i <= limit; i++ {
-		if asciiLower(byteAt(i)) != first {
-			continue
-		}
-		match := true
-		for j := 1; j < len(needleLower); j++ {
-			if asciiLower(byteAt(i+j)) != needleLower[j] {
-				match = false
-				break
-			}
-		}
-		if match {
-			return true
-		}
-	}
-	return false
+	return containsFoldBytesScratch(*scratch, needleLower, &lowered, &ready)
 }
 
 func hasNonASCII(s string) bool {
@@ -621,53 +674,234 @@ func asciiLower(b byte) byte {
 	return b
 }
 
-// Manager caches parsed remote browse trees keyed by username.
-type Manager struct {
-	mu    sync.RWMutex
-	trees map[string]*Tree
+// ApproxBytes returns the approximate heap memory held by t's backing slices and arenas.
+func (t *Tree) ApproxBytes() int64 {
+	if t == nil {
+		return 0
+	}
+	total := int64(cap(t.folders))*int64(unsafe.Sizeof(compactFolder{})) +
+		int64(cap(t.files))*int64(unsafe.Sizeof(compactFile{})) +
+		int64(cap(t.dirArena)) +
+		int64(cap(t.nameArena)) +
+		int64(cap(t.exts))*int64(unsafe.Sizeof(""))
+	for _, s := range t.exts {
+		total += int64(len(s))
+	}
+	return total
 }
 
-// NewManager creates an empty browse tree manager.
+// ManagerConfig bounds in-memory browse cache capacity and idle lifetime.
+type ManagerConfig struct {
+	MaxTrees int
+	MaxBytes int64
+	IdleTTL  time.Duration
+	Now      func() time.Time
+}
+
+// CachedUser describes one cached browse tree and its resource footprint.
+type CachedUser struct {
+	Username    string    `json:"username"`
+	FetchedAt   time.Time `json:"fetched_at"`
+	LastUsedAt  time.Time `json:"last_used_at"`
+	NumFolders  int       `json:"num_folders"`
+	NumFiles    int       `json:"num_files"`
+	TotalSize   uint64    `json:"total_size"`
+	ApproxBytes int64     `json:"approx_bytes"`
+}
+
+type cacheEntry struct {
+	tree        *Tree
+	stats       TreeStats
+	approxBytes int64
+	lastUsed    time.Time
+}
+
+// Manager caches parsed remote browse trees keyed by username with optional LRU and idle TTL eviction.
+type Manager struct {
+	mu    sync.Mutex
+	cfg   ManagerConfig
+	trees map[string]*cacheEntry
+	total int64
+}
+
+// NewManager creates an unbounded browse tree manager.
 func NewManager() *Manager {
+	return NewManagerWithConfig(ManagerConfig{})
+}
+
+// NewManagerWithConfig creates a browse tree manager with bounded LRU, byte budget, and idle TTL eviction.
+func NewManagerWithConfig(cfg ManagerConfig) *Manager {
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
 	return &Manager{
-		trees: make(map[string]*Tree),
+		cfg:   cfg,
+		trees: make(map[string]*cacheEntry),
 	}
 }
 
-// Set stores or replaces the cached browse tree for tree.Username.
+func (m *Manager) now() time.Time {
+	if m.cfg.Now != nil {
+		return m.cfg.Now()
+	}
+	return time.Now()
+}
+
+func (m *Manager) isExpired(entry *cacheEntry, now time.Time) bool {
+	return m.cfg.IdleTTL > 0 && now.Sub(entry.lastUsed) >= m.cfg.IdleTTL
+}
+
+func (m *Manager) deleteLocked(username string) bool {
+	entry, ok := m.trees[username]
+	if !ok {
+		return false
+	}
+	m.total -= entry.approxBytes
+	delete(m.trees, username)
+	return true
+}
+
+func (m *Manager) pruneExpiredLocked(now time.Time) int {
+	if m.cfg.IdleTTL <= 0 {
+		return 0
+	}
+	removed := 0
+	for user, entry := range m.trees {
+		if m.isExpired(entry, now) {
+			m.total -= entry.approxBytes
+			delete(m.trees, user)
+			removed++
+		}
+	}
+	return removed
+}
+
+func (m *Manager) evictOverBudgetLocked(keepUser string) {
+	for {
+		overCount := m.cfg.MaxTrees > 0 && len(m.trees) > m.cfg.MaxTrees
+		overBytes := m.cfg.MaxBytes > 0 && m.total > m.cfg.MaxBytes && len(m.trees) > 1
+		if !overCount && !overBytes {
+			return
+		}
+		var oldestUser string
+		var oldestTime time.Time
+		for user, entry := range m.trees {
+			if user == keepUser && len(m.trees) > 1 {
+				continue
+			}
+			if oldestUser == "" || entry.lastUsed.Before(oldestTime) {
+				oldestUser = user
+				oldestTime = entry.lastUsed
+			}
+		}
+		if oldestUser == "" {
+			return
+		}
+		m.deleteLocked(oldestUser)
+	}
+}
+
+// Set stores or replaces the cached browse tree for tree.Username and enforces cache bounds.
 func (m *Manager) Set(tree *Tree) {
 	if tree == nil || tree.Username == "" {
 		return
 	}
+	now := m.now()
+	entry := &cacheEntry{
+		tree:        tree,
+		stats:       tree.Stats(),
+		approxBytes: tree.ApproxBytes(),
+		lastUsed:    now,
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.trees[tree.Username] = tree
+	m.pruneExpiredLocked(now)
+	if prev, ok := m.trees[tree.Username]; ok {
+		m.total -= prev.approxBytes
+	}
+	m.trees[tree.Username] = entry
+	m.total += entry.approxBytes
+	m.evictOverBudgetLocked(tree.Username)
 }
 
-// Get retrieves the cached browse tree for username.
+// Get retrieves the cached browse tree for username and refreshes its LRU timestamp.
 func (m *Manager) Get(username string) (*Tree, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	t, ok := m.trees[username]
-	return t, ok
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.trees[username]
+	if !ok {
+		return nil, false
+	}
+	if m.isExpired(entry, now) {
+		m.deleteLocked(username)
+		return nil, false
+	}
+	entry.lastUsed = now
+	return entry.tree, true
 }
 
 // Remove deletes the cached browse tree for username.
 func (m *Manager) Remove(username string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.trees[username]; !ok {
-		return false
+	return m.deleteLocked(username)
+}
+
+// Clear removes all cached browse trees.
+func (m *Manager) Clear() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	clear(m.trees)
+	m.total = 0
+}
+
+// PruneExpired drops all cached browse trees that have exceeded IdleTTL.
+func (m *Manager) PruneExpired() int {
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.pruneExpiredLocked(now)
+}
+
+// ListCached returns cached browse tree metadata ordered most-recently-used first.
+func (m *Manager) ListCached() []CachedUser {
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneExpiredLocked(now)
+	out := make([]CachedUser, 0, len(m.trees))
+	for user, entry := range m.trees {
+		out = append(out, CachedUser{
+			Username:    user,
+			FetchedAt:   entry.tree.FetchedAt,
+			LastUsedAt:  entry.lastUsed,
+			NumFolders:  entry.stats.NumFolders,
+			NumFiles:    entry.stats.NumFiles,
+			TotalSize:   entry.stats.TotalSize,
+			ApproxBytes: entry.approxBytes,
+		})
 	}
-	delete(m.trees, username)
-	return true
+	slices.SortFunc(out, func(a, b CachedUser) int {
+		if c := b.LastUsedAt.Compare(a.LastUsedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Username, b.Username)
+	})
+	return out
 }
 
 // ListUsers returns sorted usernames currently cached in the manager.
 func (m *Manager) ListUsers() []string {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	users := slices.Collect(maps.Keys(m.trees))
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pruneExpiredLocked(now)
+	users := make([]string, 0, len(m.trees))
+	for user := range m.trees {
+		users = append(users, user)
+	}
 	slices.Sort(users)
 	return users
 }

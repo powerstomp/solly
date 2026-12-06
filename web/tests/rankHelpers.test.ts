@@ -20,7 +20,7 @@ describe('rankHelpers', () => {
 
   test('serializes default rank spec in order', () => {
     const cfg = createDefaultRankConfig();
-    expect(serializeRankSpec(cfg)).toBe('format:flac|lossless,bitdepth:16,log,slot,speed');
+    expect(serializeRankSpec(cfg)).toBe('format:flac|lossless,bitdepth:16,log,buddy,slot,speed');
   });
 
   test('serializes custom order and bit depth', () => {
@@ -29,11 +29,11 @@ describe('rankHelpers', () => {
     cfg.bitDepth = '24';
     // Move 'log' (index 2) up above 'bitdepth' (index 1)
     cfg.rules = moveRankRule(cfg.rules, 2, -1);
-    expect(serializeRankSpec(cfg)).toBe('format:opus|flac,log,bitdepth:24,slot,speed');
+    expect(serializeRankSpec(cfg)).toBe('format:opus|flac,log,bitdepth:24,buddy,slot,speed');
 
-    // Drag 'speed' (index 4) to top (index 0)
-    cfg.rules = reorderRankRule(cfg.rules, 4, 0);
-    expect(serializeRankSpec(cfg)).toBe('speed,format:opus|flac,log,bitdepth:24,slot');
+    // Drag 'speed' (index 5) to top (index 0)
+    cfg.rules = reorderRankRule(cfg.rules, 5, 0);
+    expect(serializeRankSpec(cfg)).toBe('speed,format:opus|flac,log,bitdepth:24,buddy,slot');
   });
 
   test('normalizes incomplete persisted preferences safely', () => {
@@ -49,6 +49,7 @@ describe('rankHelpers', () => {
       'log',
       'format',
       'bitdepth',
+      'buddy',
       'slot',
       'speed',
       'queue',

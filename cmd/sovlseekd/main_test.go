@@ -705,13 +705,48 @@ func TestBrowseDownloadFolderCachedAndOfflineError(t *testing.T) {
 		t.Fatalf("queued %d files, want 3 (full folder)", len(snaps))
 	}
 
+	// Verify Exts and Files filters select subsets cleanly (e.g. mixed FLAC + MP3 folders).
+	d.browseMgr.Set(browse.NewTree("mixedpeer", []browse.Folder{{
+		Path: `Music\Mixed`,
+		Files: []browse.RemoteFile{
+			{Name: "01.flac", Ext: "flac", Size: 300},
+			{Name: "01.mp3", Ext: "mp3", Size: 100},
+			{Name: "rip.log", Ext: "log", Size: 20},
+		},
+	}}))
+	flacOnly, err := svc.DownloadFolder(ctx, "mixedpeer", api.DownloadFolderRequest{
+		FolderPath: `Music\Mixed`,
+		Exts:       []string{"flac", "log"},
+	})
+	if err != nil || len(flacOnly) != 2 {
+		t.Fatalf("DownloadFolder with Exts filter = %d (%+v), err=%v; want 2", len(flacOnly), flacOnly, err)
+	}
+	exactFile, err := svc.DownloadFolder(ctx, "mixedpeer", api.DownloadFolderRequest{
+		FolderPath: `Music\Mixed`,
+		Files:      []string{"01.mp3"},
+	})
+	if err != nil || len(exactFile) != 1 || !strings.HasSuffix(exactFile[0].VirtPath, "01.mp3") {
+		t.Fatalf("DownloadFolder with Files filter unexpected: %+v err=%v", exactFile, err)
+	}
+
 	if _, err := svc.DownloadFolder(ctx, "uncached_peer", api.DownloadFolderRequest{
 		FolderPath: `Music\Unknown`,
 	}); !errors.Is(err, api.ErrUnavailable) {
 		t.Fatalf("expected ErrUnavailable when offline & uncached, got %v", err)
 	}
 
-	// Verify OnFolderContentsResponse wakes waiting folder fetches.
+	// Verify ListCached / SearchTree / CloseCached lifecycle.
+	if cached := svc.ListCached(ctx); len(cached) == 0 {
+		t.Fatal("expected cached browse entries")
+	}
+	if srch, err := svc.SearchTree(ctx, "mixedpeer", "flac", 10); err != nil || len(srch.Matches) != 1 {
+		t.Fatalf("SearchTree unexpected: %+v err=%v", srch, err)
+	}
+	if !svc.CloseCached(ctx, "mixedpeer") || svc.CloseCached(ctx, "mixedpeer") {
+		t.Fatal("CloseCached should succeed once then return false")
+	}
+
+	// Verify OnFolderContentsResponse wakes waiting folder fetches with normalized slashes.
 	ch := make(chan *slsk.FolderContentsResponse, 1)
 	wKey := folderWaiterKey("peer1", `Music\SA-002`)
 	d.userMetaMu.Lock()
@@ -719,9 +754,9 @@ func TestBrowseDownloadFolderCachedAndOfflineError(t *testing.T) {
 	d.userMetaMu.Unlock()
 	d.slskHandlers().OnFolderContentsResponse("peer1", &slsk.FolderContentsResponse{
 		Token:      42,
-		FolderPath: `Music\SA-002`,
+		FolderPath: `music/sa-002/`,
 		Folders: []slsk.ShareFolder{{
-			Path:  `Music\SA-002`,
+			Path:  `music/sa-002`,
 			Files: []slsk.SharedFile{{Path: "01.flac", Size: 123}},
 		}},
 	})

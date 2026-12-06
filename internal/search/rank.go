@@ -7,7 +7,7 @@ import (
 )
 
 // DefaultRankSpec defines the default priority chain for SortRank ("Recommended").
-const DefaultRankSpec = "format:flac|lossless,bitdepth:16,log,slot,speed"
+const DefaultRankSpec = "format:flac|lossless,bitdepth:16,log,buddy,slot,speed"
 
 type rankRuleKind uint8
 
@@ -16,6 +16,7 @@ const (
 	rankRuleBitDepth16
 	rankRuleBitDepth24
 	rankRuleHasLog
+	rankRuleBuddy
 	rankRuleFreeSlot
 	rankRuleSpeed
 	rankRuleQueue
@@ -61,6 +62,8 @@ func parseRankRule(token string) (rankRule, bool) {
 	switch {
 	case lower == "log" || lower == "has_log":
 		return rankRule{kind: rankRuleHasLog}, true
+	case lower == "buddy" || lower == "buddies" || lower == "is_buddy":
+		return rankRule{kind: rankRuleBuddy}, true
 	case lower == "slot" || lower == "free_slot":
 		return rankRule{kind: rankRuleFreeSlot}, true
 	case lower == "speed":
@@ -151,8 +154,8 @@ func compareBoolBest(a, b bool) int {
 // compareCandidates compares two hits/folders best-first (< 0 means A ranks above B).
 func (r compiledRanker) compareCandidates(
 	snap *sessionSnapshot,
-	ha Hit, pa Peer, hasLogA bool,
-	hb Hit, pb Peer, hasLogB bool,
+	ha Hit, pa Peer, hasLogA, buddyA bool,
+	hb Hit, pb Peer, hasLogB, buddyB bool,
 ) int {
 	for _, rule := range r.rules {
 		var c int
@@ -165,6 +168,8 @@ func (r compiledRanker) compareCandidates(
 			c = cmp.Compare(bitDepthRankTier(ha.BitDepth, false), bitDepthRankTier(hb.BitDepth, false))
 		case rankRuleHasLog:
 			c = compareBoolBest(hasLogA, hasLogB)
+		case rankRuleBuddy:
+			c = compareBoolBest(buddyA, buddyB)
 		case rankRuleFreeSlot:
 			c = compareBoolBest(pa.SlotAvailable, pb.SlotAvailable)
 		case rankRuleSpeed:
@@ -235,8 +240,9 @@ func isLikelyAudioHit(snap *sessionSnapshot, h Hit) bool {
 }
 
 const (
-	compFlagHasLog uint8 = 1 << 0
-	compFlagHasReq uint8 = 1 << 1
+	compFlagHasLog     uint8 = 1 << 0
+	compFlagHasReq     uint8 = 1 << 1
+	compFlagMixedAudio uint8 = 1 << 2
 )
 
 type folderCompanionIndex struct {
@@ -244,7 +250,17 @@ type folderCompanionIndex struct {
 	hasReq bool
 }
 
-func scanFolderCompanions(snap *sessionSnapshot, requireExts []string, needLog bool) folderCompanionIndex {
+func isAudioFormatExt(ext string) bool {
+	switch ext {
+	case "flac", "wav", "alac", "aiff", "aif", "ape", "wv", "dsf", "dff",
+		"mp3", "opus", "ogg", "oga", "aac", "m4a", "wma":
+		return true
+	default:
+		return false
+	}
+}
+
+func scanFolderCompanions(snap *sessionSnapshot, requireExts []string, needLog, detectMixed bool) folderCompanionIndex {
 	var reqSet map[string]struct{}
 	if len(requireExts) > 0 {
 		reqSet = make(map[string]struct{}, len(requireExts))
@@ -257,11 +273,15 @@ func scanFolderCompanions(snap *sessionSnapshot, requireExts []string, needLog b
 	}
 
 	idx := folderCompanionIndex{hasReq: len(reqSet) > 0}
-	if (!needLog && !idx.hasReq) || len(snap.folders) == 0 {
+	if (!needLog && !idx.hasReq && !detectMixed) || len(snap.folders) == 0 {
 		return idx
 	}
 
 	idx.flags = make([]uint8, len(snap.folders))
+	var firstAudioExt []uint16
+	if detectMixed {
+		firstAudioExt = make([]uint16, len(snap.folders))
+	}
 	for i := range snap.hits {
 		h := snap.hits[i]
 		if int(h.FolderID) >= len(idx.flags) {
@@ -276,6 +296,15 @@ func scanFolderCompanions(snap *sessionSnapshot, requireExts []string, needLog b
 				idx.flags[h.FolderID] |= compFlagHasReq
 			}
 		}
+		if detectMixed && h.ExtID < 0xffff && isAudioFormatExt(ext) {
+			seen := firstAudioExt[h.FolderID]
+			marker := h.ExtID + 1
+			if seen == 0 {
+				firstAudioExt[h.FolderID] = marker
+			} else if seen != marker {
+				idx.flags[h.FolderID] |= compFlagMixedAudio
+			}
+		}
 	}
 	return idx
 }
@@ -285,6 +314,24 @@ func (idx *folderCompanionIndex) folderHasLog(folderID uint32) bool {
 		return false
 	}
 	return idx.flags[folderID]&compFlagHasLog != 0
+}
+
+func (idx *folderCompanionIndex) folderHasMixedAudio(folderID uint32) bool {
+	if int(folderID) >= len(idx.flags) {
+		return false
+	}
+	return idx.flags[folderID]&compFlagMixedAudio != 0
+}
+
+func resolvePeerBuddies(peers []Peer, isBuddy func(string) bool) []bool {
+	if isBuddy == nil || len(peers) == 0 {
+		return nil
+	}
+	out := make([]bool, len(peers))
+	for i, p := range peers {
+		out[i] = isBuddy(p.Username)
+	}
+	return out
 }
 
 func (idx *folderCompanionIndex) matchesRequiredExt(folderID uint32) bool {

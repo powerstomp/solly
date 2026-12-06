@@ -17,9 +17,29 @@ export type BrowseChildrenDto = {
 };
 
 export type BrowseFolderDto = {
+    /**
+     * A URL to the JSON Schema for this object.
+     */
+    readonly $schema?: string;
     files: Array<RemoteFileDto> | null;
     is_private: boolean;
     path: string;
+};
+
+export type BrowseSearchDto = {
+    /**
+     * A URL to the JSON Schema for this object.
+     */
+    readonly $schema?: string;
+    matches: Array<BrowseSearchHitDto> | null;
+    query: string;
+    username: string;
+};
+
+export type BrowseSearchHitDto = {
+    file: RemoteFileDto;
+    folder_path: string;
+    is_private: boolean;
 };
 
 export type BrowseTreeDto = {
@@ -34,6 +54,16 @@ export type BrowseTreeDto = {
 
 export type BrowseUpdatedEvent = {
     folder_count: number;
+    username: string;
+};
+
+export type CachedBrowseDto = {
+    approx_bytes: number;
+    fetched_at: string;
+    last_used_at: string;
+    num_files: number;
+    num_folders: number;
+    total_size: number;
     username: string;
 };
 
@@ -231,6 +261,8 @@ export type DownloadFolderRequest = {
      */
     readonly $schema?: string;
     dest_subdir?: string;
+    exts?: Array<string> | null;
+    files?: Array<string> | null;
     folder_path: string;
     recursive?: boolean;
 };
@@ -299,6 +331,14 @@ export type HealthOutputBody = {
      */
     readonly $schema?: string;
     status: string;
+};
+
+export type ListCachedBrowsesOutputBody = {
+    /**
+     * A URL to the JSON Schema for this object.
+     */
+    readonly $schema?: string;
+    items: Array<CachedBrowseDto> | null;
 };
 
 export type ListChatMessagesOutputBody = {
@@ -442,6 +482,7 @@ export type SearchFolderGroupDto = {
     file_count: number;
     files: Array<SearchHitDto> | null;
     has_log: boolean;
+    has_mixed_formats: boolean;
     is_private: boolean;
     is_vbr: boolean;
     sample_rate: number;
@@ -476,6 +517,7 @@ export type SearchHitDto = {
     duration: number;
     ext: string;
     filename: string;
+    is_buddy: boolean;
     is_private: boolean;
     is_vbr: boolean;
     queue_len: number;
@@ -535,6 +577,7 @@ export type SearchUserGroupDto = {
     file_count: number;
     folder_count: number;
     folders: Array<SearchFolderGroupDto> | null;
+    is_buddy: boolean;
     is_vbr: boolean;
     queue_len: number;
     sample_rate: number;
@@ -684,9 +727,21 @@ export type BrowseChildrenDtoWritable = {
     username: string;
 };
 
+export type BrowseFolderDtoWritable = {
+    files: Array<RemoteFileDto> | null;
+    is_private: boolean;
+    path: string;
+};
+
+export type BrowseSearchDtoWritable = {
+    matches: Array<BrowseSearchHitDto> | null;
+    query: string;
+    username: string;
+};
+
 export type BrowseTreeDtoWritable = {
     fetched_at: string;
-    folders: Array<BrowseFolderDto> | null;
+    folders: Array<BrowseFolderDtoWritable> | null;
     username: string;
 };
 
@@ -835,6 +890,8 @@ export type DownloadFolderOutputBodyWritable = {
 
 export type DownloadFolderRequestWritable = {
     dest_subdir?: string;
+    exts?: Array<string> | null;
+    files?: Array<string> | null;
     folder_path: string;
     recursive?: boolean;
 };
@@ -876,6 +933,10 @@ export type ErrorModelWritable = {
 
 export type HealthOutputBodyWritable = {
     status: string;
+};
+
+export type ListCachedBrowsesOutputBodyWritable = {
+    items: Array<CachedBrowseDto> | null;
 };
 
 export type ListChatMessagesOutputBodyWritable = {
@@ -1040,6 +1101,58 @@ export type WishlistDtoWritable = {
     query: string;
 };
 
+export type ListCachedBrowsesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/browse';
+};
+
+export type ListCachedBrowsesErrors = {
+    /**
+     * Error
+     */
+    default: ErrorModel;
+};
+
+export type ListCachedBrowsesError = ListCachedBrowsesErrors[keyof ListCachedBrowsesErrors];
+
+export type ListCachedBrowsesResponses = {
+    /**
+     * OK
+     */
+    200: ListCachedBrowsesOutputBody;
+};
+
+export type ListCachedBrowsesResponse = ListCachedBrowsesResponses[keyof ListCachedBrowsesResponses];
+
+export type CloseBrowseUserData = {
+    body?: never;
+    path: {
+        username: string;
+    };
+    query?: never;
+    url: '/api/v1/browse/{username}';
+};
+
+export type CloseBrowseUserErrors = {
+    /**
+     * Error
+     */
+    default: ErrorModel;
+};
+
+export type CloseBrowseUserError = CloseBrowseUserErrors[keyof CloseBrowseUserErrors];
+
+export type CloseBrowseUserResponses = {
+    /**
+     * OK
+     */
+    200: StatusMessageOutputBody;
+};
+
+export type CloseBrowseUserResponse = CloseBrowseUserResponses[keyof CloseBrowseUserResponses];
+
 export type BrowseUserData = {
     body?: never;
     path: {
@@ -1127,6 +1240,35 @@ export type DownloadBrowseFolderResponses = {
 
 export type DownloadBrowseFolderResponse = DownloadBrowseFolderResponses[keyof DownloadBrowseFolderResponses];
 
+export type BrowseUserFolderData = {
+    body?: never;
+    path: {
+        username: string;
+    };
+    query?: {
+        path?: string;
+    };
+    url: '/api/v1/browse/{username}/folder';
+};
+
+export type BrowseUserFolderErrors = {
+    /**
+     * Error
+     */
+    default: ErrorModel;
+};
+
+export type BrowseUserFolderError = BrowseUserFolderErrors[keyof BrowseUserFolderErrors];
+
+export type BrowseUserFolderResponses = {
+    /**
+     * OK
+     */
+    200: BrowseFolderDto;
+};
+
+export type BrowseUserFolderResponse = BrowseUserFolderResponses[keyof BrowseUserFolderResponses];
+
 export type RefreshBrowseUserData = {
     body?: never;
     path: {
@@ -1153,6 +1295,36 @@ export type RefreshBrowseUserResponses = {
 };
 
 export type RefreshBrowseUserResponse = RefreshBrowseUserResponses[keyof RefreshBrowseUserResponses];
+
+export type SearchBrowseUserData = {
+    body?: never;
+    path: {
+        username: string;
+    };
+    query?: {
+        q?: string;
+        limit?: number;
+    };
+    url: '/api/v1/browse/{username}/search';
+};
+
+export type SearchBrowseUserErrors = {
+    /**
+     * Error
+     */
+    default: ErrorModel;
+};
+
+export type SearchBrowseUserError = SearchBrowseUserErrors[keyof SearchBrowseUserErrors];
+
+export type SearchBrowseUserResponses = {
+    /**
+     * OK
+     */
+    200: BrowseSearchDto;
+};
+
+export type SearchBrowseUserResponse = SearchBrowseUserResponses[keyof SearchBrowseUserResponses];
 
 export type SearchChatData = {
     body?: never;

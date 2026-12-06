@@ -30,7 +30,13 @@ func run(args []string) error {
 	dataDir := fs.String("data-dir", "", "override SQLite/state data directory")
 	noConnect := fs.Bool("no-connect", false, "do not auto-connect to Soulseek on startup")
 	noScan := fs.Bool("no-scan", false, "do not scan shares on startup")
-	logLevel := fs.String("log-level", "info", "log level (debug, info, warn, error)")
+	defaultLogLevel := strings.TrimSpace(os.Getenv("SOVLSEEK_LOG_LEVEL"))
+	if defaultLogLevel == "" {
+		defaultLogLevel = "info"
+	}
+	logLevel := fs.String("log-level", defaultLogLevel, "log level (debug, info, warn, error; env: SOVLSEEK_LOG_LEVEL)")
+	defaultPprof := parseEnvBool(os.Getenv("SOVLSEEK_PPROF"))
+	enablePprof := fs.Bool("pprof", defaultPprof, "mount auth-protected /debug/pprof/ endpoints (env: SOVLSEEK_PPROF)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -73,6 +79,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	d.enableDebug = *enablePprof
 
 	d.Start(ctx, *noConnect, *noScan)
 
@@ -91,6 +98,15 @@ func run(args []string) error {
 		return fmt.Errorf("graceful shutdown: %w", err)
 	}
 	return httpErr
+}
+
+func parseEnvBool(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 func parseLogLevel(lvl string) slog.Level {
