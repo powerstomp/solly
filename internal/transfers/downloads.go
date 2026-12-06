@@ -1,6 +1,7 @@
 package transfers
 
 import (
+	"bufio"
 	"context"
 	"crypto/md5"
 	"encoding/binary"
@@ -572,7 +573,8 @@ func (m *Manager) HandleFileDownloadInit(ctx context.Context, username string, t
 }
 
 func (m *Manager) streamDownload(ctx context.Context, tr *Transfer, conn net.Conn, f *os.File, offset, targetSize uint64) error {
-	buf := make([]byte, 32*1024)
+	buf := make([]byte, transferBufferSize)
+	bw := bufio.NewWriterSize(f, transferBufferSize)
 	written := offset
 
 	m.mu.RLock()
@@ -584,7 +586,7 @@ func (m *Manager) streamDownload(ctx context.Context, tr *Transfer, conn net.Con
 	})
 	defer stopCancel()
 
-	ic := idleConn{c: conn, timeout: idleTimeout}
+	sc := newStreamIdleConn(conn, idleTimeout)
 	for targetSize == 0 || written < targetSize {
 		toRead := len(buf)
 		if targetSize > 0 {
@@ -596,12 +598,18 @@ func (m *Manager) streamDownload(ctx context.Context, tr *Transfer, conn net.Con
 
 		allowed, err := m.dlLimiter.Wait(ctx, toRead)
 		if err != nil {
+			if flushErr := bw.Flush(); flushErr != nil {
+				return flushErr
+			}
 			return err
 		}
 
-		n, readErr := ic.Read(buf[:allowed])
+		n, readErr := sc.Read(buf[:allowed])
+		if n < allowed {
+			m.dlLimiter.Return(allowed - n)
+		}
 		if n > 0 {
-			wn, writeErr := f.Write(buf[:n])
+			wn, writeErr := bw.Write(buf[:n])
 			if wn > 0 {
 				written += uint64(wn)
 				tr.BytesDone.Store(written)
@@ -615,6 +623,9 @@ func (m *Manager) streamDownload(ctx context.Context, tr *Transfer, conn net.Con
 		}
 
 		if readErr != nil {
+			if flushErr := bw.Flush(); flushErr != nil {
+				return flushErr
+			}
 			if errors.Is(readErr, io.EOF) {
 				return completeIfExact(written, targetSize)
 			}
@@ -622,6 +633,9 @@ func (m *Manager) streamDownload(ctx context.Context, tr *Transfer, conn net.Con
 		}
 	}
 
+	if err := bw.Flush(); err != nil {
+		return err
+	}
 	return completeIfExact(written, targetSize)
 }
 

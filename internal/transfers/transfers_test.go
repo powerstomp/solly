@@ -1492,3 +1492,240 @@ func TestHandleTransferResponseConcurrentRetryAndCloseRaceFree(t *testing.T) {
 		closeWG.Wait()
 	}
 }
+
+type countingDeadlineConn struct {
+	net.Conn
+	mu          sync.Mutex
+	readCalls   int
+	writeCalls  int
+	lastReadDL  time.Time
+	lastWriteDL time.Time
+}
+
+func (c *countingDeadlineConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.readCalls++
+	c.lastReadDL = t
+	c.mu.Unlock()
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *countingDeadlineConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.writeCalls++
+	c.lastWriteDL = t
+	c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(t)
+}
+
+type netConnWrapper struct {
+	net.Conn
+}
+
+func (w *netConnWrapper) NetConn() net.Conn {
+	return w.Conn
+}
+
+func TestRateLimiterReturnAndUnlimitedFastPath(t *testing.T) {
+	ctx := context.Background()
+	rl := NewRateLimiter(64 * 1024)
+	if rl.Limit() != 64*1024 {
+		t.Fatalf("unexpected limit: %d", rl.Limit())
+	}
+
+	// Drain initial burst cleanly and verify Return refunds unused bytes capped at maxBurst.
+	n, err := rl.Wait(ctx, 32*1024)
+	if err != nil || n != 32*1024 {
+		t.Fatalf("unexpected Wait grant: n=%d err=%v", n, err)
+	}
+	rl.Return(16 * 1024)
+	n, err = rl.Wait(ctx, 16*1024)
+	if err != nil || n != 16*1024 {
+		t.Fatalf("expected immediate grant after Return: n=%d err=%v", n, err)
+	}
+
+	// Returning more than maxBurst must clamp to maxBurst.
+	rl.Return(10 * 1024 * 1024)
+	if rl.tokens > rl.maxBurst {
+		t.Fatalf("tokens exceeded maxBurst: tokens=%v maxBurst=%v", rl.tokens, rl.maxBurst)
+	}
+
+	// Unlimited fast-path.
+	rl.SetLimit(0)
+	if rl.Limit() != 0 {
+		t.Fatalf("expected Limit()==0, got %d", rl.Limit())
+	}
+	n, err = rl.Wait(ctx, 256*1024)
+	if err != nil || n != 256*1024 {
+		t.Fatalf("unlimited Wait failed: n=%d err=%v", n, err)
+	}
+	rl.Return(1024)
+}
+
+func TestStreamIdleConnCoarseDeadlines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer func() {
+			_ = c1.Close()
+			_ = c2.Close()
+		}()
+
+		cc := &countingDeadlineConn{Conn: c1}
+		sc := newStreamIdleConn(cc, 60*time.Second)
+
+		go func() {
+			var b [1]byte
+			for i := 0; i < 12; i++ {
+				_, _ = c2.Write(b[:])
+				_, _ = c2.Read(b[:])
+			}
+		}()
+
+		var buf [1]byte
+		// Rapid reads/writes within 1s refresh window should set deadlines only once per direction.
+		for i := 0; i < 10; i++ {
+			if _, err := sc.Read(buf[:]); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sc.Write(buf[:]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if cc.readCalls != 1 || cc.writeCalls != 1 {
+			t.Fatalf("expected 1 read & 1 write deadline update within refresh window, got read=%d write=%d", cc.readCalls, cc.writeCalls)
+		}
+
+		// After advancing past refreshEvery (1s), next Read/Write refreshes deadlines once more.
+		time.Sleep(1100 * time.Millisecond)
+		for i := 0; i < 2; i++ {
+			if _, err := sc.Read(buf[:]); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sc.Write(buf[:]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if cc.readCalls != 2 || cc.writeCalls != 2 {
+			t.Fatalf("expected 2 read & 2 write deadline updates after interval, got read=%d write=%d", cc.readCalls, cc.writeCalls)
+		}
+	})
+}
+
+func TestUploadTCPBufferedConnSendfileAndDownloadFlushResume(t *testing.T) {
+	tmp := t.TempDir()
+	payload := bytes.Repeat([]byte("sovlseek-transfer-chunk-0123456789abcdef"), 16*1024) // ~640 KiB
+	srcPath := filepath.Join(tmp, "large.flac")
+	if err := os.WriteFile(srcPath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	acceptCh := make(chan net.Conn, 1)
+	go func() {
+		c, acceptErr := ln.Accept()
+		if acceptErr == nil {
+			acceptCh <- c
+		}
+	}()
+
+	clientConn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = clientConn.Close() }()
+	serverConn := <-acceptCh
+	defer func() { _ = serverConn.Close() }()
+
+	if _, ok := unwrapNetConn(&netConnWrapper{Conn: serverConn}).(*net.TCPConn); !ok {
+		t.Fatal("expected unwrapNetConn to expose underlying *net.TCPConn")
+	}
+
+	dialer := &fakeDialer{conns: map[string]net.Conn{
+		"bob": &netConnWrapper{Conn: serverConn},
+	}}
+	mgr := newTestManager(t, tmp, nil, Dependencies{
+		Sender: newFakeSender(),
+		Dialer: dialer,
+		Shares: &fakeShares{files: map[string]string{`music\large.flac`: srcPath}},
+	})
+	ctx := context.Background()
+	mgr.Start(ctx)
+	defer func() { _ = mgr.Close(ctx) }()
+
+	mgr.HandleQueueUpload(ctx, "bob", "1.2.3.4", `music\large.flac`)
+	mgr.mu.Lock()
+	tok := mgr.byKey[Key{Dir: DirUpload, Username: "bob", VirtPath: `music\large.flac`}].Token
+	mgr.mu.Unlock()
+
+	mgr.HandleTransferResponse(ctx, "bob", tok, true, "")
+
+	var gotTokBuf [4]byte
+	if _, err := io.ReadFull(clientConn, gotTokBuf[:]); err != nil {
+		t.Fatal(err)
+	}
+	if binary.LittleEndian.Uint32(gotTokBuf[:]) != tok {
+		t.Fatalf("unexpected token: got %d want %d", binary.LittleEndian.Uint32(gotTokBuf[:]), tok)
+	}
+	var offBuf [8]byte
+	if _, err := clientConn.Write(offBuf[:]); err != nil {
+		t.Fatal(err)
+	}
+	received := make([]byte, len(payload))
+	if _, err := io.ReadFull(clientConn, received); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(received, payload) {
+		t.Fatal("TCP sendfile upload payload mismatch")
+	}
+
+	// Verify download bufio.Writer flushes buffered <128 KiB tail on mid-transfer pause so resume offset on disk matches.
+	dlSnap, err := mgr.EnqueueDownload(ctx, DownloadRequest{Username: "alice", VirtPath: `music\partial.flac`, Size: 100000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := mgr.HandleTransferRequest(ctx, "alice", "1.2.3.4", DirUpload, 77, `music\partial.flac`, 100000); !ok {
+		t.Fatal("expected HandleTransferRequest allowed")
+	}
+	pPeer, pOur := net.Pipe()
+	defer func() { _ = pPeer.Close() }()
+	dlDone := make(chan error, 1)
+	go func() {
+		dlDone <- mgr.HandleFileDownloadInit(ctx, "alice", 77, pOur)
+	}()
+	var dlOff [8]byte
+	if _, err := io.ReadFull(pPeer, dlOff[:]); err != nil {
+		t.Fatal(err)
+	}
+	part := bytes.Repeat([]byte("z"), 4096)
+	if _, err := pPeer.Write(part); err != nil {
+		t.Fatal(err)
+	}
+	// Wait briefly for streamDownload to buffer and count the 4096 bytes before pausing.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap, ok := mgr.Get(dlSnap.ID); ok && snap.BytesDone == uint64(len(part)) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := mgr.PauseDownload(ctx, dlSnap.ID); err != nil {
+		t.Fatal(err)
+	}
+	_ = <-dlDone
+
+	mgr.mu.Lock()
+	incPath := mgr.byID[dlSnap.ID].incompletePath
+	mgr.mu.Unlock()
+	info, err := os.Stat(incPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != int64(len(part)) {
+		t.Fatalf("expected flushed incomplete file size %d after pause, got %d", len(part), info.Size())
+	}
+}

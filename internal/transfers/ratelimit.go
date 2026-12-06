@@ -3,17 +3,19 @@ package transfers
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // RateLimiter implements a thread-safe token-bucket rate limiter in bytes/sec.
 // A limit of 0 disables throttling.
 type RateLimiter struct {
-	mu       sync.Mutex
-	bps      uint64
-	tokens   float64
-	maxBurst float64
-	lastTime time.Time
+	mu        sync.Mutex
+	bps       uint64
+	bpsAtomic atomic.Uint64
+	tokens    float64
+	maxBurst  float64
+	lastTime  time.Time
 }
 
 // NewRateLimiter creates a rate limiter with the given bytes/sec limit (0 = unlimited).
@@ -30,6 +32,7 @@ func (r *RateLimiter) SetLimit(bps uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.bps = bps
+	r.bpsAtomic.Store(bps)
 	if bps == 0 {
 		r.tokens = 0
 		r.maxBurst = 0
@@ -49,9 +52,19 @@ func (r *RateLimiter) SetLimit(bps uint64) {
 
 // Limit returns the configured bytes/sec limit.
 func (r *RateLimiter) Limit() uint64 {
+	return r.bpsAtomic.Load()
+}
+
+// Return refunds unused bytes from a prior Wait grant back to the token bucket.
+func (r *RateLimiter) Return(unused int) {
+	if unused <= 0 || r.bpsAtomic.Load() == 0 {
+		return
+	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.bps
+	if r.bps > 0 {
+		r.tokens = min(r.tokens+float64(unused), r.maxBurst)
+	}
+	r.mu.Unlock()
 }
 
 // Wait blocks until up to n bytes are permitted (or ctx is canceled) and returns
@@ -59,6 +72,9 @@ func (r *RateLimiter) Limit() uint64 {
 func (r *RateLimiter) Wait(ctx context.Context, n int) (int, error) {
 	if n <= 0 {
 		return 0, nil
+	}
+	if r.bpsAtomic.Load() == 0 {
+		return n, nil
 	}
 
 	for {

@@ -1232,6 +1232,8 @@ func (m *Manager) isBuddy(username string) bool {
 	return false
 }
 
+const transferBufferSize = 128 * 1024
+
 // idleConn wraps a net.Conn so every Read/Write enforces a bounded idle deadline
 // and never clears deadlines inside transfer or handshake loops.
 type idleConn struct {
@@ -1251,6 +1253,71 @@ func (ic idleConn) Write(p []byte) (int, error) {
 		_ = ic.c.SetWriteDeadline(time.Now().Add(ic.timeout))
 	}
 	return ic.c.Write(p)
+}
+
+// streamIdleConn enforces an idle read/write timeout across streaming chunks while
+// throttling deadline timer updates to at most once per refreshEvery.
+type streamIdleConn struct {
+	c            net.Conn
+	timeout      time.Duration
+	refreshEvery time.Duration
+	lastRead     time.Time
+	lastWrite    time.Time
+}
+
+func newStreamIdleConn(c net.Conn, timeout time.Duration) *streamIdleConn {
+	var refreshEvery time.Duration
+	if timeout > 0 {
+		refreshEvery = min(timeout/4, time.Second)
+	}
+	return &streamIdleConn{
+		c:            c,
+		timeout:      timeout,
+		refreshEvery: refreshEvery,
+	}
+}
+
+func (sc *streamIdleConn) refreshRead() {
+	if sc.timeout <= 0 {
+		return
+	}
+	now := time.Now()
+	if sc.lastRead.IsZero() || now.Sub(sc.lastRead) >= sc.refreshEvery {
+		_ = sc.c.SetReadDeadline(now.Add(sc.timeout))
+		sc.lastRead = now
+	}
+}
+
+func (sc *streamIdleConn) refreshWrite() {
+	if sc.timeout <= 0 {
+		return
+	}
+	now := time.Now()
+	if sc.lastWrite.IsZero() || now.Sub(sc.lastWrite) >= sc.refreshEvery {
+		_ = sc.c.SetWriteDeadline(now.Add(sc.timeout))
+		sc.lastWrite = now
+	}
+}
+
+func (sc *streamIdleConn) Read(p []byte) (int, error) {
+	sc.refreshRead()
+	return sc.c.Read(p)
+}
+
+func (sc *streamIdleConn) Write(p []byte) (int, error) {
+	sc.refreshWrite()
+	return sc.c.Write(p)
+}
+
+func unwrapNetConn(c net.Conn) net.Conn {
+	for c != nil {
+		u, ok := c.(interface{ NetConn() net.Conn })
+		if !ok {
+			return c
+		}
+		c = u.NetConn()
+	}
+	return c
 }
 
 // completeIfExact verifies exact byte-count completion before transitioning to StateCompleted.

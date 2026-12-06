@@ -155,6 +155,11 @@ func (c *BufferedConn) Reader() *bufio.Reader {
 	return c.r
 }
 
+// NetConn returns the underlying net.Conn.
+func (c *BufferedConn) NetConn() net.Conn {
+	return c.Conn
+}
+
 // SetReadDeadline sets the read deadline on the underlying connection.
 func (c *BufferedConn) SetReadDeadline(t time.Time) error {
 	return c.Conn.SetReadDeadline(t)
