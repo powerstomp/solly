@@ -32,6 +32,17 @@ func TestHandlerServesEmbeddedSPA(t *testing.T) {
 		t.Fatalf("GET /transfers failed: status=%d", rec.Code)
 	}
 
+	// Embedded favicon is served with no-cache.
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/favicon.svg", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "<svg") {
+		t.Fatalf("GET /favicon.svg failed: status=%d", rec.Code)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("GET /favicon.svg Cache-Control = %q, want no-cache", got)
+	}
+
 	// Missing asset with extension returns 404 instead of index.html.
 	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/assets/does-not-exist.js", nil)
 	rec = httptest.NewRecorder()

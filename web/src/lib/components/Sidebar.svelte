@@ -38,11 +38,6 @@
 </script>
 
 <nav class="sidebar" aria-label="Primary">
-  <div class="brand">
-    <span class="brand-mark">s</span>
-    <span class="brand-name">solly</span>
-  </div>
-
   <ul class="nav-list">
     {#each NAV_ITEMS as item (item.id)}
       {@const active = router.current.id === item.id}
@@ -96,30 +91,6 @@
     background-color: var(--color-rail);
     border-right: 1px solid var(--color-border);
     padding: 0.65rem 0.45rem;
-    gap: 0.65rem;
-  }
-
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    padding: 0.2rem 0.55rem 0.45rem;
-    font-weight: 700;
-    font-size: 13.5px;
-    letter-spacing: -0.01em;
-  }
-
-  .brand-mark {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 1.35rem;
-    height: 1.35rem;
-    border-radius: 5px;
-    background-color: var(--color-accent);
-    color: #fff;
-    font-family: var(--font-mono);
-    font-size: 12px;
   }
 
   .nav-list {
@@ -182,10 +153,6 @@
       border-right: none;
       border-bottom: 1px solid var(--color-border);
       padding: 0.45rem 0.625rem;
-    }
-
-    .brand {
-      display: none;
     }
 
     .nav-list {

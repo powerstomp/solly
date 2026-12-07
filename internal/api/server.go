@@ -105,7 +105,7 @@ func NewAPI(opts ...Option) (http.Handler, huma.API) {
 		mux.Handle("/", cfg.uiHandler)
 	}
 
-	return securityMiddleware(cfg.security, mux), api
+	return securityMiddleware(cfg.security, gzipMiddleware(mux)), api
 }
 
 type statusMessageOutput struct {
