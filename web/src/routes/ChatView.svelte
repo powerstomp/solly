@@ -12,6 +12,7 @@
     Search,
     Send,
   } from '@lucide/svelte';
+  import EmptyState from '$lib/components/EmptyState.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import { unwrap } from '$lib/api/client';
   import {
@@ -524,11 +525,12 @@
       {#if !active && loadingRooms}
         <LoadingState title="Loading chat rooms..." />
       {:else if !active}
-        <div class="state-center">
-          <span class="state-icon"><MessageSquare size={28} /></span>
-          <h3 class="state-title">Rooms & Private Messages</h3>
-          <p class="state-hint">Join a room or start a direct message on the left.</p>
-        </div>
+        <EmptyState
+          title="Rooms & Private Messages"
+          hint="Join a room or start a direct message on the left."
+        >
+          {#snippet icon()}<MessageSquare size={28} />{/snippet}
+        </EmptyState>
       {:else if loadingMsgs}
         <LoadingState title="Loading messages..." compact />
       {:else if messages.length === 0}

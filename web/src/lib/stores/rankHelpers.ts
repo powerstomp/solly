@@ -1,3 +1,4 @@
+export type ThemeMode = 'system' | 'dark' | 'light';
 export type SearchLayout = 'grouped' | 'flat';
 export type TransfersLayout = 'grouped' | 'flat';
 export type RankRuleId = 'format' | 'bitdepth' | 'log' | 'buddy' | 'slot' | 'speed' | 'queue';
@@ -15,6 +16,7 @@ export interface SearchRankConfig {
 }
 
 export interface UiPreferences {
+  theme: ThemeMode;
   searchLayout: SearchLayout;
   transfersLayout: TransfersLayout;
   searchRank: SearchRankConfig;
@@ -42,10 +44,17 @@ export function createDefaultRankConfig(): SearchRankConfig {
 
 export function createDefaultUiPreferences(): UiPreferences {
   return {
+    theme: 'dark',
     searchLayout: 'grouped',
     transfersLayout: 'grouped',
     searchRank: createDefaultRankConfig(),
   };
+}
+
+export function resolveTheme(mode: ThemeMode, systemPrefersLight: boolean): 'dark' | 'light' {
+  if (mode === 'light') return 'light';
+  if (mode === 'dark') return 'dark';
+  return systemPrefersLight ? 'light' : 'dark';
 }
 
 function isRuleId(value: string): value is RankRuleId {
@@ -95,7 +104,10 @@ export function normalizeUiPreferences(raw?: Partial<UiPreferences> | null): UiP
   if (!raw || typeof raw !== 'object') {
     return defaults;
   }
+  const theme: ThemeMode =
+    raw.theme === 'light' || raw.theme === 'system' || raw.theme === 'dark' ? raw.theme : 'dark';
   return {
+    theme,
     searchLayout: raw.searchLayout === 'flat' ? 'flat' : 'grouped',
     transfersLayout: raw.transfersLayout === 'flat' ? 'flat' : 'grouped',
     searchRank: normalizeRankConfig(raw.searchRank),

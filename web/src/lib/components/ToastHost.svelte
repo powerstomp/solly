@@ -42,15 +42,15 @@
     border-radius: 8px;
     border: 1px solid var(--color-border-strong);
     background-color: var(--color-surface-elevated);
-    box-shadow: 0 8px 24px rgb(0 0 0 / 0.45);
+    box-shadow: var(--shadow-toast);
   }
 
   .toast-success {
-    border-color: rgb(61 214 140 / 0.45);
+    border-color: var(--color-ok-border);
   }
 
   .toast-error {
-    border-color: rgb(240 101 101 / 0.5);
+    border-color: var(--color-danger-border);
   }
 
   .toast-msg {

@@ -6,6 +6,7 @@ import {
   normalizeUiPreferences,
   parsePreferredFormats,
   reorderRankRule,
+  resolveTheme,
   serializeRankSpec,
 } from '../src/lib/stores/rankHelpers';
 
@@ -43,6 +44,7 @@ describe('rankHelpers', () => {
         rules: [{ id: 'log', enabled: true }],
       }),
     });
+    expect(prefs.theme).toBe('dark');
     expect(prefs.searchLayout).toBe('flat');
     expect(prefs.transfersLayout).toBe('grouped');
     expect(prefs.searchRank.rules.map((r) => r.id)).toEqual([
@@ -54,5 +56,13 @@ describe('rankHelpers', () => {
       'speed',
       'queue',
     ]);
+  });
+
+  test('resolves explicit and system theme modes', () => {
+    expect(resolveTheme('dark', true)).toBe('dark');
+    expect(resolveTheme('light', false)).toBe('light');
+    expect(resolveTheme('system', true)).toBe('light');
+    expect(resolveTheme('system', false)).toBe('dark');
+    expect(normalizeUiPreferences({ theme: 'light' }).theme).toBe('light');
   });
 });

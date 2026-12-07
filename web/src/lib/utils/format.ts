@@ -84,3 +84,18 @@ export function dirnameVirtPath(virtPath: string): string {
   const idx = virtPath.lastIndexOf(sep);
   return idx >= 0 ? virtPath.slice(0, idx) : '';
 }
+
+export function folderParts(dir: string): { name: string; parent: string } {
+  if (!dir || dir === '(root)') return { name: '(root)', parent: '' };
+  const parts = dir.split(/[\\/]/).filter(Boolean);
+  if (parts.length === 0) return { name: dir, parent: '' };
+  return {
+    name: parts[parts.length - 1]!,
+    parent: parts.slice(0, -1).join('/'),
+  };
+}
+
+export function folderLeaf(dir: string): string {
+  const parts = dir.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? dir;
+}

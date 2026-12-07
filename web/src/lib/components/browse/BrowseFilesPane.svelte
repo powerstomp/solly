@@ -1,0 +1,237 @@
+<script lang="ts">
+  import { Download } from '@lucide/svelte';
+  import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
+  import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
+  import type { BrowseSearchHitDto, RemoteFileDto } from '$lib/api/generated/types.gen';
+  import { formatAudioQuality, formatBytes, formatDuration } from '$lib/utils/format';
+
+  interface Props {
+    treeSearchQuery: string;
+    searchMatches: BrowseSearchHitDto[];
+    searchLoading: boolean;
+    currentPath: string;
+    currentFolderName: string;
+    files: RemoteFileDto[];
+    currentFolderBytes: number;
+    childrenLoading: boolean;
+    hasTreeRows: boolean;
+    onOpenSearchFolder: (folderPath: string) => void;
+    onDownloadSearchHit: (hit: BrowseSearchHitDto) => void;
+    onDownloadFile: (file: RemoteFileDto) => void;
+  }
+
+  let {
+    treeSearchQuery,
+    searchMatches,
+    searchLoading,
+    currentPath,
+    currentFolderName,
+    files,
+    currentFolderBytes,
+    childrenLoading,
+    hasTreeRows,
+    onOpenSearchFolder,
+    onDownloadSearchHit,
+    onDownloadFile,
+  }: Props = $props();
+</script>
+
+<div class="files-pane">
+  {#if treeSearchQuery}
+    <div class="files-head">
+      <span class="files-folder-name">Search: "{treeSearchQuery}"</span>
+      <span class="muted tabular-nums">
+        {searchMatches.length} match{searchMatches.length === 1 ? '' : 'es'}
+      </span>
+    </div>
+
+    {#snippet matchFileCell(m: BrowseSearchHitDto)}
+      <span class="browse-file-cell" title="{m.folder_path}\{m.file.name}">
+        <FileTypeIcon ext={m.file.ext} name={m.file.name} />
+        <span class="match-path-stack">
+          <span class="browse-file-name">{m.file.name}</span>
+          <button
+            type="button"
+            class="match-folder-link"
+            onclick={() => onOpenSearchFolder(m.folder_path)}
+          >
+            {m.folder_path}
+          </button>
+        </span>
+      </span>
+    {/snippet}
+
+    {#snippet matchQualCell(m: BrowseSearchHitDto)}
+      <span class="tabular-nums">{formatAudioQuality(m.file)}</span>
+    {/snippet}
+
+    {#snippet matchSizeCell(m: BrowseSearchHitDto)}
+      <span class="tabular-nums">{formatBytes(m.file.size)}</span>
+    {/snippet}
+
+    {#snippet matchDlCell(m: BrowseSearchHitDto)}
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost btn-icon row-dl-btn"
+        title="Download file"
+        aria-label="Download {m.file.name}"
+        onclick={() => onDownloadSearchHit(m)}
+      >
+        <Download size={13} />
+      </button>
+    {/snippet}
+
+    <DataTable
+      rows={searchMatches}
+      rowKey={(m) => `${m.folder_path}\0${m.file.name}`}
+      loading={searchLoading}
+      loadingText="Searching cached share list..."
+      columns={[
+        { key: 'name', label: 'File / Folder', width: '58%', cell: matchFileCell },
+        { key: 'quality', label: 'Quality', width: '20%', cell: matchQualCell },
+        { key: 'size', label: 'Size', align: 'right', width: '14%', cell: matchSizeCell },
+        { key: 'dl', label: '', align: 'right', width: '44px', cell: matchDlCell },
+      ] satisfies Array<TableColumn<BrowseSearchHitDto>>}
+      emptyText="No matching files found in cached shares"
+    />
+  {:else}
+    <div class="files-head">
+      <span class="files-folder-name" title={currentPath}>{currentFolderName}</span>
+      <span class="muted tabular-nums">
+        {files.length} file{files.length === 1 ? '' : 's'}
+        {#if files.length > 0}
+          · {formatBytes(currentFolderBytes)}
+        {/if}
+      </span>
+    </div>
+
+    {#snippet nameCell(f: RemoteFileDto)}
+      <span class="browse-file-cell" title={f.name}>
+        <FileTypeIcon ext={f.ext} name={f.name} />
+        <span class="browse-file-name">{f.name}</span>
+      </span>
+    {/snippet}
+
+    {#snippet qualCell(f: RemoteFileDto)}
+      <span class="tabular-nums">{formatAudioQuality(f)}</span>
+    {/snippet}
+
+    {#snippet sizeCell(f: RemoteFileDto)}
+      <span class="tabular-nums">{formatBytes(f.size)}</span>
+    {/snippet}
+
+    {#snippet lenCell(f: RemoteFileDto)}
+      <span class="tabular-nums">{formatDuration(f.duration)}</span>
+    {/snippet}
+
+    {#snippet dlCell(f: RemoteFileDto)}
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost btn-icon row-dl-btn"
+        title="Download file"
+        aria-label="Download {f.name}"
+        onclick={() => onDownloadFile(f)}
+      >
+        <Download size={13} />
+      </button>
+    {/snippet}
+
+    <DataTable
+      rows={files}
+      rowKey={(f) => f.name}
+      loading={childrenLoading}
+      loadingText="Loading folder contents..."
+      columns={[
+        { key: 'name', label: 'File', width: '48%', cell: nameCell },
+        { key: 'quality', label: 'Quality', width: '22%', cell: qualCell },
+        { key: 'size', label: 'Size', align: 'right', width: '14%', cell: sizeCell },
+        { key: 'len', label: 'Length', align: 'right', width: '10%', cell: lenCell },
+        { key: 'dl', label: '', align: 'right', width: '44px', cell: dlCell },
+      ] satisfies Array<TableColumn<RemoteFileDto>>}
+      onRowDoubleClick={onDownloadFile}
+      emptyText={hasTreeRows
+        ? 'Select a folder in the tree to view its files'
+        : 'No files in this directory'}
+    />
+  {/if}
+</div>
+
+<style>
+  .files-pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .files-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.45rem 0.75rem;
+    border-bottom: 1px solid var(--color-border);
+    background-color: var(--color-surface);
+  }
+
+  .files-folder-name {
+    font-weight: 600;
+    font-size: 12.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .muted {
+    color: var(--color-text-muted);
+    font-size: 12px;
+  }
+
+  .browse-file-cell {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .browse-file-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .match-path-stack {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .match-folder-link {
+    border: none;
+    background: transparent;
+    padding: 0;
+    text-align: left;
+    font-size: 11px;
+    color: var(--color-text-muted);
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .match-folder-link:hover {
+    color: var(--color-accent);
+    text-decoration: underline;
+  }
+
+  .row-dl-btn {
+    color: var(--color-accent);
+  }
+
+  .row-dl-btn:hover {
+    background-color: var(--color-accent-soft);
+    border-color: var(--color-accent-border);
+    color: var(--color-accent);
+  }
+</style>

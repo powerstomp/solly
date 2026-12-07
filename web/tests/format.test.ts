@@ -2,6 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import {
   basenameVirtPath,
   dirnameVirtPath,
+  folderLeaf,
+  folderParts,
   formatAudioQuality,
   formatBytes,
   formatDuration,
@@ -49,5 +51,16 @@ describe('format utilities', () => {
     expect(basenameVirtPath('music\\Miles Davis\\01 - So What.flac')).toBe('01 - So What.flac');
     expect(dirnameVirtPath('music\\Miles Davis\\01 - So What.flac')).toBe('music\\Miles Davis');
     expect(basenameVirtPath('music/track.mp3')).toBe('track.mp3');
+  });
+
+  test('folderParts and folderLeaf handle roots and nested paths', () => {
+    expect(folderParts('')).toEqual({ name: '(root)', parent: '' });
+    expect(folderParts('(root)')).toEqual({ name: '(root)', parent: '' });
+    expect(folderParts('music\\Miles Davis\\Kind of Blue')).toEqual({
+      name: 'Kind of Blue',
+      parent: 'music/Miles Davis',
+    });
+    expect(folderLeaf('music\\Miles Davis\\Kind of Blue')).toBe('Kind of Blue');
+    expect(folderLeaf('single')).toBe('single');
   });
 });

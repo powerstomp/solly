@@ -10,6 +10,7 @@ import {
   type RankRuleId,
   type SearchLayout,
   type SearchRankConfig,
+  type ThemeMode,
   type TransfersLayout,
   type UiPreferences,
 } from './rankHelpers';
@@ -21,6 +22,7 @@ class UiPreferencesStore {
   );
 
   readonly value = $derived(normalizeUiPreferences(this.raw.current));
+  readonly theme = $derived<ThemeMode>(this.value.theme);
   readonly searchLayout = $derived<SearchLayout>(this.value.searchLayout);
   readonly transfersLayout = $derived<TransfersLayout>(this.value.transfersLayout);
   readonly searchRank = $derived<SearchRankConfig>(this.value.searchRank);
@@ -40,6 +42,10 @@ class UiPreferencesStore {
         ...patch,
       },
     });
+  }
+
+  setTheme(theme: ThemeMode): void {
+    this.update({ theme });
   }
 
   setSearchLayout(layout: SearchLayout): void {

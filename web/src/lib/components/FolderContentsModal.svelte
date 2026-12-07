@@ -2,13 +2,14 @@
   import { FolderDown, FolderOpen, LoaderCircle, RefreshCw, X } from '@lucide/svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
+  import ModalDialog from '$lib/components/ModalDialog.svelte';
   import { isAbortError, unwrap } from '$lib/api/client';
   import { browseUserFolder, downloadBrowseFolder } from '$lib/api/generated/sdk.gen';
   import type { RemoteFileDto, SearchHitDto } from '$lib/api/generated/types.gen';
   import { router } from '$lib/stores/router.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
   import { transfersStore } from '$lib/stores/transfers.svelte';
-  import { formatAudioQuality, formatBytes, formatDuration } from '$lib/utils/format';
+  import { folderLeaf, formatAudioQuality, formatBytes, formatDuration } from '$lib/utils/format';
 
   interface Props {
     open: boolean;
@@ -49,7 +50,6 @@
     'wma',
   ]);
 
-  let dialogEl = $state<HTMLDialogElement | null>(null);
   let loading = $state(false);
   let queueing = $state(false);
   let loadError = $state('');
@@ -61,11 +61,6 @@
 
   const selectedNames = new SvelteSet<string>();
 
-  function folderLeaf(dir: string): string {
-    const parts = dir.split(/[\\/]/).filter(Boolean);
-    return parts[parts.length - 1] ?? dir;
-  }
-
   function applyDefaultSelection(list: RemoteFileDto[], prefExts: string[]): void {
     selectedNames.clear();
     const pref = new Set(prefExts.map((e) => e.trim().toLowerCase()).filter(Boolean));
@@ -76,18 +71,6 @@
       }
     }
   }
-
-  $effect(() => {
-    const el = dialogEl;
-    if (!el) return;
-    if (open) {
-      if (!el.open) {
-        el.showModal();
-      }
-    } else if (el.open) {
-      el.close();
-    }
-  });
 
   $effect(() => {
     if (!open || !username || !folderPath) {
@@ -247,213 +230,175 @@
       queueing = false;
     }
   }
-
-  function handleBackdropClick(event: MouseEvent): void {
-    if (event.target === dialogEl) {
-      onClose();
-    }
-  }
 </script>
 
-<dialog
-  bind:this={dialogEl}
-  class="folder-dialog"
-  aria-labelledby="folder-modal-title"
-  oncancel={(e) => {
-    e.preventDefault();
-    onClose();
-  }}
-  onclick={handleBackdropClick}
+<ModalDialog
+  {open}
+  labelledBy="folder-modal-title"
+  maxWidth="min(44rem, calc(100vw - 2rem))"
+  {onClose}
 >
-  <div class="modal-card">
-    <header class="modal-head">
-      <div class="head-meta">
-        <h2 id="folder-modal-title" class="modal-title">
-          {folderLeaf(resolvedPath || folderPath)}
-        </h2>
-        <p class="path-sub" title={resolvedPath || folderPath}>
-          <span class="peer-name">{username}</span> · {resolvedPath || folderPath}
-        </p>
-      </div>
-      <div class="head-actions">
-        <button
-          type="button"
-          class="btn btn-sm btn-ghost"
-          title="Browse full shares for this peer"
-          onclick={() => {
-            onClose();
-            router.navigate('browse', { user: username, path: resolvedPath || folderPath });
-          }}
-        >
-          <FolderOpen size={13} />
-          Full Browse
-        </button>
-        <button
-          type="button"
-          class="btn btn-sm btn-ghost btn-icon"
-          title="Reload folder from peer"
-          aria-label="Reload folder from peer"
-          disabled={loading}
-          onclick={() => (reloadSeq += 1)}
-        >
-          <span class:spin={loading}><RefreshCw size={13} /></span>
-        </button>
-        <button
-          type="button"
-          class="btn btn-sm btn-ghost btn-icon"
-          title="Close"
-          aria-label="Close"
-          onclick={onClose}
-        >
-          <X size={14} />
-        </button>
-      </div>
-    </header>
+  <header class="modal-head">
+    <div class="head-meta">
+      <h2 id="folder-modal-title" class="modal-title">
+        {folderLeaf(resolvedPath || folderPath)}
+      </h2>
+      <p class="path-sub" title={resolvedPath || folderPath}>
+        <span class="peer-name">{username}</span> · {resolvedPath || folderPath}
+      </p>
+    </div>
+    <div class="head-actions">
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost"
+        title="Browse full shares for this peer"
+        onclick={() => {
+          onClose();
+          router.navigate('browse', { user: username, path: resolvedPath || folderPath });
+        }}
+      >
+        <FolderOpen size={13} />
+        Full Browse
+      </button>
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost btn-icon"
+        title="Reload folder from peer"
+        aria-label="Reload folder from peer"
+        disabled={loading}
+        onclick={() => (reloadSeq += 1)}
+      >
+        <span class:spin={loading}><RefreshCw size={13} /></span>
+      </button>
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost btn-icon"
+        title="Close"
+        aria-label="Close"
+        onclick={onClose}
+      >
+        <X size={14} />
+      </button>
+    </div>
+  </header>
 
-    {#if loading}
-      <div class="loading-box">
-        <span class="spin" aria-hidden="true"><LoaderCircle size={15} /></span>
-        <span>Querying folder contents from {username}...</span>
-      </div>
-    {:else if loadError && !usingFallback}
-      <div class="error-box">
-        <p class="error-text">{loadError}</p>
-        <button type="button" class="btn btn-sm" onclick={() => (reloadSeq += 1)}>
-          <RefreshCw size={12} />
-          Retry
-        </button>
-      </div>
-    {:else}
-      {#if usingFallback && loadError}
-        <p class="warn-note">
-          Live folder lookup failed ({loadError}); showing files returned by search.
-        </p>
-      {/if}
+  {#if loading}
+    <div class="loading-box">
+      <span class="spin" aria-hidden="true"><LoaderCircle size={15} /></span>
+      <span>Querying folder contents from {username}...</span>
+    </div>
+  {:else if loadError && !usingFallback}
+    <div class="error-box">
+      <p class="error-text">{loadError}</p>
+      <button type="button" class="btn btn-sm" onclick={() => (reloadSeq += 1)}>
+        <RefreshCw size={12} />
+        Retry
+      </button>
+    </div>
+  {:else}
+    {#if usingFallback && loadError}
+      <p class="warn-note">
+        Live folder lookup failed ({loadError}); showing files returned by search.
+      </p>
+    {/if}
 
-      {#if audioFormats.length > 1}
-        <p class="warn-note">
-          Mixed audio formats detected: <strong>{audioFormats.join(', ').toUpperCase()}</strong>.
-          Pick one format below or check exact files.
-        </p>
-      {/if}
+    {#if audioFormats.length > 1}
+      <p class="warn-note">
+        Mixed audio formats detected: <strong>{audioFormats.join(', ').toUpperCase()}</strong>. Pick
+        one format below or check exact files.
+      </p>
+    {/if}
 
-      <div class="select-bar">
-        <div class="select-chips">
-          <button type="button" class="btn btn-sm" onclick={selectAll}>All</button>
-          <button type="button" class="btn btn-sm" onclick={selectNone}>None</button>
-          {#if audioFormats.length > 1}
-            {#each audioFormats as fmt (fmt)}
-              <button
-                type="button"
-                class="btn btn-sm"
-                onclick={() => selectFormatOnly(fmt)}
-                title="Select {fmt.toUpperCase()} + companion files"
-              >
-                Only .{fmt}
-              </button>
-            {/each}
-          {/if}
-        </div>
-        <span class="muted tabular-nums">
-          {selectedStats.count}/{files.length} selected · {formatBytes(selectedStats.bytes)}
-        </span>
+    <div class="select-bar">
+      <div class="select-chips">
+        <button type="button" class="btn btn-sm" onclick={selectAll}>All</button>
+        <button type="button" class="btn btn-sm" onclick={selectNone}>None</button>
+        {#if audioFormats.length > 1}
+          {#each audioFormats as fmt (fmt)}
+            <button
+              type="button"
+              class="btn btn-sm"
+              onclick={() => selectFormatOnly(fmt)}
+              title="Select {fmt.toUpperCase()} + companion files"
+            >
+              Only .{fmt}
+            </button>
+          {/each}
+        {/if}
       </div>
+      <span class="muted tabular-nums">
+        {selectedStats.count}/{files.length} selected · {formatBytes(selectedStats.bytes)}
+      </span>
+    </div>
 
-      <div class="files-scroll">
-        {#if files.length === 0}
-          <p class="muted pad">No files in folder.</p>
-        {:else}
-          <table class="folder-files-table">
-            <tbody>
-              {#each files as f (f.name)}
-                {@const checked = selectedNames.has(f.name)}
-                <tr class:unchecked={!checked} onclick={() => toggleFile(f.name)}>
-                  <td class="col-chk">
-                    <input
-                      type="checkbox"
-                      {checked}
-                      aria-label="Select {f.name}"
-                      onclick={(e) => e.stopPropagation()}
-                      onchange={() => toggleFile(f.name)}
-                    />
-                  </td>
-                  <td class="col-name" title={f.name}>
+    <div class="files-scroll">
+      {#if files.length === 0}
+        <p class="muted pad">No files in folder.</p>
+      {:else}
+        <table class="folder-files-table">
+          <tbody>
+            {#each files as f (f.name)}
+              {@const checked = selectedNames.has(f.name)}
+              <tr class:unchecked={!checked}>
+                <td class="col-chk">
+                  <input
+                    type="checkbox"
+                    {checked}
+                    aria-label="Select {f.name}"
+                    onchange={() => toggleFile(f.name)}
+                  />
+                </td>
+                <td class="col-name" title={f.name}>
+                  <button type="button" class="name-toggle" onclick={() => toggleFile(f.name)}>
                     <span class="name-cell">
                       <FileTypeIcon ext={f.ext} name={f.name} />
                       <span class="file-text">{f.name}</span>
                     </span>
-                  </td>
-                  <td class="col-qual tabular-nums">{formatAudioQuality(f)}</td>
-                  <td class="col-size tabular-nums">{formatBytes(f.size)}</td>
-                  <td class="col-dur tabular-nums">{formatDuration(f.duration)}</td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        {/if}
-      </div>
+                  </button>
+                </td>
+                <td class="col-qual tabular-nums">{formatAudioQuality(f)}</td>
+                <td class="col-size tabular-nums">{formatBytes(f.size)}</td>
+                <td class="col-dur tabular-nums">{formatDuration(f.duration)}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      {/if}
+    </div>
 
-      <div class="dest-row">
-        <label class="dest-label">
-          <span>Subfolder override (optional)</span>
-          <input
-            class="field field-sm"
-            type="text"
-            bind:value={destSubdir}
-            placeholder="Use default download path template"
-          />
-        </label>
-      </div>
-    {/if}
+    <div class="dest-row">
+      <label class="dest-label">
+        <span>Subfolder override (optional)</span>
+        <input
+          class="field field-sm"
+          type="text"
+          bind:value={destSubdir}
+          placeholder="Use default download path template"
+        />
+      </label>
+    </div>
+  {/if}
 
-    <footer class="modal-actions">
-      <button type="button" class="btn" onclick={onClose}>Cancel</button>
-      <button
-        type="button"
-        class="btn btn-primary"
-        disabled={loading || queueing || selectedStats.count === 0}
-        onclick={() => void queueSelected()}
-      >
-        {#if queueing}
-          <span class="spin" aria-hidden="true"><LoaderCircle size={13} /></span>
-          Queueing...
-        {:else}
-          <FolderDown size={13} />
-          Download Selected ({selectedStats.count})
-        {/if}
-      </button>
-    </footer>
-  </div>
-</dialog>
+  <footer class="modal-actions">
+    <button type="button" class="btn" onclick={onClose}>Cancel</button>
+    <button
+      type="button"
+      class="btn btn-primary"
+      disabled={loading || queueing || selectedStats.count === 0}
+      onclick={() => void queueSelected()}
+    >
+      {#if queueing}
+        <span class="spin" aria-hidden="true"><LoaderCircle size={13} /></span>
+        Queueing...
+      {:else}
+        <FolderDown size={13} />
+        Download Selected ({selectedStats.count})
+      {/if}
+    </button>
+  </footer>
+</ModalDialog>
 
 <style>
-  .folder-dialog {
-    margin: auto;
-    padding: 0;
-    border: none;
-    background: transparent;
-    color: inherit;
-    max-width: min(44rem, calc(100vw - 2rem));
-    width: 100%;
-  }
-
-  .folder-dialog::backdrop {
-    background: rgb(0 0 0 / 0.6);
-    backdrop-filter: blur(2px);
-  }
-
-  .modal-card {
-    padding: 1.05rem;
-    border-radius: 10px;
-    border: 1px solid var(--color-border-strong);
-    background-color: var(--color-surface);
-    box-shadow: 0 20px 50px rgb(0 0 0 / 0.55);
-    display: flex;
-    flex-direction: column;
-    gap: 0.75rem;
-    max-height: calc(100vh - 3rem);
-  }
-
   .modal-head {
     display: flex;
     align-items: flex-start;
@@ -507,8 +452,8 @@
     gap: 0.75rem;
     padding: 0.65rem 0.75rem;
     border-radius: 7px;
-    border: 1px solid color-mix(in srgb, var(--color-danger) 40%, transparent);
-    background: color-mix(in srgb, var(--color-danger) 10%, transparent);
+    border: 1px solid var(--color-danger-border);
+    background: var(--color-danger-soft);
   }
 
   .error-text {
@@ -522,8 +467,8 @@
     padding: 0.45rem 0.65rem;
     border-radius: 6px;
     font-size: 12px;
-    background: color-mix(in srgb, var(--color-warning, #eab308) 12%, transparent);
-    border: 1px solid color-mix(in srgb, var(--color-warning, #eab308) 35%, transparent);
+    background: var(--color-warn-soft);
+    border: 1px solid var(--color-warn-border);
   }
 
   .select-bar {
@@ -589,6 +534,16 @@
     white-space: normal;
     word-break: break-word;
     width: 100%;
+  }
+
+  .name-toggle {
+    display: flex;
+    width: 100%;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+    text-align: left;
   }
 
   .name-cell {

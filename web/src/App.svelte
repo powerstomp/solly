@@ -7,6 +7,8 @@
   import ToastHost from '$lib/components/ToastHost.svelte';
   import UserInfoModal from '$lib/components/UserInfoModal.svelte';
   import { router } from '$lib/stores/router.svelte';
+  import { uiPrefs } from '$lib/stores/preferences.svelte';
+  import { resolveTheme } from '$lib/stores/rankHelpers';
   import { sse } from '$lib/stores/sse.svelte';
   import { daemonStatus } from '$lib/stores/status.svelte';
   import { transfersStore } from '$lib/stores/transfers.svelte';
@@ -26,11 +28,27 @@
   chatNotify.bindSse();
 
   let authOpen = $state(false);
+  let systemPrefersLight = $state(
+    typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: light)').matches,
+  );
+  let activeTheme = $derived(resolveTheme(uiPrefs.theme, systemPrefersLight));
+
+  $effect(() => {
+    if (typeof document === 'undefined') return;
+    document.documentElement.dataset.theme = activeTheme;
+    document.documentElement.classList.toggle('dark', activeTheme === 'dark');
+  });
 
   onMount(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: light)');
+    const onSchemeChange = (e: MediaQueryListEvent) => {
+      systemPrefersLight = e.matches;
+    };
+    mq.addEventListener('change', onSchemeChange);
     void daemonStatus.refresh().catch(() => {});
     sse.start();
     return () => {
+      mq.removeEventListener('change', onSchemeChange);
       sse.stop();
     };
   });

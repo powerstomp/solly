@@ -4,27 +4,24 @@
   import {
     ArrowDown,
     ArrowUp,
-    ChevronDown,
-    ChevronRight,
     Download,
-    Folder,
-    FolderDown,
     FolderSearch,
-    Heart,
     History,
     LoaderCircle,
     RefreshCw,
     RotateCcw,
     Search as SearchIcon,
     SlidersHorizontal,
-    X,
   } from '@lucide/svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
+  import EmptyState from '$lib/components/EmptyState.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import FolderContentsModal from '$lib/components/FolderContentsModal.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
   import RankingEditor from '$lib/components/RankingEditor.svelte';
+  import SearchGroupedResults from '$lib/components/search/SearchGroupedResults.svelte';
+  import SearchSessionTabs from '$lib/components/search/SearchSessionTabs.svelte';
   import { unwrap } from '$lib/api/client';
   import {
     listSearchGroupedResults,
@@ -417,15 +414,6 @@
     offset = 0;
   }
 
-  function folderParts(dir: string): { name: string; parent: string } {
-    if (!dir) return { name: '(root)', parent: '' };
-    const parts = dir.split(/[\\/]/).filter(Boolean);
-    if (parts.length === 0) return { name: dir, parent: '' };
-    const name = parts[parts.length - 1]!;
-    const parent = parts.slice(0, -1).join('/');
-    return { name, parent };
-  }
-
   function toggleUser(username: string): void {
     if (collapsedUsers.has(username)) {
       collapsedUsers.delete(username);
@@ -527,71 +515,20 @@
     </button>
   {/snippet}
 
-  {#if showHistory}
-    <div class="history-bar">
-      <span class="history-label">Recent:</span>
-      {#if historyItems.length === 0}
-        <span class="muted">No recent searches</span>
-      {:else}
-        {#each historyItems as item (item.query)}
-          <button
-            type="button"
-            class="btn btn-sm"
-            onclick={() => {
-              queryInput = item.query;
-              showHistory = false;
-            }}
-          >
-            {item.query}
-          </button>
-        {/each}
-      {/if}
-    </div>
-  {/if}
-
-  {#if sessions.length > 0}
-    <div class="tab-bar">
-      <div class="tab-strip" role="tablist" aria-label="Search sessions">
-        {#each sessions as sess (sess.id)}
-          {@const selected = sess.id === activeId}
-          <div class="tab-item" class:selected>
-            <button
-              type="button"
-              role="tab"
-              class="tab-btn"
-              aria-selected={selected}
-              onclick={() => selectTab(sess.id)}
-            >
-              {#if !sess.idle}
-                <span class="pulse-dot tab-live-dot" title="Receiving peer results"></span>
-              {/if}
-              <span class="tab-query">{sess.query}</span>
-              <span class="badge tabular-nums">{sess.hit_count.toLocaleString()}</span>
-            </button>
-            <button
-              type="button"
-              class="tab-close"
-              aria-label="Close search {sess.query}"
-              onclick={() => handleCloseTab(sess.id)}
-            >
-              <X size={12} />
-            </button>
-          </div>
-        {/each}
-      </div>
-      {#if activeSession}
-        <button
-          type="button"
-          class="btn btn-sm btn-ghost tab-wishlist-btn"
-          onclick={handleSaveWishlist}
-          title="Save active query as an auto-searching wishlist"
-        >
-          <Heart size={12} />
-          Save Wishlist
-        </button>
-      {/if}
-    </div>
-  {/if}
+  <SearchSessionTabs
+    {showHistory}
+    {historyItems}
+    {sessions}
+    {activeId}
+    hasActiveSession={Boolean(activeSession)}
+    onPickHistory={(q) => {
+      queryInput = q;
+      showHistory = false;
+    }}
+    onSelectTab={selectTab}
+    onCloseTab={handleCloseTab}
+    onSaveWishlist={handleSaveWishlist}
+  />
 
   {#if activeSession}
     <div class="filter-shell">
@@ -824,254 +761,22 @@
     {/snippet}
 
     {#if uiPrefs.searchLayout === 'grouped'}
-      <section
-        class="results-stage"
-        aria-label="Grouped search results"
-        onpointerenter={() => (hoveringResults = true)}
-        onpointerleave={() => (hoveringResults = false)}
-      >
-        {#if groupedRes.loading && userGroups.length > 0}
-          <div class="loading-bar" aria-hidden="true"></div>
-        {/if}
-        <div
-          class="grouped-wrap"
-          onscroll={(e) => {
-            resultsAtTop = e.currentTarget.scrollTop <= 4;
-          }}
-        >
-          {#if userGroups.length === 0}
-            {#if groupedRes.loading}
-              <LoadingState
-                title="Loading results..."
-                hint="Querying local index & Soulseek peers for matching files."
-              />
-            {:else if !activeSession.idle}
-              <LoadingState
-                title="Searching peers for “{activeSession.query}”..."
-                hint="Waiting for peers on the Soulseek network to respond."
-              />
-            {:else if hasActiveFilters}
-              <div class="state-center">
-                <span class="state-icon"><SearchIcon size={26} /></span>
-                <h3 class="state-title">No matching results</h3>
-                <p class="state-hint">Try loosening or clearing your active filters.</p>
-                <button type="button" class="btn btn-sm" onclick={clearFilters}>
-                  <RotateCcw size={12} />
-                  Clear filters
-                </button>
-              </div>
-            {:else}
-              <div class="state-center">
-                <span class="state-icon"><SearchIcon size={26} /></span>
-                <h3 class="state-title">No results found</h3>
-                <p class="state-hint">No peers returned files matching “{activeSession.query}”.</p>
-              </div>
-            {/if}
-          {:else}
-            {#each userGroups as ug (ug.username)}
-              {@const userCollapsed = collapsedUsers.has(ug.username)}
-              <section class="user-card">
-                <div
-                  class="user-header clickable"
-                  role="button"
-                  tabindex="0"
-                  aria-expanded={!userCollapsed}
-                  onclick={() => toggleUser(ug.username)}
-                  onkeydown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      toggleUser(ug.username);
-                    }
-                  }}
-                >
-                  <span class="toggle-btn" aria-hidden="true">
-                    {#if userCollapsed}
-                      <ChevronRight size={14} />
-                    {:else}
-                      <ChevronDown size={14} />
-                    {/if}
-                  </span>
-
-                  <button
-                    type="button"
-                    class="user-link user-title"
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      void userInfoModal.open(ug.username);
-                    }}
-                  >
-                    {ug.username}
-                  </button>
-                  {#if ug.is_buddy}
-                    <span class="badge badge-accent">Buddy</span>
-                  {/if}
-                  {#if ug.slot_available}
-                    <span class="badge badge-ok">Free</span>
-                  {:else}
-                    <span class="badge badge-warn tabular-nums">Q:{ug.queue_len}</span>
-                  {/if}
-                  <span class="muted tabular-nums">
-                    {ug.country ? `${ug.country} · ` : ''}{formatSpeed(ug.upload_speed)}
-                  </span>
-                  {#if userCollapsed}
-                    <span class="muted tabular-nums">· {formatAudioQuality(ug)}</span>
-                  {/if}
-
-                  <div class="filter-spacer"></div>
-
-                  {#if ug.folder_count > 1 || userCollapsed}
-                    <span class="muted tabular-nums">
-                      {ug.folder_count} folder{ug.folder_count === 1 ? '' : 's'} · {ug.file_count}
-                      file{ug.file_count === 1 ? '' : 's'} · {formatBytes(ug.total_size)}
-                    </span>
-                  {/if}
-
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-ghost"
-                    title="Browse user shares"
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      router.navigate('browse', { user: ug.username });
-                    }}
-                  >
-                    <FolderSearch size={12} />
-                    Browse
-                  </button>
-                </div>
-
-                {#if !userCollapsed}
-                  <div class="folders-list">
-                    {#each ug.folders ?? [] as fg (fg.dir)}
-                      {@const fKey = folderGroupKey(ug.username, fg.dir)}
-                      {@const folderCollapsed = isFolderCollapsed(ug, fKey)}
-                      {@const parts = folderParts(fg.dir)}
-                      {@const folderQual = formatAudioQuality(fg)}
-                      <div class="folder-block">
-                        <div
-                          class="folder-header clickable"
-                          role="button"
-                          tabindex="0"
-                          aria-expanded={!folderCollapsed}
-                          onclick={() => toggleFolder(ug, fKey)}
-                          onkeydown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              toggleFolder(ug, fKey);
-                            }
-                          }}
-                        >
-                          <span class="toggle-btn" aria-hidden="true">
-                            {#if folderCollapsed}
-                              <ChevronRight size={13} />
-                            {:else}
-                              <ChevronDown size={13} />
-                            {/if}
-                          </span>
-                          <span class="folder-icon" aria-hidden="true">
-                            <Folder size={13} />
-                          </span>
-                          <span class="folder-label" title={fg.dir || '(root)'}>
-                            <strong class="folder-name">{parts.name}</strong>
-                            {#if parts.parent}
-                              <span class="folder-parent">{parts.parent}</span>
-                            {/if}
-                          </span>
-
-                          <span class="folder-meta tabular-nums">
-                            {#if folderQual}
-                              <span class="folder-qual">{folderQual}</span>
-                              <span class="meta-sep" aria-hidden="true">·</span>
-                            {/if}
-                            {#if fg.has_log}
-                              <span class="badge badge-ok" title="Folder contains a .log file"
-                                >.log</span
-                              >
-                              <span class="meta-sep" aria-hidden="true">·</span>
-                            {/if}
-                            {#if fg.has_mixed_formats}
-                              <span
-                                class="badge badge-warn"
-                                title="Folder contains multiple audio formats (e.g. FLAC + MP3)"
-                                >Mixed</span
-                              >
-                              <span class="meta-sep" aria-hidden="true">·</span>
-                            {/if}
-                            <span class="muted">
-                              {fg.file_count} file{fg.file_count === 1 ? '' : 's'} ·{' '}
-                              {formatBytes(fg.total_size)}
-                            </span>
-                          </span>
-
-                          <span class="row-actions">
-                            <button
-                              type="button"
-                              class="btn btn-sm btn-accent-soft"
-                              title="Inspect folder contents and pick files to download"
-                              onclick={(e) => {
-                                e.stopPropagation();
-                                openSearchFolderModal(ug.username, fg);
-                              }}
-                            >
-                              <FolderDown size={12} />
-                              Download Folder
-                            </button>
-                            <button
-                              type="button"
-                              class="btn btn-sm btn-ghost btn-icon"
-                              title="Browse folder"
-                              aria-label="Browse folder"
-                              onclick={(e) => {
-                                e.stopPropagation();
-                                router.navigate('browse', { user: ug.username, path: fg.dir });
-                              }}
-                            >
-                              <FolderSearch size={13} />
-                            </button>
-                          </span>
-                        </div>
-
-                        {#if !folderCollapsed}
-                          <table class="nested-table">
-                            <tbody>
-                              {#each fg.files ?? [] as hit (hit.virt_path)}
-                                <tr ondblclick={() => downloadHit(hit)}>
-                                  <td class="col-file" title={hit.virt_path}>
-                                    <span class="search-file-cell">
-                                      <FileTypeIcon ext={hit.ext} name={hit.filename} />
-                                      <span class="search-file-name">{hit.filename}</span>
-                                    </span>
-                                  </td>
-                                  <td class="col-qual tabular-nums">{formatAudioQuality(hit)}</td>
-                                  <td class="col-size tabular-nums">{formatBytes(hit.size)}</td>
-                                  <td class="col-dur tabular-nums"
-                                    >{formatDuration(hit.duration)}</td
-                                  >
-                                  <td class="col-act">
-                                    <button
-                                      type="button"
-                                      class="btn btn-sm btn-ghost btn-icon row-dl-btn"
-                                      title="Download file"
-                                      aria-label="Download {hit.filename}"
-                                      onclick={() => downloadHit(hit)}
-                                    >
-                                      <Download size={13} />
-                                    </button>
-                                  </td>
-                                </tr>
-                              {/each}
-                            </tbody>
-                          </table>
-                        {/if}
-                      </div>
-                    {/each}
-                  </div>
-                {/if}
-              </section>
-            {/each}
-          {/if}
-        </div>
-      </section>
+      <SearchGroupedResults
+        {activeSession}
+        {userGroups}
+        loading={groupedRes.loading}
+        {hasActiveFilters}
+        isUserCollapsed={(u) => collapsedUsers.has(u)}
+        {isFolderCollapsed}
+        {folderGroupKey}
+        onToggleUser={toggleUser}
+        onToggleFolder={toggleFolder}
+        onClearFilters={clearFilters}
+        onDownloadHit={downloadHit}
+        onOpenFolderModal={openSearchFolderModal}
+        onPointerHoverChange={(h) => (hoveringResults = h)}
+        onScrollTopChange={(atTop) => (resultsAtTop = atTop)}
+      />
     {:else}
       {@const columns: Array<TableColumn<SearchHitDto>> = [
         { key: 'filename', label: 'File', sortKey: 'filename', width: '24%', cell: filenameCell },
@@ -1148,14 +853,12 @@
   {:else if sessionsLoading}
     <LoadingState title="Loading search sessions..." />
   {:else}
-    <div class="state-center">
-      <span class="state-icon"><SearchIcon size={30} /></span>
-      <h3 class="state-title">Search the Soulseek Network</h3>
-      <p class="state-hint">
-        Type an artist, album, or track above. Tip: exclude terms with hyphens like <code>-mp3</code
-        >.
-      </p>
-    </div>
+    <EmptyState
+      title="Search the Soulseek Network"
+      hint="Type an artist, album, or track above. Tip: exclude terms with hyphens like -mp3."
+    >
+      {#snippet icon()}<SearchIcon size={30} />{/snippet}
+    </EmptyState>
   {/if}
 </PageFrame>
 
@@ -1176,90 +879,9 @@
     min-width: 14rem;
   }
 
-  .tab-live-dot {
-    color: var(--color-ok);
-  }
-
-  .history-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.375rem;
-    padding: 0.5rem 0.875rem;
-    background-color: var(--color-surface-elevated);
-    border-bottom: 1px solid var(--color-border);
-  }
-
-  .history-label,
   .muted {
     color: var(--color-text-muted);
     font-size: 12px;
-  }
-
-  .tab-bar {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    padding: 0.32rem 0.875rem 0 0.75rem;
-    border-bottom: 1px solid var(--color-border);
-    background-color: var(--color-bg);
-  }
-
-  .tab-strip {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    align-items: center;
-    gap: 0.25rem;
-    overflow-x: auto;
-  }
-
-  .tab-wishlist-btn {
-    flex-shrink: 0;
-    margin-bottom: 0.25rem;
-  }
-
-  .tab-item {
-    display: inline-flex;
-    align-items: center;
-    border: 1px solid transparent;
-    border-bottom: none;
-    border-radius: 6px 6px 0 0;
-    background-color: var(--color-surface);
-  }
-
-  .tab-item.selected {
-    border-color: var(--color-border-strong);
-    background-color: var(--color-surface-elevated);
-  }
-
-  .tab-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.4rem;
-    padding: 0.32rem 0.55rem;
-    border: none;
-    background: transparent;
-    font-size: 12.5px;
-  }
-
-  .tab-query {
-    max-width: 12rem;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .tab-close {
-    display: inline-flex;
-    padding: 0.25rem 0.4rem 0.25rem 0.1rem;
-    border: none;
-    background: transparent;
-    color: var(--color-text-dim);
-  }
-
-  .tab-close:hover {
-    color: var(--color-text);
   }
 
   .filter-shell {
@@ -1301,13 +923,13 @@
 
   .refresh-pill {
     background-color: var(--color-accent-soft);
-    border-color: rgb(91 140 255 / 0.4);
+    border-color: var(--color-accent-border);
     color: var(--color-accent);
     flex-shrink: 0;
   }
 
   .refresh-pill:hover {
-    background-color: rgb(91 140 255 / 0.24);
+    background-color: var(--color-accent-soft-hover);
   }
 
   .rank-btn-active {
@@ -1322,7 +944,7 @@
     z-index: 30;
     width: min(30rem, calc(100vw - 2rem));
     padding: 0.75rem;
-    box-shadow: 0 12px 32px rgb(0 0 0 / 0.55);
+    box-shadow: var(--shadow-popover);
   }
 
   .rank-popover-head {
@@ -1360,10 +982,10 @@
     color: var(--color-accent);
   }
 
-  tr:hover .row-dl-btn,
+  :global(tr:hover) .row-dl-btn,
   .row-dl-btn:hover {
     background-color: var(--color-accent-soft);
-    border-color: rgb(91 140 255 / 0.35);
+    border-color: var(--color-accent-border);
     color: var(--color-accent);
   }
 
@@ -1372,209 +994,6 @@
     display: inline-flex;
     align-items: center;
     gap: 0.35rem;
-  }
-
-  .grouped-wrap {
-    flex: 1;
-    min-height: 0;
-    overflow: auto;
-    padding: 0.625rem 0.875rem;
-    display: flex;
-    flex-direction: column;
-    gap: 0.625rem;
-  }
-
-  .user-card {
-    flex-shrink: 0;
-    background-color: var(--color-surface);
-    border: 1px solid var(--color-border);
-    border-radius: 8px;
-    overflow: hidden;
-  }
-
-  .user-header {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.45rem;
-    padding: 0.45rem 0.625rem;
-    background-color: var(--color-surface-elevated);
-    border-bottom: 1px solid var(--color-border);
-  }
-
-  .folder-header {
-    display: flex;
-    flex-wrap: nowrap;
-    align-items: center;
-    gap: 0.5rem;
-    padding: 0.45rem 0.625rem 0.45rem 1.5rem;
-    background-color: var(--color-surface);
-    border-bottom: 1px solid var(--color-border);
-  }
-
-  .clickable {
-    cursor: pointer;
-    user-select: none;
-    transition: background-color 110ms ease;
-  }
-
-  .user-header.clickable:hover,
-  .folder-header.clickable:hover {
-    background-color: var(--color-surface-hover);
-  }
-
-  .folders-list {
-    display: flex;
-    flex-direction: column;
-  }
-
-  .folder-block + .folder-block {
-    border-top: 1px solid var(--color-border);
-  }
-
-  .toggle-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    padding: 0.15rem;
-    color: var(--color-text-muted);
-    flex-shrink: 0;
-  }
-
-  .folder-icon {
-    display: inline-flex;
-    color: var(--color-text-muted);
-    flex-shrink: 0;
-  }
-
-  .user-title {
-    font-weight: 600;
-  }
-
-  .folder-label {
-    flex: 1 1 16rem;
-    display: inline-flex;
-    align-items: baseline;
-    gap: 0.5rem;
-    min-width: 0;
-    overflow: hidden;
-  }
-
-  .folder-name {
-    flex: 0 1 auto;
-    min-width: 0;
-    font-size: 12.5px;
-    font-weight: 600;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .folder-meta {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.35rem;
-    flex-shrink: 0;
-  }
-
-  .meta-sep {
-    color: var(--color-text-dim);
-    font-size: 12px;
-  }
-
-  .folder-qual {
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-    color: var(--color-text-muted);
-  }
-
-  .search-file-cell {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.45rem;
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .search-file-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .folder-parent {
-    flex: 0 8 auto;
-    min-width: 0;
-    max-width: 18rem;
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--color-text-dim);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  @media (max-width: 820px) {
-    .folder-header {
-      flex-wrap: wrap;
-      padding-left: 0.75rem;
-    }
-
-    .folder-label {
-      flex: 1 1 calc(100% - 3rem);
-    }
-
-    .folder-meta {
-      flex: 1 1 auto;
-    }
-  }
-
-  .nested-table {
-    width: 100%;
-    border-collapse: collapse;
-    table-layout: fixed;
-    font-size: 12.5px;
-  }
-
-  .nested-table td {
-    padding: 0.35rem 0.625rem;
-    border-bottom: 1px solid var(--color-border);
-    vertical-align: middle;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .nested-table tr:last-child td {
-    border-bottom: none;
-  }
-
-  .nested-table tr:hover {
-    background-color: var(--color-surface-hover);
-  }
-
-  .col-file {
-    padding-left: 2.75rem !important;
-    width: 56%;
-  }
-
-  .col-qual {
-    width: 18%;
-  }
-
-  .col-size {
-    width: 10%;
-    text-align: right;
-  }
-
-  .col-dur {
-    width: 8%;
-    text-align: right;
-  }
-
-  .col-act {
-    width: 8%;
-    text-align: right;
   }
 
   .pager {

@@ -183,6 +183,36 @@
 
         <div class="grid-2">
           <div class="fg">
+            <span>Theme</span>
+            <div class="seg-group" role="group" aria-label="Color theme">
+              <button
+                type="button"
+                class="seg-btn"
+                class:active={uiPrefs.theme === 'dark'}
+                onclick={() => uiPrefs.setTheme('dark')}
+              >
+                Dark
+              </button>
+              <button
+                type="button"
+                class="seg-btn"
+                class:active={uiPrefs.theme === 'light'}
+                onclick={() => uiPrefs.setTheme('light')}
+              >
+                Light
+              </button>
+              <button
+                type="button"
+                class="seg-btn"
+                class:active={uiPrefs.theme === 'system'}
+                onclick={() => uiPrefs.setTheme('system')}
+              >
+                System
+              </button>
+            </div>
+          </div>
+
+          <div class="fg">
             <span>Search Results Display</span>
             <div class="seg-group" role="group" aria-label="Search results display layout">
               <button
