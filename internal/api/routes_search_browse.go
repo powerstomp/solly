@@ -6,7 +6,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 
-	"github.com/powerstomp/sovlseek/internal/transfers"
+	"github.com/powerstomp/solly/internal/transfers"
 )
 
 type listSearchesOutput struct {

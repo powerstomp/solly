@@ -13,7 +13,7 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2"
 
-	"github.com/powerstomp/sovlseek/internal/shares"
+	"github.com/powerstomp/solly/internal/shares"
 )
 
 // Inbound search effort bounds and wildcard evaluation thresholds.

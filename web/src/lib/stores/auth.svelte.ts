@@ -1,6 +1,6 @@
 import { PersistedState } from 'runed';
 
-const TOKEN_KEY = 'sovlseek.auth_token';
+const TOKEN_KEY = 'solly.auth_token';
 
 class AuthStore {
   private stored = new PersistedState<string>(TOKEN_KEY, '', {

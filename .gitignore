@@ -1,6 +1,6 @@
 # Binaries & build outputs
-/sovlseekd
-/sovlseekd.exe
+/solly
+/solly.exe
 *.exe
 *.test
 *.out
@@ -11,6 +11,8 @@
 *.db-shm
 *.log
 config.json
+data/
+downloads/
 
 # Editor / OS
 .DS_Store
@@ -19,4 +21,3 @@ Thumbs.db
 # Web UI build & dependencies
 web/dist/
 web/node_modules/
-

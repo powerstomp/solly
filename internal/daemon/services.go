@@ -1,4 +1,4 @@
-package main
+package daemon
 
 import (
 	"context"
@@ -13,16 +13,16 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/powerstomp/sovlseek/internal/api"
-	"github.com/powerstomp/sovlseek/internal/browse"
-	"github.com/powerstomp/sovlseek/internal/config"
-	"github.com/powerstomp/sovlseek/internal/dlpath"
-	"github.com/powerstomp/sovlseek/internal/events"
-	"github.com/powerstomp/sovlseek/internal/search"
-	"github.com/powerstomp/sovlseek/internal/shares"
-	"github.com/powerstomp/sovlseek/internal/slsk"
-	"github.com/powerstomp/sovlseek/internal/store"
-	"github.com/powerstomp/sovlseek/internal/transfers"
+	"github.com/powerstomp/solly/internal/api"
+	"github.com/powerstomp/solly/internal/browse"
+	"github.com/powerstomp/solly/internal/config"
+	"github.com/powerstomp/solly/internal/dlpath"
+	"github.com/powerstomp/solly/internal/events"
+	"github.com/powerstomp/solly/internal/search"
+	"github.com/powerstomp/solly/internal/shares"
+	"github.com/powerstomp/solly/internal/slsk"
+	"github.com/powerstomp/solly/internal/store"
+	"github.com/powerstomp/solly/internal/transfers"
 )
 
 func entriesToSharedFiles(entries []shares.FileEntry) []slsk.SharedFile {
@@ -132,7 +132,7 @@ func shareFolderToBrowse(f slsk.ShareFolder, isPrivate bool) browse.Folder {
 }
 
 type connService struct {
-	d *daemon
+	d *Daemon
 }
 
 func (s connService) Status(_ context.Context) api.StatusSnapshot {
@@ -168,7 +168,7 @@ func (s connService) Disconnect(_ context.Context) error {
 }
 
 type configService struct {
-	d *daemon
+	d *Daemon
 }
 
 func (s configService) Get(_ context.Context) (config.Config, error) {
@@ -259,7 +259,7 @@ func (s configService) apply(ctx context.Context, prev, next config.Config) (con
 }
 
 type shareService struct {
-	d *daemon
+	d *Daemon
 }
 
 func (s shareService) Summary(_ context.Context) api.SharesSummary {
@@ -285,7 +285,7 @@ func (s shareService) Rescan(ctx context.Context, force bool) error {
 }
 
 type searchService struct {
-	d *daemon
+	d *Daemon
 }
 
 func searchModeName(m search.Mode) string {
@@ -636,7 +636,7 @@ func (s searchService) ClearHistory(ctx context.Context) error {
 }
 
 type browseService struct {
-	d *daemon
+	d *Daemon
 }
 
 func mapBrowseStreamErr(err error) error {
@@ -1056,7 +1056,7 @@ func (s browseService) enqueueFolders(
 }
 
 type chatService struct {
-	d *daemon
+	d *Daemon
 }
 
 func (s chatService) ListRooms(ctx context.Context) (api.RoomsSnapshot, error) {
@@ -1282,7 +1282,7 @@ func toChatDTOs(rows []store.ChatMessage) []api.ChatMessageDTO {
 }
 
 type peerService struct {
-	d *daemon
+	d *Daemon
 }
 
 func (s peerService) ListPeers(ctx context.Context, filter string) ([]api.PeerDTO, error) {

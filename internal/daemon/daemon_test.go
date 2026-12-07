@@ -1,4 +1,4 @@
-package main
+package daemon
 
 import (
 	"bytes"
@@ -17,15 +17,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/powerstomp/sovlseek/internal/api"
-	"github.com/powerstomp/sovlseek/internal/browse"
-	"github.com/powerstomp/sovlseek/internal/config"
-	"github.com/powerstomp/sovlseek/internal/events"
-	"github.com/powerstomp/sovlseek/internal/search"
-	"github.com/powerstomp/sovlseek/internal/shares"
-	"github.com/powerstomp/sovlseek/internal/slsk"
-	"github.com/powerstomp/sovlseek/internal/store"
-	"github.com/powerstomp/sovlseek/internal/transfers"
+	"github.com/powerstomp/solly/internal/api"
+	"github.com/powerstomp/solly/internal/browse"
+	"github.com/powerstomp/solly/internal/config"
+	"github.com/powerstomp/solly/internal/events"
+	"github.com/powerstomp/solly/internal/search"
+	"github.com/powerstomp/solly/internal/shares"
+	"github.com/powerstomp/solly/internal/slsk"
+	"github.com/powerstomp/solly/internal/store"
+	"github.com/powerstomp/solly/internal/transfers"
 )
 
 func TestDaemonWiringSharesAPIAndShutdown(t *testing.T) {
@@ -66,13 +66,13 @@ func TestDaemonWiringSharesAPIAndShutdown(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	d, err := newDaemon(ctx, nil, cfgPath, cfg)
+	d, err := New(ctx, nil, cfgPath, cfg)
 	if err != nil {
-		t.Fatalf("newDaemon failed: %v", err)
+		t.Fatalf("New failed: %v", err)
 	}
 	d.Start(ctx, true, true)
 
-	srv := httptest.NewServer(d.httpHandler())
+	srv := httptest.NewServer(d.HTTPHandler())
 	defer srv.Close()
 
 	// Trigger share rescan via REST API.
@@ -193,21 +193,6 @@ func TestDaemonWiringSharesAPIAndShutdown(t *testing.T) {
 	d.slskHandlers().OnFileSearchRequest(ctx, slsk.MsgTypeServer, "bob", 1, "miles")
 }
 
-func TestRunRejectsNonLoopbackWithoutToken(t *testing.T) {
-	tmp := t.TempDir()
-	cfgPath := filepath.Join(tmp, "config.json")
-	err := run([]string{
-		"-config", cfgPath,
-		"-http", "0.0.0.0:8080",
-		"-data-dir", filepath.Join(tmp, "data"),
-		"-no-connect",
-		"-no-scan",
-	})
-	if err == nil {
-		t.Fatal("expected run to reject non-loopback HTTP address without auth token")
-	}
-}
-
 func TestPickNextAutoWishlistRoundRobin(t *testing.T) {
 	entries := []store.WishlistEntry{
 		{ID: "w1", Query: "autechre amber", AutoSearch: true},
@@ -299,7 +284,7 @@ func TestDaemonWishlistAutoSearchScheduler(t *testing.T) {
 	cfg.RescanOnStartup = false
 
 	ctx := context.Background()
-	d, err := newDaemon(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
+	d, err := New(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,7 +371,7 @@ func TestBrowseCacheAutoRebuildsOnVersionMismatch(t *testing.T) {
 	cat := shares.NewCatalogFromEntries([]shares.FileEntry{
 		{VirtPath: `music\a.flac`, Size: 100},
 	}, nil)
-	d := &daemon{}
+	d := &Daemon{}
 	// Seed stale cache tied to a different revealBuddy flag.
 	d.browseCache.Store(&browseCache{
 		cat:         cat,
@@ -431,7 +416,7 @@ func TestReadUserInfoPictureLimitAndShutdownCancelsBackground(t *testing.T) {
 	cfg.RescanOnStartup = false
 
 	ctx := context.Background()
-	d, err := newDaemon(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
+	d, err := New(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -519,7 +504,7 @@ func TestConnectSurvivesHTTPRequestCancellationAndRetriesAfterAuthFailure(t *tes
 	cfg.RescanOnStartup = false
 
 	ctx := context.Background()
-	d, err := newDaemon(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
+	d, err := New(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -530,7 +515,7 @@ func TestConnectSurvivesHTTPRequestCancellationAndRetriesAfterAuthFailure(t *tes
 		_ = d.Shutdown(shutCtx)
 	}()
 
-	srv := httptest.NewServer(d.httpHandler())
+	srv := httptest.NewServer(d.HTTPHandler())
 	defer srv.Close()
 
 	// 1. Configure wrong password via HTTP, then click Connect via an HTTP request whose
@@ -619,7 +604,7 @@ func TestRescanSharesPublishesScanningTrueThenFalse(t *testing.T) {
 	cfg.Shares = []config.ShareDir{{VirtualName: "music", Path: shareDir}}
 
 	ctx := context.Background()
-	d, err := newDaemon(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
+	d, err := New(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -672,7 +657,7 @@ func TestBrowseDownloadFolderCachedAndOfflineError(t *testing.T) {
 	cfg.RescanOnStartup = false
 
 	ctx := context.Background()
-	d, err := newDaemon(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
+	d, err := New(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -781,7 +766,7 @@ func TestAutoBuddyOnDownloadAndPeerPicture(t *testing.T) {
 	cfg.IncompleteDir = filepath.Join(tmp, "inc")
 	cfg.AutoBuddyOnDownload = "enqueue"
 
-	d, err := newDaemon(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
+	d, err := New(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -835,7 +820,7 @@ func TestDaemonConcurrentLifecycleAndShutdownRaceFree(t *testing.T) {
 		cfg.AutoConnect = false
 		cfg.RescanOnStartup = false
 
-		d, err := newDaemon(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
+		d, err := New(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
 		if err != nil {
 			t.Fatal(err)
 		}

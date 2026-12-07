@@ -11,7 +11,7 @@ class ChatNotifyStore {
   private activeKey = $state<string>('');
   private bound = false;
 
-  desktopEnabled = new PersistedState<boolean>('sovlseek.chat_desktop_notify', false);
+  desktopEnabled = new PersistedState<boolean>('solly.chat_desktop_notify', false);
 
   totalUnread = $derived.by(() => {
     let total = 0;

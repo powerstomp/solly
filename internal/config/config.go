@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/powerstomp/sovlseek/internal/dlpath"
+	"github.com/powerstomp/solly/internal/dlpath"
 )
 
 // ShareDir configures a local directory mapped to a Soulseek virtual share name.
@@ -148,7 +148,7 @@ func (c Config) Save(path string) error {
 		return err
 	}
 
-	tmp, err := os.CreateTemp(dir, ".sovlseek-config-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".solly-config-*.tmp")
 	if err != nil {
 		return err
 	}

@@ -16,7 +16,7 @@ import {
 
 class UiPreferencesStore {
   private readonly raw = new PersistedState<UiPreferences>(
-    'sovlseek.ui_prefs',
+    'solly.ui_prefs',
     createDefaultUiPreferences(),
   );
 

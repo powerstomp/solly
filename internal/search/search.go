@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/powerstomp/sovlseek/internal/events"
+	"github.com/powerstomp/solly/internal/events"
 )
 
 // Mode identifies the Soulseek search scope.

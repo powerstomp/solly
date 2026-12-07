@@ -1,4 +1,4 @@
-package main
+package daemon
 
 import (
 	"context"
@@ -15,16 +15,16 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/powerstomp/sovlseek/internal/api"
-	"github.com/powerstomp/sovlseek/internal/browse"
-	"github.com/powerstomp/sovlseek/internal/config"
-	"github.com/powerstomp/sovlseek/internal/events"
-	"github.com/powerstomp/sovlseek/internal/search"
-	"github.com/powerstomp/sovlseek/internal/shares"
-	"github.com/powerstomp/sovlseek/internal/slsk"
-	"github.com/powerstomp/sovlseek/internal/store"
-	"github.com/powerstomp/sovlseek/internal/transfers"
-	webui "github.com/powerstomp/sovlseek/web"
+	"github.com/powerstomp/solly/internal/api"
+	"github.com/powerstomp/solly/internal/browse"
+	"github.com/powerstomp/solly/internal/config"
+	"github.com/powerstomp/solly/internal/events"
+	"github.com/powerstomp/solly/internal/search"
+	"github.com/powerstomp/solly/internal/shares"
+	"github.com/powerstomp/solly/internal/slsk"
+	"github.com/powerstomp/solly/internal/store"
+	"github.com/powerstomp/solly/internal/transfers"
+	webui "github.com/powerstomp/solly/web"
 )
 
 const (
@@ -65,7 +65,7 @@ type folderTokenKey struct {
 	token    uint32
 }
 
-type daemon struct {
+type Daemon struct {
 	log         *slog.Logger
 	cfgPath     string
 	enableDebug bool
@@ -121,7 +121,7 @@ type daemon struct {
 	bgWG           sync.WaitGroup
 }
 
-func newDaemon(ctx context.Context, logger *slog.Logger, cfgPath string, cfg config.Config) (*daemon, error) {
+func New(ctx context.Context, logger *slog.Logger, cfgPath string, cfg config.Config) (*Daemon, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -135,7 +135,7 @@ func newDaemon(ctx context.Context, logger *slog.Logger, cfgPath string, cfg con
 		return nil, fmt.Errorf("create incomplete_dir: %w", err)
 	}
 
-	dbPath := filepath.Join(cfg.DataDir, "sovlseek.db")
+	dbPath := filepath.Join(cfg.DataDir, "solly.db")
 	db, err := store.Open(ctx, dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("open store: %w", err)
@@ -159,7 +159,7 @@ func newDaemon(ctx context.Context, logger *slog.Logger, cfgPath string, cfg con
 		IdleTTL:  20 * time.Minute,
 	})
 
-	d := &daemon{
+	d := &Daemon{
 		log:                logger,
 		cfgPath:            cfgPath,
 		cfg:                cfg.Clone(),
@@ -207,7 +207,13 @@ func newDaemon(ctx context.Context, logger *slog.Logger, cfgPath string, cfg con
 	return d, nil
 }
 
-func (d *daemon) Start(ctx context.Context, noConnect, noScan bool) {
+// SetDebug toggles auth-protected /debug/pprof/ handlers on HTTPHandler.
+func (d *Daemon) SetDebug(enabled bool) {
+	d.enableDebug = enabled
+}
+
+// Start launches background workers and optionally initiates share scan and Soulseek login.
+func (d *Daemon) Start(ctx context.Context, noConnect, noScan bool) {
 	bgCtx, cancel := context.WithCancel(context.Background())
 	d.bgMu.Lock()
 	d.bgCtx = bgCtx
@@ -244,7 +250,7 @@ func (d *daemon) Start(ctx context.Context, noConnect, noScan bool) {
 	}
 }
 
-func (d *daemon) Shutdown(ctx context.Context) error {
+func (d *Daemon) Shutdown(ctx context.Context) error {
 	// 1. Stop admitting background/search tasks immediately before closing sockets.
 	d.shuttingDown.Store(true)
 	d.bgMu.Lock()
@@ -280,7 +286,7 @@ func (d *daemon) Shutdown(ctx context.Context) error {
 	return firstErr
 }
 
-func (d *daemon) httpHandler() http.Handler {
+func (d *Daemon) HTTPHandler() http.Handler {
 	cfg := d.snapshotConfig()
 	deps := api.Dependencies{
 		Broker:    d.broker,
@@ -312,7 +318,7 @@ type browseCache struct {
 	buddyZlib   []byte
 }
 
-func (d *daemon) getBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) *browseCache {
+func (d *Daemon) getBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) *browseCache {
 	if cat == nil {
 		return nil
 	}
@@ -355,7 +361,7 @@ func packCatalogBrowseZlib(cat *shares.ShareCatalog, tier shares.PermTier, revea
 	return enc.Finish()
 }
 
-func (d *daemon) rebuildBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) *browseCache {
+func (d *Daemon) rebuildBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) *browseCache {
 	if cat == nil {
 		d.browseCache.Store(nil)
 		return nil
@@ -393,7 +399,7 @@ func (d *daemon) rebuildBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) 
 	return bc
 }
 
-func (d *daemon) spawnBackground(fn func(context.Context)) bool {
+func (d *Daemon) spawnBackground(fn func(context.Context)) bool {
 	d.bgMu.Lock()
 	if d.shuttingDown.Load() || d.bgClosed {
 		d.bgMu.Unlock()
@@ -414,7 +420,7 @@ func (d *daemon) spawnBackground(fn func(context.Context)) bool {
 	return true
 }
 
-func (d *daemon) dispatchAsync(timeout time.Duration, fn func(context.Context)) {
+func (d *Daemon) dispatchAsync(timeout time.Duration, fn func(context.Context)) {
 	d.spawnBackground(func(parent context.Context) {
 		ctx, cancel := context.WithTimeout(parent, timeout)
 		defer cancel()
@@ -422,7 +428,7 @@ func (d *daemon) dispatchAsync(timeout time.Duration, fn func(context.Context)) 
 	})
 }
 
-func (d *daemon) setExcludedPhrases(phrases []string) {
+func (d *Daemon) setExcludedPhrases(phrases []string) {
 	var norm []string
 	for _, p := range phrases {
 		if lp := strings.ToLower(strings.TrimSpace(p)); lp != "" {
@@ -436,13 +442,13 @@ func (d *daemon) setExcludedPhrases(phrases []string) {
 	d.excludedPhrases.Store(&norm)
 }
 
-func (d *daemon) snapshotConfig() config.Config {
+func (d *Daemon) snapshotConfig() config.Config {
 	d.cfgMu.RLock()
 	defer d.cfgMu.RUnlock()
 	return d.cfg.Clone()
 }
 
-func (d *daemon) readSearchEvalConfig() searchEvalConfig {
+func (d *Daemon) readSearchEvalConfig() searchEvalConfig {
 	d.cfgMu.RLock()
 	defer d.cfgMu.RUnlock()
 	return searchEvalConfig{
@@ -454,7 +460,7 @@ func (d *daemon) readSearchEvalConfig() searchEvalConfig {
 	}
 }
 
-func (d *daemon) isPeerOnline(username string) bool {
+func (d *Daemon) isPeerOnline(username string) bool {
 	d.userMetaMu.RLock()
 	st, ok := d.userStats[username]
 	d.userMetaMu.RUnlock()
@@ -464,7 +470,7 @@ func (d *daemon) isPeerOnline(username string) bool {
 	return st.Status != slsk.StatusOffline
 }
 
-func (d *daemon) selfUploadSpeed() uint32 {
+func (d *Daemon) selfUploadSpeed() uint32 {
 	username := d.snapshotConfig().Username
 	if username == "" {
 		return 0
@@ -475,7 +481,7 @@ func (d *daemon) selfUploadSpeed() uint32 {
 	return speed
 }
 
-func (d *daemon) runSearchReplyWorker(ctx context.Context) {
+func (d *Daemon) runSearchReplyWorker(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -555,13 +561,13 @@ func (d *daemon) runSearchReplyWorker(ctx context.Context) {
 	}
 }
 
-func (d *daemon) currentNet() *slsk.NetManager {
+func (d *Daemon) currentNet() *slsk.NetManager {
 	d.netMu.Lock()
 	defer d.netMu.Unlock()
 	return d.netMgr
 }
 
-func (d *daemon) lifecycleContext() context.Context {
+func (d *Daemon) lifecycleContext() context.Context {
 	d.bgMu.Lock()
 	bg := d.bgCtx
 	d.bgMu.Unlock()
@@ -571,7 +577,7 @@ func (d *daemon) lifecycleContext() context.Context {
 	return context.Background()
 }
 
-func (d *daemon) connectNet() error {
+func (d *Daemon) connectNet() error {
 	d.netLifecycleMu.Lock()
 	defer d.netLifecycleMu.Unlock()
 
@@ -637,7 +643,7 @@ func (d *daemon) connectNet() error {
 	return nil
 }
 
-func (d *daemon) disconnectNet() error {
+func (d *Daemon) disconnectNet() error {
 	d.netLifecycleMu.Lock()
 	defer d.netLifecycleMu.Unlock()
 
@@ -656,7 +662,7 @@ func (d *daemon) disconnectNet() error {
 	return nm.Close()
 }
 
-func (d *daemon) setWishlistInterval(interval time.Duration) {
+func (d *Daemon) setWishlistInterval(interval time.Duration) {
 	parent := d.lifecycleContext()
 	d.wishlistMu.Lock()
 	if d.wishlistCancel != nil {
@@ -678,7 +684,7 @@ func (d *daemon) setWishlistInterval(interval time.Duration) {
 	}
 }
 
-func (d *daemon) runWishlistLoop(ctx context.Context, interval time.Duration) {
+func (d *Daemon) runWishlistLoop(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -692,7 +698,7 @@ func (d *daemon) runWishlistLoop(ctx context.Context, interval time.Duration) {
 	}
 }
 
-func (d *daemon) runNextWishlistSearch(ctx context.Context) {
+func (d *Daemon) runNextWishlistSearch(ctx context.Context) {
 	if d.shuttingDown.Load() {
 		return
 	}
@@ -754,7 +760,7 @@ func pickNextAutoWishlist(entries []store.WishlistEntry, lastID string) (store.W
 	return store.WishlistEntry{}, false
 }
 
-func (d *daemon) beginShareScan(ctx context.Context) error {
+func (d *Daemon) beginShareScan(ctx context.Context) error {
 	d.sharesMu.Lock()
 	if d.sharesScanning {
 		d.sharesMu.Unlock()
@@ -767,7 +773,7 @@ func (d *daemon) beginShareScan(ctx context.Context) error {
 	return nil
 }
 
-func (d *daemon) finishShareScan(ctx context.Context, force bool) error {
+func (d *Daemon) finishShareScan(ctx context.Context, force bool) error {
 	defer func() {
 		d.sharesMu.Lock()
 		d.sharesScanning = false
@@ -811,14 +817,14 @@ func (d *daemon) finishShareScan(ctx context.Context, force bool) error {
 	return nil
 }
 
-func (d *daemon) rescanShares(ctx context.Context, force bool) error {
+func (d *Daemon) rescanShares(ctx context.Context, force bool) error {
 	if err := d.beginShareScan(ctx); err != nil {
 		return err
 	}
 	return d.finishShareScan(ctx, force)
 }
 
-func (d *daemon) slskHandlers() slsk.Handlers {
+func (d *Daemon) slskHandlers() slsk.Handlers {
 	return slsk.Handlers{
 		OnStateChange: func(state slsk.ConnState, err error) {
 			d.netMu.Lock()
@@ -1242,7 +1248,7 @@ func (d *daemon) slskHandlers() slsk.Handlers {
 	}
 }
 
-func (d *daemon) runBrowsePruneLoop(ctx context.Context) {
+func (d *Daemon) runBrowsePruneLoop(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
@@ -1255,7 +1261,7 @@ func (d *daemon) runBrowsePruneLoop(ctx context.Context) {
 	}
 }
 
-func (d *daemon) notifyBrowseProgress(username string) {
+func (d *Daemon) notifyBrowseProgress(username string) {
 	d.userMetaMu.RLock()
 	waiters := d.browseWaiters[username]
 	for _, w := range waiters {
@@ -1267,7 +1273,7 @@ func (d *daemon) notifyBrowseProgress(username string) {
 	d.userMetaMu.RUnlock()
 }
 
-func (d *daemon) publishBrowseTree(username string, tree *browse.Tree) {
+func (d *Daemon) publishBrowseTree(username string, tree *browse.Tree) {
 	d.browseMgr.Set(tree)
 
 	d.userMetaMu.Lock()
@@ -1284,7 +1290,7 @@ func (d *daemon) publishBrowseTree(username string, tree *browse.Tree) {
 	})
 }
 
-func (d *daemon) failBrowseWaiters(username string, err error) {
+func (d *Daemon) failBrowseWaiters(username string, err error) {
 	if err == nil {
 		return
 	}
@@ -1301,7 +1307,7 @@ func folderWaiterKey(username, folderPath string) string {
 	return username + "\x00" + slsk.NormalizeFolderKey(folderPath)
 }
 
-func (d *daemon) handleDownloadLifecycle(ctx context.Context, stage, username, virtPath string) {
+func (d *Daemon) handleDownloadLifecycle(ctx context.Context, stage, username, virtPath string) {
 	cfg := d.snapshotConfig()
 	if cfg.AutoBuddyOnDownload == "" || cfg.AutoBuddyOnDownload == "off" || cfg.AutoBuddyOnDownload != stage {
 		return

@@ -51,6 +51,11 @@ jobs:
       - name: Run Go tests
         run: go test -race -count=1 ./...
 
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.15.0
+
       - name: Build Linux and Windows binaries
         env:
           CGO_ENABLED: "0"
@@ -63,17 +68,17 @@ jobs:
             if [ "$os" = "windows" ]; then
               ext=".exe"
             fi
-            echo "Building sovlseekd-${os}-${arch}${ext}..."
+            echo "Building solly-${os}-${arch}${ext}..."
             GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w" \
-              -o "dist/sovlseekd-${os}-${arch}${ext}" ./cmd/sovlseekd
+              -o "dist/solly-${os}-${arch}${ext}" ./cmd/solly
           done
-          (cd dist && sha256sum sovlseekd-* > SHA256SUMS.txt)
+          (cd dist && sha256sum solly-* > SHA256SUMS.txt)
           ls -lh dist
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: sovlseekd-binaries
+          name: solly-binaries
           path: dist/*
           if-no-files-found: error
           retention-days: 14
@@ -89,7 +94,7 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
-          name: sovlseekd-binaries
+          name: solly-binaries
           path: dist
 
       - name: Publish release

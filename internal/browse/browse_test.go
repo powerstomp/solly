@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/powerstomp/sovlseek/internal/browse"
+	"github.com/powerstomp/solly/internal/browse"
 )
 
 func TestBrowseTreeOpsAndSearch(t *testing.T) {

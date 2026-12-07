@@ -40,7 +40,7 @@
 <nav class="sidebar" aria-label="Primary">
   <div class="brand">
     <span class="brand-mark">s</span>
-    <span class="brand-name">sovlseek</span>
+    <span class="brand-name">solly</span>
   </div>
 
   <ul class="nav-list">

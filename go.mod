@@ -1,4 +1,4 @@
-module github.com/powerstomp/sovlseek
+module github.com/powerstomp/solly
 
 go 1.27.4
 

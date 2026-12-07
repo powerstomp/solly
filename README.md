@@ -1,0 +1,75 @@
+# solly
+
+An **experimental** Soulseek client that's decently lightweight. Heavily referenced from [Nicotine+](https://github.com/nicotine-plus/nicotine-plus).
+
+> [!NOTE]
+> I run this myself but please make an issue/PR if you find any unintuitive UI/UX or performance issues. Thanks.
+
+## Quickstart
+
+Download a release binary for your OS/arch from [GitHub Releases](https://github.com/powerstomp/solly/releases) and verify `SHA256SUMS.txt`.
+
+Copy [`config.example.json`](config.example.json) to `config.json` (or let `solly` start with defaults and configure it in the Web UI):
+
+```sh
+./solly serve -config config.json
+```
+
+Default web UI is hosted at `http://127.0.0.1:12235`.
+
+> [!IMPORTANT]
+> You need to set `http_auth_token` and `allowed_origins` if you want to bind to non-loopback addresses.
+
+## Running in `systemd`
+
+A hardened `systemd` unit is at [`contrib/systemd/solly.service`](contrib/systemd/solly.service):
+
+```sh
+sudo useradd --system --home-dir /var/lib/solly --shell /usr/sbin/nologin solly
+sudo install -Dm755 ./solly /usr/local/bin/solly
+sudo install -Dm640 config.example.json /etc/solly/config.json
+sudo chown root:solly /etc/solly/config.json
+sudo install -Dm644 contrib/systemd/solly.service /etc/systemd/system/solly.service
+
+# Edit /etc/solly/config.json (set username, password, shares, download_dir, http_auth_token)
+sudo systemctl daemon-reload
+sudo systemctl enable --now solly
+sudo journalctl -u solly -f
+```
+
+## Building from Source
+
+The web UI needs to be built before `go build` or `go test`:
+
+```sh
+# 1. Build the embedded Svelte 5 Web UI
+cd web
+bun install --frozen-lockfile
+bun run build
+cd ..
+
+# 2. Build static binary
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o solly ./cmd/solly
+```
+
+### Development & Verification
+
+```sh
+# Frontend formatting, typecheck, lint, and unit tests
+cd web && bun run verify
+
+# Regenerate OpenAPI schema + TypeScript client after API changes
+go run ./cmd/openapi-dump > web/openapi.json
+cd web && bun run gen:api && cd ..
+
+# Go tests and linter
+go test -race -count=1 ./...
+golangci-lint run
+
+# Synthetic scale benchmarks (100k files by default; override with SOLLY_BENCH_FILES)
+go test -run='^$' -bench=. ./internal/daemon ./internal/search
+```
+
+## License
+
+[GPLv3](LICENSE).

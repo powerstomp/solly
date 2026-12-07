@@ -57,7 +57,7 @@
       await transfersStore.refresh();
       sse.restart();
       onOpenChange(false);
-      toasts.success('Authenticated with sovlseekd');
+      toasts.success('Authenticated with solly');
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Invalid token or daemon unreachable';
       auth.markRequired();
@@ -80,8 +80,8 @@
       <h2 id="auth-modal-title" class="modal-title">Daemon Authentication</h2>
     </div>
     <p class="modal-desc">
-      Enter the HTTP bearer token configured for <code>sovlseekd</code>. It is stored locally in
-      your browser.
+      Enter the HTTP bearer token configured for <code>solly</code>. It is stored locally in your
+      browser.
     </p>
 
     <form class="modal-form" onsubmit={handleSubmit}>

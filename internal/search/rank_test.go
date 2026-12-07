@@ -3,7 +3,7 @@ package search_test
 import (
 	"testing"
 
-	"github.com/powerstomp/sovlseek/internal/search"
+	"github.com/powerstomp/solly/internal/search"
 )
 
 func TestSearchRankPriorityAndLogCompanion(t *testing.T) {

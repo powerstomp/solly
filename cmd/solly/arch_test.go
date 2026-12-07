@@ -16,7 +16,7 @@ func TestDomainPackagesDoNotImportSlsk(t *testing.T) {
 		"internal/search",
 		"internal/transfers",
 	}
-	const forbidden = `"github.com/powerstomp/sovlseek/internal/slsk"`
+	const forbidden = `"github.com/powerstomp/solly/internal/slsk"`
 	fset := token.NewFileSet()
 
 	for _, rel := range domainPkgs {

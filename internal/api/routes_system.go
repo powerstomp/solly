@@ -6,7 +6,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 
-	"github.com/powerstomp/sovlseek/internal/config"
+	"github.com/powerstomp/solly/internal/config"
 )
 
 type healthOutput struct {

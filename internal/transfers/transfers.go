@@ -19,8 +19,8 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/powerstomp/sovlseek/internal/dlpath"
-	"github.com/powerstomp/sovlseek/internal/events"
+	"github.com/powerstomp/solly/internal/dlpath"
+	"github.com/powerstomp/solly/internal/events"
 )
 
 // Soulseek protocol reject reasons matching nicotine-plus TransferRejectReason.

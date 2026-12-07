@@ -1,0 +1,27 @@
+[Unit]
+Description=solly Soulseek daemon
+Documentation=https://github.com/powerstomp/solly
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=solly
+Group=solly
+WorkingDirectory=/var/lib/solly
+ExecStart=/usr/local/bin/solly serve -config /etc/solly/config.json -data-dir /var/lib/solly
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/solly
+StateDirectory=solly
+ConfigurationDirectory=solly
+
+[Install]
+WantedBy=multi-user.target

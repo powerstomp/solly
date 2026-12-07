@@ -173,7 +173,7 @@ func TestValidate(t *testing.T) {
 		},
 		{
 			name:   "unix socket without token",
-			mutate: func(c *Config) { c.HTTPListenAddr = "unix:///tmp/sovlseek.sock" },
+			mutate: func(c *Config) { c.HTTPListenAddr = "unix:///tmp/solly.sock" },
 		},
 		{
 			name:    "empty unix socket path",

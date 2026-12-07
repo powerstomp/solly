@@ -1,4 +1,4 @@
-package main
+package daemon
 
 import (
 	"context"
@@ -9,14 +9,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/powerstomp/sovlseek/internal/config"
-	"github.com/powerstomp/sovlseek/internal/events"
-	"github.com/powerstomp/sovlseek/internal/metadata"
-	"github.com/powerstomp/sovlseek/internal/search"
-	"github.com/powerstomp/sovlseek/internal/shares"
-	"github.com/powerstomp/sovlseek/internal/slsk"
-	"github.com/powerstomp/sovlseek/internal/store"
-	"github.com/powerstomp/sovlseek/internal/transfers"
+	"github.com/powerstomp/solly/internal/config"
+	"github.com/powerstomp/solly/internal/events"
+	"github.com/powerstomp/solly/internal/metadata"
+	"github.com/powerstomp/solly/internal/search"
+	"github.com/powerstomp/solly/internal/shares"
+	"github.com/powerstomp/solly/internal/slsk"
+	"github.com/powerstomp/solly/internal/store"
+	"github.com/powerstomp/solly/internal/transfers"
 )
 
 // metaCacheAdapter bridges store.DB to shares.MetadataCache + shares.MetadataBulkLoader.
@@ -387,7 +387,7 @@ func (p *peerPolicyCache) TierFor(username string) shares.PermTier {
 
 // transferPolicyAdapter bridges daemon peer policy and live user status to transfers.PeerPolicy.
 type transferPolicyAdapter struct {
-	d *daemon
+	d *Daemon
 }
 
 func (a transferPolicyAdapter) IsBuddy(username string) bool {
@@ -404,7 +404,7 @@ func (a transferPolicyAdapter) IsOnline(username string) bool {
 
 // transferNetAdapter routes PeerSender + FileConnector calls to the active slsk.NetManager.
 type transferNetAdapter struct {
-	d *daemon
+	d *Daemon
 }
 
 func (a transferNetAdapter) SendQueueUpload(ctx context.Context, username, virtPath string) error {
@@ -494,7 +494,7 @@ func (a transferNetAdapter) DialFile(ctx context.Context, username string, token
 
 // searchEventAdapter maps search.UpdatedEvent into events.SearchUpdatedPayload with session Query.
 type searchEventAdapter struct {
-	d *daemon
+	d *Daemon
 }
 
 func (a searchEventAdapter) Publish(typ events.Type, payload any) {

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/powerstomp/sovlseek/internal/config"
+	"github.com/powerstomp/solly/internal/config"
 )
 
 // SecurityConfig controls HTTP binding validation, bearer auth, and Origin checks.
@@ -78,7 +78,7 @@ func securityMiddleware(cfg SecurityConfig, next http.Handler) http.Handler {
 		// Static Web UI assets and SPA routes remain readable so the browser can render the token prompt.
 		if token != "" && !isPublicStaticRequest(r) {
 			if !checkBearerToken(r, token) {
-				w.Header().Set("WWW-Authenticate", `Bearer realm="sovlseek"`)
+				w.Header().Set("WWW-Authenticate", `Bearer realm="solly"`)
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}

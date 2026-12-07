@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -11,32 +13,68 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/powerstomp/sovlseek/internal/api"
-	"github.com/powerstomp/sovlseek/internal/config"
+	"github.com/powerstomp/solly/internal/api"
+	"github.com/powerstomp/solly/internal/config"
+	"github.com/powerstomp/solly/internal/daemon"
 )
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
-		slog.Error("sovlseekd exited with error", "err", err)
-		os.Exit(1)
+	if err := run(os.Args[1:], os.Stderr); err != nil {
+		if !errors.Is(err, flag.ErrHelp) {
+			slog.Error("solly exited with error", "err", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
 	}
 }
 
-func run(args []string) error {
-	fs := flag.NewFlagSet("sovlseekd", flag.ContinueOnError)
+func run(args []string, out io.Writer) error {
+	if len(args) == 0 {
+		printUsage(out)
+		return errors.New("subcommand required (e.g. \"solly serve\")")
+	}
+
+	switch args[0] {
+	case "serve":
+		return runServe(args[1:])
+	case "help", "-h", "--help":
+		printUsage(out)
+		return nil
+	default:
+		printUsage(out)
+		return fmt.Errorf("unknown subcommand %q", args[0])
+	}
+}
+
+func printUsage(out io.Writer) {
+	_, _ = fmt.Fprint(out, `solly - headless Soulseek daemon and embedded Web UI
+
+Usage:
+  solly <command> [flags]
+
+Commands:
+  serve    Start the Soulseek daemon and HTTP/Web UI server
+  help     Show this help message
+
+Run "solly serve -h" for server flags.
+`)
+}
+
+func runServe(args []string) error {
+	fs := flag.NewFlagSet("solly serve", flag.ContinueOnError)
 	configPath := fs.String("config", "config.json", "path to JSON config file")
-	httpAddr := fs.String("http", "", "override HTTP listen address (e.g. 127.0.0.1:12235 or unix:/tmp/sovlseek.sock)")
+	httpAddr := fs.String("http", "", "override HTTP listen address (e.g. 127.0.0.1:12235 or unix:/tmp/solly.sock)")
 	listenPort := fs.Uint("port", 0, "override Soulseek peer listen port")
 	dataDir := fs.String("data-dir", "", "override SQLite/state data directory")
 	noConnect := fs.Bool("no-connect", false, "do not auto-connect to Soulseek on startup")
 	noScan := fs.Bool("no-scan", false, "do not scan shares on startup")
-	defaultLogLevel := strings.TrimSpace(os.Getenv("SOVLSEEK_LOG_LEVEL"))
+	defaultLogLevel := strings.TrimSpace(os.Getenv("SOLLY_LOG_LEVEL"))
 	if defaultLogLevel == "" {
 		defaultLogLevel = "info"
 	}
-	logLevel := fs.String("log-level", defaultLogLevel, "log level (debug, info, warn, error; env: SOVLSEEK_LOG_LEVEL)")
-	defaultPprof := parseEnvBool(os.Getenv("SOVLSEEK_PPROF"))
-	enablePprof := fs.Bool("pprof", defaultPprof, "mount auth-protected /debug/pprof/ endpoints (env: SOVLSEEK_PPROF)")
+	logLevel := fs.String("log-level", defaultLogLevel, "log level (debug, info, warn, error; env: SOLLY_LOG_LEVEL)")
+	defaultPprof := parseEnvBool(os.Getenv("SOLLY_PPROF"))
+	enablePprof := fs.Bool("pprof", defaultPprof, "mount auth-protected /debug/pprof/ endpoints (env: SOLLY_PPROF)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -75,23 +113,23 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	d, err := newDaemon(ctx, logger, *configPath, cfg)
+	d, err := daemon.New(ctx, logger, *configPath, cfg)
 	if err != nil {
 		return err
 	}
-	d.enableDebug = *enablePprof
+	d.SetDebug(*enablePprof)
 
 	d.Start(ctx, *noConnect, *noScan)
 
-	logger.Info("sovlseekd started",
+	logger.Info("solly started",
 		"http", cfg.HTTPListenAddr,
 		"slsk_port", cfg.ListenPort,
 		"data_dir", cfg.DataDir,
 	)
 
-	httpErr := api.ListenAndServe(ctx, secCfg, d.httpHandler())
+	httpErr := api.ListenAndServe(ctx, secCfg, d.HTTPHandler())
 
-	logger.Info("sovlseekd shutting down")
+	logger.Info("solly shutting down")
 	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := d.Shutdown(shutCtx); err != nil {

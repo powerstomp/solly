@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/powerstomp/sovlseek/internal/config"
-	"github.com/powerstomp/sovlseek/internal/events"
-	"github.com/powerstomp/sovlseek/internal/transfers"
+	"github.com/powerstomp/solly/internal/config"
+	"github.com/powerstomp/solly/internal/events"
+	"github.com/powerstomp/solly/internal/transfers"
 )
 
 type stubConn struct {

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/powerstomp/sovlseek/internal/events"
+	"github.com/powerstomp/solly/internal/events"
 )
 
 // UploadQueueStats returns live upload slot availability and queued upload count.

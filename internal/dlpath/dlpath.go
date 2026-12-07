@@ -422,7 +422,7 @@ func MoveToRoot(srcRoot *os.Root, srcRel string, dstRoot *os.Root, dstRel string
 func randomSiblingTemp(relPath string) string {
 	var b [6]byte
 	_, _ = rand.Read(b[:])
-	tmpName := ".sovlseek-tmp-" + hex.EncodeToString(b[:])
+	tmpName := ".solly-tmp-" + hex.EncodeToString(b[:])
 	dir := filepath.Dir(relPath)
 	if dir == "." || dir == "" {
 		return tmpName

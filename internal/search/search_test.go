@@ -11,9 +11,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/powerstomp/sovlseek/internal/events"
-	"github.com/powerstomp/sovlseek/internal/search"
-	"github.com/powerstomp/sovlseek/internal/shares"
+	"github.com/powerstomp/solly/internal/events"
+	"github.com/powerstomp/solly/internal/search"
+	"github.com/powerstomp/solly/internal/shares"
 )
 
 func buildTestCatalog(entries []shares.FileEntry, buddyIDs []uint32) *shares.ShareCatalog {
@@ -629,4 +629,93 @@ func TestEvaluateInboundSelectJumpAndHeavyExclusionFallback(t *testing.T) {
 			t.Fatalf("leaked excluded entry in medium branch: %q", it.VirtPath)
 		}
 	}
+}
+
+func BenchmarkOutboundSession_50kRankBuddy(b *testing.B) {
+	mgr := search.NewManager()
+	sess, err := mgr.StartSession("artist-042 flac", search.ModeGlobal)
+	if err != nil {
+		b.Fatal(err)
+	}
+	const peersCount = 2500
+	filesTemplate := make([]search.ResponseFile, 20)
+	for f := range filesTemplate {
+		ext := "flac"
+		bd := uint8(16)
+		br := uint32(0)
+		if f >= 16 {
+			ext = "mp3"
+			bd = 0
+			br = 320
+		}
+		filesTemplate[f] = search.ResponseFile{
+			VirtPath:   fmt.Sprintf(`Music\Artist-042 [2024]\%02d - Track.%s`, f+1, ext),
+			Size:       uint64(25_000_000 + f),
+			BitDepth:   bd,
+			Bitrate:    br,
+			SampleRate: 44100,
+		}
+	}
+	for p := range peersCount {
+		sess.AddResponse(search.PeerResponse{
+			Username:      fmt.Sprintf("peer-%04d", p),
+			Country:       "JP",
+			UploadSpeed:   uint32(500_000 + p*200),
+			QueueLen:      uint32(p % 10),
+			SlotAvailable: p%2 == 0,
+			Files:         filesTemplate,
+		})
+	}
+	isBuddy := func(u string) bool { return u == "peer-0042" || u == "peer-1234" }
+
+	b.Run("AddResponse_1000Files", func(b *testing.B) {
+		b.ReportAllocs()
+		bigBatch := make([]search.ResponseFile, 1000)
+		for i := range bigBatch {
+			bigBatch[i] = search.ResponseFile{
+				VirtPath:   fmt.Sprintf(`Music\Batch-%02d\%02d.flac`, i/20, i%20),
+				Size:       30_000_000,
+				BitDepth:   16,
+				SampleRate: 44100,
+			}
+		}
+		for i := 0; b.Loop(); i++ {
+			sess2, _ := mgr.StartSession("q", search.ModeGlobal)
+			sess2.AddResponse(search.PeerResponse{
+				Username:      fmt.Sprintf("u-%d", i),
+				UploadSpeed:   1_000_000,
+				SlotAvailable: true,
+				Files:         bigBatch,
+			})
+			mgr.Remove(sess2.ID)
+		}
+	})
+
+	b.Run("GroupedTop30_SortRankBuddy", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			res := sess.QueryGroupedResults(search.QueryParams{
+				Sort:    search.SortRank,
+				Limit:   30,
+				IsBuddy: isBuddy,
+			})
+			if len(res.Users) != 30 {
+				b.Fatalf("len=%d", len(res.Users))
+			}
+		}
+	})
+
+	b.Run("FlatTop100_SortRankBuddy", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			res := sess.QueryResults(search.QueryParams{
+				Sort:    search.SortRank,
+				Limit:   100,
+				IsBuddy: isBuddy,
+			})
+			if len(res.Items) != 100 {
+				b.Fatalf("len=%d", len(res.Items))
+			}
+		}
+	})
 }

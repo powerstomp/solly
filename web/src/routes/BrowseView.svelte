@@ -63,7 +63,7 @@
   let forceNextRefresh = false;
   let downloadingFolder = $state('');
 
-  const treeWidth = new PersistedState<number>('sovlseek.browse_tree_width', 360);
+  const treeWidth = new PersistedState<number>('solly.browse_tree_width', 360);
   let resizingTree = $state(false);
   let resizeStartX = 0;
   let resizeStartWidth = 360;

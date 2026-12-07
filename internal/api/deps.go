@@ -6,9 +6,9 @@ import (
 	"errors"
 	"time"
 
-	"github.com/powerstomp/sovlseek/internal/config"
-	"github.com/powerstomp/sovlseek/internal/events"
-	"github.com/powerstomp/sovlseek/internal/transfers"
+	"github.com/powerstomp/solly/internal/config"
+	"github.com/powerstomp/solly/internal/events"
+	"github.com/powerstomp/solly/internal/transfers"
 )
 
 // Common sentinel errors mapped to HTTP status codes by API handlers.

@@ -10,7 +10,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/sse"
 
-	"github.com/powerstomp/sovlseek/internal/events"
+	"github.com/powerstomp/solly/internal/events"
 )
 
 type sseInput struct {

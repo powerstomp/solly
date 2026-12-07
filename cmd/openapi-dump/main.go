@@ -7,7 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 
-	"github.com/powerstomp/sovlseek/internal/api"
+	"github.com/powerstomp/solly/internal/api"
 )
 
 func main() {

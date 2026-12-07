@@ -6,12 +6,13 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/powerstomp/sovlseek/internal/shares"
+	"github.com/powerstomp/solly/internal/shares"
 )
 
 type memCache struct {
@@ -409,6 +410,9 @@ func TestNestedBuddyRootInsidePublicRoot(t *testing.T) {
 }
 
 func TestResolveUploadCaseCollisionAndBackslash(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("NTFS is case-insensitive and treats backslashes as path separators")
+	}
 	tmp := t.TempDir()
 	pubDir := filepath.Join(tmp, "music")
 	fUpper := filepath.Join(pubDir, "Track.flac")
@@ -434,6 +438,38 @@ func TestResolveUploadCaseCollisionAndBackslash(t *testing.T) {
 		t.Fatalf("exact lower failed: ok=%v rp=%q size=%d", ok, rp, e.Size)
 	}
 	if rp, e, ok := cat.ResolveUpload(`Music\a`+shares.BackslashSentinel+`b.mp3`, shares.PermPublic); !ok || rp != fBack || e.Size != 300 {
+		t.Fatalf("backslash roundtrip failed: ok=%v rp=%q size=%d", ok, rp, e.Size)
+	}
+}
+
+func TestResolveUploadCaseCollisionAndBackslashCatalog(t *testing.T) {
+	pubDir := filepath.Join(t.TempDir(), "music")
+	cat := shares.NewCatalogFromEntries([]shares.FileEntry{
+		{VirtPath: `Music\Track.flac`, Size: 100},
+		{VirtPath: `Music\track.flac`, Size: 200},
+		{VirtPath: `Music\a` + shares.BackslashSentinel + `b.mp3`, Size: 300},
+	}, nil)
+	cat.Roots = []shares.ShareRoot{{
+		VirtualName:   "Music",
+		VirtualPrefix: `Music\`,
+		RealPath:      pubDir,
+		Tier:          shares.PermPublic,
+	}}
+
+	wantUpper := filepath.Join(pubDir, "Track.flac")
+	if rp, e, ok := cat.ResolveUpload(`Music\Track.flac`, shares.PermPublic); !ok || rp != wantUpper || e.Size != 100 {
+		t.Fatalf("exact upper failed: ok=%v rp=%q size=%d", ok, rp, e.Size)
+	}
+	wantLower := filepath.Join(pubDir, "track.flac")
+	if rp, e, ok := cat.ResolveUpload(`Music\track.flac`, shares.PermPublic); !ok || rp != wantLower || e.Size != 200 {
+		t.Fatalf("exact lower failed: ok=%v rp=%q size=%d", ok, rp, e.Size)
+	}
+	wantFold := wantUpper
+	if rp, _, ok := cat.ResolveUpload(`music\TRACK.FLAC`, shares.PermPublic); !ok || rp != wantFold {
+		t.Fatalf("case-fold lookup failed: ok=%v rp=%q", ok, rp)
+	}
+	wantBack := filepath.Join(pubDir, `a\b.mp3`)
+	if rp, e, ok := cat.ResolveUpload(`Music\a`+shares.BackslashSentinel+`b.mp3`, shares.PermPublic); !ok || rp != wantBack || e.Size != 300 {
 		t.Fatalf("backslash roundtrip failed: ok=%v rp=%q size=%d", ok, rp, e.Size)
 	}
 }

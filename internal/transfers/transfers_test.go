@@ -16,7 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/powerstomp/sovlseek/internal/events"
+	"github.com/powerstomp/solly/internal/events"
 )
 
 type sentMessage struct {
@@ -1614,7 +1614,7 @@ func TestStreamIdleConnCoarseDeadlines(t *testing.T) {
 
 func TestUploadTCPBufferedConnSendfileAndDownloadFlushResume(t *testing.T) {
 	tmp := t.TempDir()
-	payload := bytes.Repeat([]byte("sovlseek-transfer-chunk-0123456789abcdef"), 16*1024) // ~640 KiB
+	payload := bytes.Repeat([]byte("solly-transfer-chunk-0123456789abcdef"), 16*1024) // ~640 KiB
 	srcPath := filepath.Join(tmp, "large.flac")
 	if err := os.WriteFile(srcPath, payload, 0o644); err != nil {
 		t.Fatal(err)
