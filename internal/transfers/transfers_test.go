@@ -294,7 +294,7 @@ func TestDownloadLifecycleAndResume(t *testing.T) {
 		}
 
 		// Pre-populate incomplete file with first 512 bytes to test resume offset.
-		incPath := filepath.Join(tmp, "inc", incompleteRelName(snap.ID, virtPath))
+		incPath := filepath.Join(tmp, "inc", incompleteRelName(snap.ID))
 		if err := os.MkdirAll(filepath.Dir(incPath), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -753,7 +753,7 @@ func TestRestoredTransferCleansIncompleteOnSizeMismatchAndRemove(t *testing.T) {
 	defer func() { _ = mgr.Close(ctx) }()
 
 	// Restored transfer must derive its incomplete filename for size-mismatch wipe and RemoveDownload cleanup.
-	incPath := filepath.Join(tmp, "inc", incompleteRelName("dl-restored", `music\song.flac`))
+	incPath := filepath.Join(tmp, "inc", incompleteRelName("dl-restored"))
 	if err := os.MkdirAll(filepath.Dir(incPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1567,7 +1567,7 @@ func TestDownloadFlushOnPausePreservesResumeOffset(t *testing.T) {
 			t.Fatal("expected paused download stream to return error")
 		}
 
-		incPath := filepath.Join(tmp, "inc", incompleteRelName(dlSnap.ID, `music\partial.flac`))
+		incPath := filepath.Join(tmp, "inc", incompleteRelName(dlSnap.ID))
 		info, err := os.Stat(incPath)
 		if err != nil {
 			t.Fatal(err)

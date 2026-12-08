@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -249,7 +248,7 @@ func (m *Manager) HandleTransferRequest(ctx context.Context, username, ip string
 		if tr.Size > 0 && tr.Size != size {
 			// Remote file changed size since queued; wipe partial file to avoid corruption.
 			wipeInc = true
-			incRel = incompleteRelName(tr.ID, tr.VirtPath)
+			incRel = incompleteRelName(tr.ID)
 			tr.BytesDone.Store(0)
 		}
 		tr.Size = size
@@ -392,7 +391,7 @@ func (m *Manager) prepareDownloadStream(
 	tr.session.activeConn = conn
 	tr.session.cancelActive = cancel
 	tr.session.startedAt = time.Now()
-	incRel = incompleteRelName(tr.ID, tr.VirtPath)
+	incRel = incompleteRelName(tr.ID)
 	storage = m.storage
 	targetSize = tr.Size
 	m.mu.Unlock()
@@ -590,25 +589,6 @@ func (m *Manager) notifyDownloadLifecycle(stage, username, virtPath string) {
 	})
 }
 
-func incompleteRelName(id, virtPath string) string {
-	base := dlpath.SanitizeFilename(virtualBasename(virtPath))
-	ext := filepath.Ext(base)
-	stem := strings.TrimSuffix(base, ext)
-	prefix := id + "-"
-	maxStem := max(240-len(prefix)-len(ext), 1)
-	if len(stem) > maxStem {
-		stem = stem[:maxStem]
-	}
-	return prefix + stem + ext
-}
-
-func virtualBasename(virtPath string) string {
-	normalized := strings.ReplaceAll(virtPath, `\`, "/")
-	parts := strings.Split(normalized, "/")
-	for i := len(parts) - 1; i >= 0; i-- {
-		if parts[i] != "" {
-			return parts[i]
-		}
-	}
-	return "file"
+func incompleteRelName(id string) string {
+	return id + ".part"
 }

@@ -873,14 +873,13 @@ func (m *Manager) removeByDir(ctx context.Context, dir Direction, id string, del
 		m.mu.Unlock()
 		return ErrTransferNotFound
 	}
-	virtPath := tr.VirtPath
 	storage := m.storage
 	store := m.deps.Store
 	m.removeTransferLocked(tr)
 	m.mu.Unlock()
 
 	if dir == DirDownload && deleteIncomplete {
-		storage.removeIncomplete(incompleteRelName(id, virtPath))
+		storage.removeIncomplete(incompleteRelName(id))
 	}
 	if store != nil {
 		m.persistMu.Lock()
