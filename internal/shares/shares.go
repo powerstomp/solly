@@ -3,7 +3,9 @@ package shares
 
 import (
 	"bytes"
+	"errors"
 	"maps"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -14,6 +16,13 @@ import (
 	"unsafe"
 
 	"github.com/RoaringBitmap/roaring/v2"
+)
+
+var (
+	// ErrFileNotShared indicates the requested virtual path is not shared with the requesting tier.
+	ErrFileNotShared = errors.New("shares: file not shared")
+	// ErrFileReadError indicates a shared file could not be accessed on disk.
+	ErrFileReadError = errors.New("shares: file read error")
 )
 
 // PermTier defines who can see and download a share root.
@@ -686,6 +695,50 @@ func (c *ShareCatalog) ResolveUpload(virtPath string, tier PermTier) (realPath s
 		return "", FileEntry{}, false
 	}
 	return filepath.Join(rootDir, relPath), entry, true
+}
+
+// StatUpload validates access and returns the live byte size of virtPath confined within its ShareRoot via os.Root.
+func (c *ShareCatalog) StatUpload(virtPath string, tier PermTier) (uint64, error) {
+	rootDir, relPath, _, ok := c.ResolveUploadRoot(virtPath, tier)
+	if !ok {
+		return 0, ErrFileNotShared
+	}
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return 0, fmtReadErr(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	info, err := root.Stat(relPath)
+	if err != nil || info.IsDir() {
+		return 0, ErrFileReadError
+	}
+	return uint64(max(info.Size(), 0)), nil
+}
+
+// OpenUpload validates access and opens virtPath confined within its ShareRoot via os.OpenInRoot.
+func (c *ShareCatalog) OpenUpload(virtPath string, tier PermTier) (*os.File, uint64, error) {
+	rootDir, relPath, _, ok := c.ResolveUploadRoot(virtPath, tier)
+	if !ok {
+		return nil, 0, ErrFileNotShared
+	}
+	f, err := os.OpenInRoot(rootDir, relPath)
+	if err != nil {
+		return nil, 0, fmtReadErr(err)
+	}
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		_ = f.Close()
+		return nil, 0, ErrFileReadError
+	}
+	return f, uint64(max(info.Size(), 0)), nil
+}
+
+func fmtReadErr(err error) error {
+	if err == nil {
+		return ErrFileReadError
+	}
+	return errors.Join(ErrFileReadError, err)
 }
 
 // ResolveUploadRoot resolves a virtual file path to its ShareRoot directory, confined relative path, and entry.

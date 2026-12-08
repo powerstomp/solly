@@ -3,6 +3,7 @@ package shares_test
 import (
 	"context"
 	"errors"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -675,5 +676,56 @@ func TestBatchLookupAndStalePruning(t *testing.T) {
 	}
 	if _, ok := cache.items["/unmounted/keep.flac"]; !ok {
 		t.Fatal("expected cache entry under unmounted root not to be pruned")
+	}
+}
+
+func TestStatAndOpenUploadRooted(t *testing.T) {
+	tmp := t.TempDir()
+	pubDir := filepath.Join(tmp, "music")
+	trackPath := filepath.Join(pubDir, "Artist", "01.flac")
+	writeTestFile(t, trackPath, []byte("hello-flac"))
+
+	scanner := shares.NewScanner(nil, nil)
+	cat, err := scanner.Scan(context.Background(), shares.ScanOptions{
+		Roots:   []shares.ShareRoot{{VirtualName: "Music", RealPath: pubDir, Tier: shares.PermPublic}},
+		Filters: []string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sz, err := cat.StatUpload(`Music\Artist\01.flac`, shares.PermPublic)
+	if err != nil || sz != 10 {
+		t.Fatalf("StatUpload = (%d, %v), want (10, nil)", sz, err)
+	}
+	f, osz, err := cat.OpenUpload(`Music\Artist\01.flac`, shares.PermPublic)
+	if err != nil || osz != 10 {
+		t.Fatalf("OpenUpload = (%v, %d, %v), want (file, 10, nil)", f, osz, err)
+	}
+	data, _ := io.ReadAll(f)
+	_ = f.Close()
+	if string(data) != "hello-flac" {
+		t.Fatalf("OpenUpload content = %q, want hello-flac", string(data))
+	}
+
+	if _, err := cat.StatUpload(`Music\Artist\missing.flac`, shares.PermPublic); !errors.Is(err, shares.ErrFileNotShared) {
+		t.Fatalf("missing virtual path error = %v, want ErrFileNotShared", err)
+	}
+	if _, err := cat.StatUpload(`Music\Artist\01.flac`, shares.PermBanned); !errors.Is(err, shares.ErrFileNotShared) {
+		t.Fatalf("banned tier error = %v, want ErrFileNotShared", err)
+	}
+
+	// Remove backing file on disk and verify StatUpload/OpenUpload report ErrFileReadError.
+	if err := os.Remove(trackPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat.StatUpload(`Music\Artist\01.flac`, shares.PermPublic); !errors.Is(err, shares.ErrFileReadError) {
+		t.Fatalf("deleted file StatUpload error = %v, want ErrFileReadError", err)
+	}
+	if f, _, err := cat.OpenUpload(`Music\Artist\01.flac`, shares.PermPublic); !errors.Is(err, shares.ErrFileReadError) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Fatalf("deleted file OpenUpload error = %v, want ErrFileReadError", err)
 	}
 }
