@@ -117,6 +117,7 @@ type Daemon struct {
 	wishlistMu           sync.Mutex
 	wishlistCancel       context.CancelFunc
 	wishlistLastID       string
+	wishlistHook         func(time.Duration)
 	wishlistPersistMu    sync.Mutex
 	wishlistPersistedRev map[string]uint64
 	bgMu                 sync.Mutex
@@ -706,8 +707,12 @@ func (d *Daemon) setWishlistInterval(interval time.Duration) {
 	}
 	loopCtx, cancel := context.WithCancel(parent)
 	d.wishlistCancel = cancel
+	hook := d.wishlistHook
 	d.wishlistMu.Unlock()
 
+	if hook != nil {
+		hook(interval)
+	}
 	if !d.spawnBackground(func(_ context.Context) {
 		d.runWishlistLoop(loopCtx, interval)
 	}) {

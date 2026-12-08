@@ -307,22 +307,26 @@ func TestDaemonWishlistAutoSearchScheduler(t *testing.T) {
 		}
 	}
 
+	wishlistStarted := make(chan struct{}, 2)
+	d.wishlistMu.Lock()
+	d.wishlistHook = func(interval time.Duration) {
+		if interval == time.Second {
+			select {
+			case wishlistStarted <- struct{}{}:
+			default:
+			}
+		}
+	}
+	d.wishlistMu.Unlock()
+
 	if err := d.connectNet(); err != nil {
 		t.Fatalf("connectNet: %v", err)
 	}
 	// Wait until the client has processed CodeWishlistInterval from the mock server.
-	waitDeadline := time.Now().Add(3 * time.Second)
-	for {
-		d.wishlistMu.Lock()
-		active := d.wishlistCancel != nil
-		d.wishlistMu.Unlock()
-		if active {
-			break
-		}
-		if time.Now().After(waitDeadline) {
-			t.Fatal("timed out waiting for client OnWishlistInterval")
-		}
-		time.Sleep(5 * time.Millisecond)
+	select {
+	case <-wishlistStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for client OnWishlistInterval")
 	}
 
 	// Speed up interval locally after server handshake to test 3 round-robin ticks quickly.
@@ -531,6 +535,31 @@ func TestConnectSurvivesHTTPRequestCancellationAndRetriesAfterAuthFailure(t *tes
 		t.Fatalf("patch config status = %d", resp.StatusCode)
 	}
 
+	evCh, unsub := d.broker.Subscribe(16)
+	defer unsub()
+	waitConnState := func(want string) events.ConnStatusPayload {
+		t.Helper()
+		timeout := time.After(3 * time.Second)
+		for {
+			st := connService{d: d}.Status(ctx)
+			if st.State == want {
+				return events.ConnStatusPayload{State: st.State, Error: st.Error}
+			}
+			select {
+			case ev := <-evCh:
+				if ev.Type != events.TypeConnStatus {
+					continue
+				}
+				p, ok := ev.Payload.(events.ConnStatusPayload)
+				if ok && p.State == want {
+					return p
+				}
+			case <-timeout:
+				t.Fatalf("timed out waiting for conn state %q, last status=%+v", want, connService{d: d}.Status(ctx))
+			}
+		}
+	}
+
 	reqCtx, reqCancel := context.WithCancel(ctx)
 	connReq, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, srv.URL+"/api/v1/connection/connect", nil)
 	resp, err = http.DefaultClient.Do(connReq)
@@ -544,19 +573,9 @@ func TestConnectSurvivesHTTPRequestCancellationAndRetriesAfterAuthFailure(t *tes
 	}
 
 	// Wait for auth_failed with exact rejection reason.
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		st := connService{d: d}.Status(ctx)
-		if st.State == "auth_failed" {
-			if !strings.Contains(st.Error, slsk.RejectInvalidPassword) {
-				t.Fatalf("expected %s in status error, got %q", slsk.RejectInvalidPassword, st.Error)
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for auth_failed, last status=%+v", st)
-		}
-		time.Sleep(10 * time.Millisecond)
+	authFailed := waitConnState("auth_failed")
+	if !strings.Contains(authFailed.Error, slsk.RejectInvalidPassword) {
+		t.Fatalf("expected %s in status error, got %q", slsk.RejectInvalidPassword, authFailed.Error)
 	}
 
 	// 2. Update password and verify reconnect via HTTP reaches online (even though HTTP request ends).
@@ -571,16 +590,10 @@ func TestConnectSurvivesHTTPRequestCancellationAndRetriesAfterAuthFailure(t *tes
 		t.Fatalf("patch goodpass status = %d", resp.StatusCode)
 	}
 
-	deadline = time.Now().Add(3 * time.Second)
-	for {
-		st := connService{d: d}.Status(ctx)
-		if st.Online && st.State == "online" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for online, last status=%+v", st)
-		}
-		time.Sleep(10 * time.Millisecond)
+	waitConnState("online")
+	st := connService{d: d}.Status(ctx)
+	if !st.Online || st.State != "online" {
+		t.Fatalf("expected online status, got %+v", st)
 	}
 }
 
