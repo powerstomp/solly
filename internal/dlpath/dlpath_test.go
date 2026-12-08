@@ -36,6 +36,9 @@ func TestBuildVarsAndTemplates(t *testing.T) {
 	if err := ValidateTemplate(""); err == nil {
 		t.Fatal("expected ValidateTemplate error for empty template")
 	}
+	if err := ValidateTemplate("../{{.File}}"); err == nil {
+		t.Fatal("expected ValidateTemplate error for parent traversal")
+	}
 
 	// Hostile remote paths cannot traverse or use Windows reserved device names.
 	hostile, err := ExpandRelPath(nil, `..\..\bad`, `..\..\CON\..\NUL.flac`, "")
@@ -50,13 +53,20 @@ func TestBuildVarsAndTemplates(t *testing.T) {
 	}
 }
 
-func TestSanitizeSubdirAndRootOps(t *testing.T) {
+func TestSanitizeSubdir(t *testing.T) {
 	if _, err := SanitizeSubdir("../outside"); err == nil {
 		t.Fatal("expected traversal subdir error")
 	}
 	if _, err := SanitizeSubdir(`/abs/path`); err == nil {
 		t.Fatal("expected absolute subdir error")
 	}
+	if _, err := SanitizeSubdir(`\abs\path`); err == nil {
+		t.Fatal("expected leading backslash subdir error")
+	}
+	if sub, err := SanitizeSubdir("   "); err != nil || sub != "" {
+		t.Fatalf("SanitizeSubdir blank = (%q, %v), want (\"\", nil)", sub, err)
+	}
+
 	sub, err := SanitizeSubdir(`Albums/Miles Davis/CON`)
 	if err != nil {
 		t.Fatalf("SanitizeSubdir valid: %v", err)
@@ -64,35 +74,5 @@ func TestSanitizeSubdirAndRootOps(t *testing.T) {
 	wantSub := filepath.Join("Albums", "Miles Davis", "_CON")
 	if sub != wantSub {
 		t.Fatalf("got %q, want %q", sub, wantSub)
-	}
-
-	tmp := t.TempDir()
-	incRoot, _, err := OpenOrCreateRoot(filepath.Join(tmp, "inc"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = incRoot.Close() }()
-
-	dlRoot, dlDir, err := OpenOrCreateRoot(filepath.Join(tmp, "dl"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = dlRoot.Close() }()
-
-	if err := incRoot.WriteFile("part1.dat", []byte("hello"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	dstRel := filepath.Join("Album", "track.flac")
-	if err := MoveToRoot(incRoot, "part1.dat", dlRoot, dstRel); err != nil {
-		t.Fatalf("MoveToRoot: %v", err)
-	}
-	if !FileExistsWithSizeInRoot(dlRoot, dstRel, 5) {
-		t.Fatal("expected moved file in dlRoot with exact size 5")
-	}
-	if confRel, ok := ConfineExistingPath(dlDir, filepath.Join(dlDir, dstRel)); !ok || confRel != dstRel {
-		t.Fatalf("ConfineExistingPath = (%q, %v), want (%q, true)", confRel, ok, dstRel)
-	}
-	if _, ok := ConfineExistingPath(dlDir, filepath.Join(tmp, "outside.flac")); ok {
-		t.Fatal("expected outside path to fail confinement")
 	}
 }

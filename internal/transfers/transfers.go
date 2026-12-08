@@ -11,7 +11,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -41,6 +40,8 @@ var (
 	ErrTransferNotFound = errors.New("transfer not found")
 	ErrInvalidState     = errors.New("invalid transfer state for operation")
 	ErrInvalidRequest   = errors.New("invalid transfer request")
+	ErrFileNotShared    = errors.New("file not shared")
+	ErrFileReadError    = errors.New("file read error")
 )
 
 // Direction indicates whether a transfer is a download or upload.
@@ -99,6 +100,15 @@ type Key struct {
 	VirtPath string
 }
 
+// transferSession holds live handshake/streaming state for an awaiting or active transfer.
+type transferSession struct {
+	token         uint32
+	awaitingTimer *time.Timer
+	activeConn    net.Conn
+	cancelActive  context.CancelFunc
+	startedAt     time.Time
+}
+
 // Transfer tracks one download or upload with atomic hot progress counters.
 type Transfer struct {
 	ID        string
@@ -110,40 +120,37 @@ type Transfer struct {
 	Size      uint64
 	BytesDone atomic.Uint64
 	SpeedBps  atomic.Uint64
-	Token     uint32
 	QueuePos  uint32
 	Err       string
 	CreatedAt time.Time
 	UpdatedAt time.Time
 
 	// Internal runtime state protected by Manager.mu.
-	seq            uint64
-	lastTickBytes  uint64
-	lastTickAt     time.Time
-	activeConn     net.Conn
-	cancelActive   context.CancelFunc
-	awaitingTimer  *time.Timer
-	incompletePath string
-	startedAt      time.Time
+	destRel       string
+	seq           uint64
+	persistSeq    uint64
+	lastTickBytes uint64
+	lastTickAt    time.Time
+	session       *transferSession
+
+	// Protected by Manager.persistMu.
+	lastPersistedSeq uint64
 }
 
-// Snapshot is a race-free point-in-time copy of a Transfer.
-type Snapshot struct {
-	ID        string    `json:"id"`
-	Dir       Direction `json:"dir"`
-	Direction string    `json:"direction"`
-	State     State     `json:"state_code"`
-	StateName string    `json:"state"`
-	Username  string    `json:"username"`
-	VirtPath  string    `json:"virt_path"`
-	LocalPath string    `json:"local_path"`
-	Size      uint64    `json:"size"`
-	BytesDone uint64    `json:"bytes_done"`
-	SpeedBps  uint64    `json:"speed_bps"`
-	QueuePos  uint32    `json:"queue_pos"`
-	Err       string    `json:"error,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+func (t *Transfer) hasToken(token uint32) bool {
+	return t.session != nil && t.session.token == token
+}
+
+func (t *Transfer) isQueuedLocally() bool {
+	return t.State == StateQueued && t.session == nil
+}
+
+func (t *Transfer) isAwaitingPeer() bool {
+	return t.State == StateQueued && t.session != nil && t.session.activeConn == nil
+}
+
+func (t *Transfer) isAwaitingToken(token uint32) bool {
+	return t.isAwaitingPeer() && t.session.token == token
 }
 
 func (t *Transfer) snapshot() Snapshot {
@@ -183,6 +190,41 @@ func (t *Transfer) eventPayload() events.TransferPayload {
 	}
 }
 
+func (t *Transfer) persistenceRecord() PersistenceRecord {
+	return PersistenceRecord{
+		ID:        t.ID,
+		Dir:       t.Dir,
+		State:     t.State,
+		Username:  t.Username,
+		VirtPath:  t.VirtPath,
+		LocalPath: t.LocalPath,
+		Size:      t.Size,
+		BytesDone: t.BytesDone.Load(),
+		Err:       t.Err,
+		CreatedAt: t.CreatedAt,
+		UpdatedAt: t.UpdatedAt,
+	}
+}
+
+// Snapshot is a race-free point-in-time copy of a Transfer.
+type Snapshot struct {
+	ID        string    `json:"id"`
+	Dir       Direction `json:"dir"`
+	Direction string    `json:"direction"`
+	State     State     `json:"state_code"`
+	StateName string    `json:"state"`
+	Username  string    `json:"username"`
+	VirtPath  string    `json:"virt_path"`
+	LocalPath string    `json:"local_path"`
+	Size      uint64    `json:"size"`
+	BytesDone uint64    `json:"bytes_done"`
+	SpeedBps  uint64    `json:"speed_bps"`
+	QueuePos  uint32    `json:"queue_pos"`
+	Err       string    `json:"error,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 // PeerSender sends Soulseek transfer control messages to peers and the server.
 type PeerSender interface {
 	SendQueueUpload(ctx context.Context, username, virtPath string) error
@@ -200,14 +242,10 @@ type FileConnector interface {
 	DialFile(ctx context.Context, username string, token uint32) (net.Conn, error)
 }
 
-// ShareResolver resolves virtual share paths to real disk paths for uploads.
-type ShareResolver interface {
-	ResolveUpload(username, virtPath string, isBuddy bool) (realPath string, size uint64, ok bool)
-}
-
-// RootedShareOpener opens shared upload files confined within their ShareRoot via os.Root.
-type RootedShareOpener interface {
-	OpenUpload(username, virtPath string, isBuddy bool) (*os.File, uint64, string, bool)
+// ShareOpener validates, stats, and opens shared upload files confined within their ShareRoot.
+type ShareOpener interface {
+	StatUpload(username, virtPath string, isBuddy bool) (size uint64, err error)
+	OpenUpload(username, virtPath string, isBuddy bool) (*os.File, uint64, error)
 }
 
 // PeerPolicy provides buddy/ban/online status checks.
@@ -326,7 +364,7 @@ type Dependencies struct {
 	Broker              *events.Broker
 	Sender              PeerSender
 	Dialer              FileConnector
-	Shares              ShareResolver
+	Shares              ShareOpener
 	Policy              PeerPolicy
 	Store               TransferStore
 	OnDownloadLifecycle func(ctx context.Context, stage, username, virtPath string)
@@ -345,12 +383,14 @@ const defaultMaxSessionCompleted = 500
 type Manager struct {
 	mu      sync.RWMutex
 	cfg     Config
+	storage downloadStorage
 	dlTmpl  *template.Template
 	deps    Dependencies
 	byID    map[string]*Transfer
 	byKey   map[Key]*Transfer
 	byToken map[peerTokenKey]*Transfer
 	active  map[string]*Transfer // transferring transfers only (O(active) ticks/checkpoints)
+	live    map[string]*Transfer // queued or transferring transfers (O(live) stats)
 
 	completedOrder      []string
 	maxSessionCompleted int
@@ -371,6 +411,8 @@ type Manager struct {
 	privilegedSet    map[string]struct{}
 	hasLastTickStats bool
 	lastTickStats    TransferStats
+
+	persistMu sync.Mutex
 }
 
 // NewManager creates a transfer manager with default config and optional dependencies.
@@ -383,12 +425,13 @@ func NewManager(opts ...Option) *Manager {
 		byKey:               make(map[Key]*Transfer),
 		byToken:             make(map[peerTokenKey]*Transfer),
 		active:              make(map[string]*Transfer),
+		live:                make(map[string]*Transfer),
 		maxSessionCompleted: defaultMaxSessionCompleted,
 		uploadActive:        make(map[string]*Transfer),
 		nextToken:           1,
 		online:              true,
-		dlLimiter:           NewRateLimiter(cfg.DownloadLimitKBps * 1024),
-		ulLimiter:           NewRateLimiter(cfg.UploadLimitKBps * 1024),
+		dlLimiter:           NewRateLimiter(0),
+		ulLimiter:           NewRateLimiter(0),
 		baseCtx:             baseCtx,
 		baseCancel:          baseCancel,
 		privilegedSet:       make(map[string]struct{}),
@@ -396,32 +439,7 @@ func NewManager(opts ...Option) *Manager {
 	for _, opt := range opts {
 		opt(m)
 	}
-	if m.cfg.UploadSlots <= 0 {
-		m.cfg.UploadSlots = 2
-	}
-	if m.cfg.AwaitingTimeout <= 0 {
-		m.cfg.AwaitingTimeout = 45 * time.Second
-	}
-	if m.cfg.TransferIdleTimeout <= 0 {
-		m.cfg.TransferIdleTimeout = 60 * time.Second
-	}
-	if m.cfg.TickInterval <= 0 {
-		m.cfg.TickInterval = time.Second
-	}
-	if m.cfg.CheckpointInterval <= 0 {
-		m.cfg.CheckpointInterval = 10 * time.Second
-	}
-	if m.cfg.IncompleteDir == "" && m.cfg.DownloadDir != "" {
-		m.cfg.IncompleteDir = filepath.Join(m.cfg.DownloadDir, "incomplete")
-	}
-	if m.cfg.DownloadPathTemplate == "" {
-		m.cfg.DownloadPathTemplate = dlpath.DefaultTemplate
-	}
-	if parsed, err := dlpath.ParseTemplate(m.cfg.DownloadPathTemplate); err == nil {
-		m.dlTmpl = parsed
-	}
-	m.dlLimiter.SetLimit(m.cfg.DownloadLimitKBps * 1024)
-	m.ulLimiter.SetLimit(m.cfg.UploadLimitKBps * 1024)
+	m.applyConfigLocked(m.cfg, DefaultConfig())
 	return m
 }
 
@@ -445,36 +463,49 @@ func WithDependencies(deps Dependencies) Option {
 // UpdateConfig updates runtime transfer limits and directory settings.
 func (m *Manager) UpdateConfig(cfg Config) {
 	m.mu.Lock()
+	m.applyConfigLocked(cfg, m.cfg)
+	m.mu.Unlock()
+
+	m.scheduleUploads(context.Background())
+}
+
+func (m *Manager) applyConfigLocked(cfg, fallback Config) {
 	if cfg.UploadSlots <= 0 {
-		cfg.UploadSlots = 1
+		cfg.UploadSlots = max(fallback.UploadSlots, 1)
 	}
 	if cfg.AwaitingTimeout <= 0 {
-		cfg.AwaitingTimeout = m.cfg.AwaitingTimeout
+		cfg.AwaitingTimeout = fallback.AwaitingTimeout
 	}
 	if cfg.TransferIdleTimeout <= 0 {
-		cfg.TransferIdleTimeout = m.cfg.TransferIdleTimeout
+		cfg.TransferIdleTimeout = fallback.TransferIdleTimeout
 	}
 	if cfg.TickInterval <= 0 {
-		cfg.TickInterval = m.cfg.TickInterval
+		cfg.TickInterval = fallback.TickInterval
 	}
 	if cfg.CheckpointInterval <= 0 {
-		cfg.CheckpointInterval = m.cfg.CheckpointInterval
+		cfg.CheckpointInterval = fallback.CheckpointInterval
 	}
-	if cfg.IncompleteDir == "" && cfg.DownloadDir != "" {
-		cfg.IncompleteDir = filepath.Join(cfg.DownloadDir, "incomplete")
-	}
+	m.storage = newDownloadStorage(cfg.DownloadDir, cfg.IncompleteDir)
+	cfg.DownloadDir = m.storage.dlDir
+	cfg.IncompleteDir = m.storage.incDir
+
 	if cfg.DownloadPathTemplate == "" {
 		cfg.DownloadPathTemplate = dlpath.DefaultTemplate
 	}
 	if parsed, err := dlpath.ParseTemplate(cfg.DownloadPathTemplate); err == nil {
 		m.dlTmpl = parsed
+	} else {
+		cfg.DownloadPathTemplate = fallback.DownloadPathTemplate
+		if m.dlTmpl == nil {
+			if parsedFallback, fErr := dlpath.ParseTemplate(cfg.DownloadPathTemplate); fErr == nil {
+				m.dlTmpl = parsedFallback
+			}
+		}
 	}
+
 	m.cfg = cfg
 	m.dlLimiter.SetLimit(cfg.DownloadLimitKBps * 1024)
 	m.ulLimiter.SetLimit(cfg.UploadLimitKBps * 1024)
-	m.mu.Unlock()
-
-	m.scheduleUploads(context.Background())
 }
 
 // SetPrivilegedUsers updates the set of Soulseek-privileged usernames.
@@ -496,14 +527,14 @@ func (m *Manager) SetOnline(ctx context.Context, online bool) {
 	m.online = online
 	if !online {
 		var toPause []*Transfer
-		for _, t := range m.byID {
+		for _, t := range m.live {
 			if t.State == StateQueued || t.State == StateTransferring {
 				toPause = append(toPause, t)
 			}
 		}
 		m.mu.Unlock()
 		for _, t := range toPause {
-			m.pauseTransferLockedCall(ctx, t, "offline")
+			m.pauseTransfer(ctx, t, "offline")
 		}
 		return
 	}
@@ -518,7 +549,7 @@ func (m *Manager) SetOnline(ctx context.Context, online bool) {
 			switch {
 			case t.Dir == DirDownload && t.State == StatePaused && t.Err == "offline":
 				toResumeDL = append(toResumeDL, dlResumeItem{tr: t, dispatchOnly: false})
-			case t.Dir == DirDownload && t.State == StateQueued && t.Token == 0:
+			case t.Dir == DirDownload && t.isQueuedLocally():
 				toResumeDL = append(toResumeDL, dlResumeItem{tr: t, dispatchOnly: true})
 			case t.Dir == DirUpload && t.State == StatePaused && t.Err == "offline":
 				toResumeUL = append(toResumeUL, t.ID)
@@ -600,18 +631,21 @@ func (m *Manager) Close(ctx context.Context) error {
 	baseCancel := m.baseCancel
 	var activeCancels []context.CancelFunc
 	var activeConns []net.Conn
-	for _, t := range m.byID {
-		if t.awaitingTimer != nil {
-			t.awaitingTimer.Stop()
-			t.awaitingTimer = nil
+	for _, t := range m.live {
+		if t.session == nil {
+			continue
 		}
-		if t.cancelActive != nil {
-			activeCancels = append(activeCancels, t.cancelActive)
-			t.cancelActive = nil
+		if t.session.awaitingTimer != nil {
+			t.session.awaitingTimer.Stop()
+			t.session.awaitingTimer = nil
 		}
-		if t.activeConn != nil {
-			activeConns = append(activeConns, t.activeConn)
-			t.activeConn = nil
+		if t.session.cancelActive != nil {
+			activeCancels = append(activeCancels, t.session.cancelActive)
+			t.session.cancelActive = nil
+		}
+		if t.session.activeConn != nil {
+			activeConns = append(activeConns, t.session.activeConn)
+			t.session.activeConn = nil
 		}
 	}
 	m.mu.Unlock()
@@ -670,35 +704,214 @@ func (m *Manager) Restore(ctx context.Context) error {
 			}
 		}
 		m.nextSeq++
-		var incPath string
+		var destRel string
 		if rec.Dir == DirDownload {
-			incPath = m.buildIncompletePath(rec.Username, rec.VirtPath)
+			var ok bool
+			destRel, ok = m.storage.relWithinDownloadDir(rec.LocalPath)
+			if !ok {
+				destRel, _ = dlpath.ExpandRelPath(m.dlTmpl, rec.Username, rec.VirtPath, "")
+			}
 		}
 		tr := &Transfer{
-			ID:             rec.ID,
-			Dir:            rec.Dir,
-			State:          state,
-			Username:       rec.Username,
-			VirtPath:       rec.VirtPath,
-			LocalPath:      rec.LocalPath,
-			Size:           rec.Size,
-			Err:            rec.Err,
-			CreatedAt:      rec.CreatedAt,
-			UpdatedAt:      rec.UpdatedAt,
-			seq:            m.nextSeq,
-			incompletePath: incPath,
+			ID:        rec.ID,
+			Dir:       rec.Dir,
+			State:     state,
+			Username:  rec.Username,
+			VirtPath:  rec.VirtPath,
+			LocalPath: rec.LocalPath,
+			Size:      rec.Size,
+			Err:       rec.Err,
+			CreatedAt: rec.CreatedAt,
+			UpdatedAt: rec.UpdatedAt,
+			destRel:   destRel,
+			seq:       m.nextSeq,
 		}
 		tr.BytesDone.Store(rec.BytesDone)
 		m.byID[tr.ID] = tr
 		m.byKey[key] = tr
-		if tr.State == StateTransferring {
-			m.active[tr.ID] = tr
+		if tr.State == StateQueued || tr.State == StateTransferring {
+			m.live[tr.ID] = tr
 		}
 	}
 	return nil
 }
 
-// Stats returns live active/queued counts and aggregate download/upload speeds in O(active + live).
+// --- Central State Machine & Ordered Persistence ---
+
+type transitionResult struct {
+	tr  *Transfer
+	seq uint64
+	rec PersistenceRecord
+	ev  events.TransferPayload
+}
+
+func (m *Manager) transitionLocked(tr *Transfer, next State, errMsg string) transitionResult {
+	if next != StateQueued && next != StateTransferring {
+		m.cleanupSessionLocked(tr)
+	}
+	if next != StateQueued {
+		m.dequeueUploadLocked(tr)
+	}
+	if next == StateCompleted || next == StatePaused || next == StateErrored {
+		tr.SpeedBps.Store(0)
+		tr.QueuePos = 0
+	}
+	tr.State = next
+	tr.Err = errMsg
+	tr.UpdatedAt = time.Now()
+
+	if next == StateQueued || next == StateTransferring {
+		m.live[tr.ID] = tr
+	} else {
+		delete(m.live, tr.ID)
+	}
+	if next == StateTransferring {
+		m.active[tr.ID] = tr
+	} else {
+		delete(m.active, tr.ID)
+	}
+
+	tr.persistSeq++
+	return transitionResult{
+		tr:  tr,
+		seq: tr.persistSeq,
+		rec: tr.persistenceRecord(),
+		ev:  m.eventPayloadLocked(tr),
+	}
+}
+
+func (m *Manager) finishTransition(ctx context.Context, res transitionResult, isUpsert bool) {
+	if m.deps.Store != nil && res.tr != nil {
+		m.persistMu.Lock()
+		if res.seq > res.tr.lastPersistedSeq {
+			if isUpsert {
+				_ = m.deps.Store.UpsertTransfer(ctx, res.rec)
+			} else {
+				_ = m.deps.Store.UpdateTransferProgress(ctx, res.rec.ID, res.rec.State, res.rec.BytesDone, res.rec.Err, res.rec.UpdatedAt)
+			}
+			res.tr.lastPersistedSeq = res.seq
+		}
+		m.persistMu.Unlock()
+	}
+	m.publishState(res.ev)
+}
+
+func (m *Manager) cleanupSessionLocked(tr *Transfer) {
+	delete(m.active, tr.ID)
+	if tr.Dir == DirUpload && m.uploadActive[tr.Username] == tr {
+		delete(m.uploadActive, tr.Username)
+	}
+	sess := tr.session
+	if sess == nil {
+		return
+	}
+	tr.session = nil
+	if sess.awaitingTimer != nil {
+		sess.awaitingTimer.Stop()
+		sess.awaitingTimer = nil
+	}
+	if sess.token != 0 {
+		delete(m.byToken, peerTokenKey{dir: tr.Dir, username: tr.Username, token: sess.token})
+		sess.token = 0
+	}
+	if sess.cancelActive != nil {
+		sess.cancelActive()
+		sess.cancelActive = nil
+	}
+	if sess.activeConn != nil {
+		_ = sess.activeConn.Close()
+		sess.activeConn = nil
+	}
+}
+
+func (m *Manager) removeTransferLocked(tr *Transfer) {
+	m.cleanupSessionLocked(tr)
+	m.dequeueUploadLocked(tr)
+	delete(m.live, tr.ID)
+	delete(m.byID, tr.ID)
+	delete(m.byKey, Key{Dir: tr.Dir, Username: tr.Username, VirtPath: tr.VirtPath})
+}
+
+func (m *Manager) pauseTransfer(ctx context.Context, tr *Transfer, reason string) {
+	m.mu.Lock()
+	if tr.State == StateCompleted || tr.State == StatePaused {
+		m.mu.Unlock()
+		return
+	}
+	wasUpload := tr.Dir == DirUpload
+	res := m.transitionLocked(tr, StatePaused, reason)
+	m.mu.Unlock()
+
+	m.finishTransition(ctx, res, false)
+	if wasUpload {
+		m.scheduleUploads(ctx)
+	}
+}
+
+func (m *Manager) pauseByDir(ctx context.Context, dir Direction, id string) error {
+	m.mu.Lock()
+	tr, ok := m.byID[id]
+	if !ok || tr.Dir != dir {
+		m.mu.Unlock()
+		return ErrTransferNotFound
+	}
+	if tr.State == StateCompleted {
+		m.mu.Unlock()
+		return ErrInvalidState
+	}
+	m.mu.Unlock()
+
+	m.pauseTransfer(ctx, tr, "")
+	return nil
+}
+
+func (m *Manager) removeByDir(ctx context.Context, dir Direction, id string, deleteIncomplete bool) error {
+	m.mu.Lock()
+	tr, ok := m.byID[id]
+	if !ok {
+		store := m.deps.Store
+		m.mu.Unlock()
+		if hs, hasHist := store.(TransferHistoryStore); hasHist {
+			deleted, err := hs.DeleteTransferByDir(ctx, dir, id)
+			if err != nil {
+				return err
+			}
+			if deleted {
+				return nil
+			}
+		}
+		return ErrTransferNotFound
+	}
+	if tr.Dir != dir {
+		m.mu.Unlock()
+		return ErrTransferNotFound
+	}
+	virtPath := tr.VirtPath
+	storage := m.storage
+	store := m.deps.Store
+	m.removeTransferLocked(tr)
+	m.mu.Unlock()
+
+	if dir == DirDownload && deleteIncomplete {
+		storage.removeIncomplete(incompleteRelName(id, virtPath))
+	}
+	if store != nil {
+		m.persistMu.Lock()
+		err := store.DeleteTransfer(ctx, id)
+		m.persistMu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+	if dir == DirUpload {
+		m.scheduleUploads(ctx)
+	}
+	return nil
+}
+
+// --- Stats & Queries ---
+
+// Stats returns live active/queued counts and aggregate download/upload speeds in O(live).
 func (m *Manager) Stats() TransferStats {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -725,7 +938,7 @@ func (m *Manager) statsLocked() TransferStats {
 }
 
 func (m *Manager) activeCountsLocked() (dl, ul int) {
-	for _, tr := range m.byID {
+	for _, tr := range m.live {
 		if tr.State != StateQueued && tr.State != StateTransferring {
 			continue
 		}
@@ -936,6 +1149,7 @@ func (m *Manager) recordCompletedLocked(tr *Transfer) {
 		if !exists || old.State != StateCompleted {
 			continue
 		}
+		delete(m.live, oldestID)
 		delete(m.byID, oldestID)
 		delete(m.byKey, Key{Dir: old.Dir, Username: old.Username, VirtPath: old.VirtPath})
 	}
@@ -993,7 +1207,7 @@ func (m *Manager) listByDir(dir Direction) []Snapshot {
 
 func (m *Manager) snapshotLocked(tr *Transfer) Snapshot {
 	snap := tr.snapshot()
-	if tr.Dir == DirUpload && tr.State == StateQueued && tr.Token == 0 {
+	if tr.Dir == DirUpload && tr.isQueuedLocally() {
 		snap.QueuePos = m.computeQueuePositionLocked(tr)
 	}
 	return snap
@@ -1001,27 +1215,13 @@ func (m *Manager) snapshotLocked(tr *Transfer) Snapshot {
 
 func (m *Manager) eventPayloadLocked(tr *Transfer) events.TransferPayload {
 	p := tr.eventPayload()
-	if tr.Dir == DirUpload && tr.State == StateQueued && tr.Token == 0 {
+	if tr.Dir == DirUpload && tr.isQueuedLocally() {
 		p.QueuePos = m.computeQueuePositionLocked(tr)
 	}
 	return p
 }
 
-func (t *Transfer) persistenceRecord() PersistenceRecord {
-	return PersistenceRecord{
-		ID:        t.ID,
-		Dir:       t.Dir,
-		State:     t.State,
-		Username:  t.Username,
-		VirtPath:  t.VirtPath,
-		LocalPath: t.LocalPath,
-		Size:      t.Size,
-		BytesDone: t.BytesDone.Load(),
-		Err:       t.Err,
-		CreatedAt: t.CreatedAt,
-		UpdatedAt: t.UpdatedAt,
-	}
-}
+// --- Ticks & Checkpointing ---
 
 func (m *Manager) tickLoop(ctx context.Context, tickInterval, cpInterval time.Duration) {
 	tickTicker := time.NewTicker(tickInterval)
@@ -1147,21 +1347,10 @@ func (m *Manager) checkpointAll(ctx context.Context) error {
 	if len(records) == 0 {
 		return nil
 	}
-	return m.deps.Store.UpdateTransferCheckpoints(ctx, records)
-}
-
-func (m *Manager) persistUpsertRecord(ctx context.Context, rec PersistenceRecord) {
-	if m.deps.Store == nil {
-		return
-	}
-	_ = m.deps.Store.UpsertTransfer(ctx, rec)
-}
-
-func (m *Manager) persistStateRecord(ctx context.Context, rec PersistenceRecord) {
-	if m.deps.Store == nil {
-		return
-	}
-	_ = m.deps.Store.UpdateTransferProgress(ctx, rec.ID, rec.State, rec.BytesDone, rec.Err, rec.UpdatedAt)
+	m.persistMu.Lock()
+	err := m.deps.Store.UpdateTransferCheckpoints(ctx, records)
+	m.persistMu.Unlock()
+	return err
 }
 
 func (m *Manager) publishState(payload events.TransferPayload) {

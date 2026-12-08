@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -261,45 +260,48 @@ func persistenceRecordsFromStore(rows []store.TransferRecord) []transfers.Persis
 	return out
 }
 
-// shareResolverAdapter bridges shares.Store to transfers.ShareResolver.
+// shareResolverAdapter bridges shares.Store to transfers.ShareOpener.
 type shareResolverAdapter struct {
 	shares *shares.Store
 }
 
-func (a shareResolverAdapter) OpenUpload(_ string, virtPath string, isBuddy bool) (*os.File, uint64, string, bool) {
+func (a shareResolverAdapter) StatUpload(_ string, virtPath string, isBuddy bool) (uint64, error) {
 	cat := a.shares.Current()
 	if cat == nil {
-		return nil, 0, "", false
+		return 0, transfers.ErrFileNotShared
 	}
 	tier := shares.PermPublic
 	if isBuddy {
 		tier = shares.PermBuddy
 	}
-	rootDir, relPath, entry, ok := cat.ResolveUploadRoot(virtPath, tier)
-	if !ok {
-		return nil, 0, "", false
-	}
-	f, err := os.OpenInRoot(rootDir, relPath)
+	size, err := cat.StatUpload(virtPath, tier)
 	if err != nil {
-		return nil, 0, filepath.Join(rootDir, relPath), true
+		return 0, mapShareUploadError(err)
 	}
-	return f, entry.Size, filepath.Join(rootDir, relPath), true
+	return size, nil
 }
 
-func (a shareResolverAdapter) ResolveUpload(_ string, virtPath string, isBuddy bool) (string, uint64, bool) {
+func (a shareResolverAdapter) OpenUpload(_ string, virtPath string, isBuddy bool) (*os.File, uint64, error) {
 	cat := a.shares.Current()
 	if cat == nil {
-		return "", 0, false
+		return nil, 0, transfers.ErrFileNotShared
 	}
 	tier := shares.PermPublic
 	if isBuddy {
 		tier = shares.PermBuddy
 	}
-	realPath, entry, ok := cat.ResolveUpload(virtPath, tier)
-	if !ok {
-		return "", 0, false
+	f, size, err := cat.OpenUpload(virtPath, tier)
+	if err != nil {
+		return nil, 0, mapShareUploadError(err)
 	}
-	return realPath, entry.Size, true
+	return f, size, nil
+}
+
+func mapShareUploadError(err error) error {
+	if errors.Is(err, shares.ErrFileNotShared) {
+		return transfers.ErrFileNotShared
+	}
+	return errors.Join(transfers.ErrFileReadError, err)
 }
 
 // peerPolicyCache caches buddy/ban/ignore peer flags for lock-free hot checks.

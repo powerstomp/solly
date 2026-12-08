@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -126,20 +127,44 @@ func (f *fakeDialer) DialFile(_ context.Context, username string, token uint32) 
 	return c, nil
 }
 
+// fakeShares implements rooted ShareOpener using os.OpenRoot / os.OpenInRoot.
 type fakeShares struct {
-	files map[string]string
+	rootDir string
+	files   map[string]string // virtPath -> relative path under rootDir
 }
 
-func (f *fakeShares) ResolveUpload(_ string, virtPath string, _ bool) (string, uint64, bool) {
-	p, ok := f.files[virtPath]
+func (f *fakeShares) StatUpload(_ string, virtPath string, _ bool) (uint64, error) {
+	rel, ok := f.files[virtPath]
 	if !ok {
-		return "", 0, false
+		return 0, ErrFileNotShared
 	}
-	info, err := os.Stat(p)
+	root, err := os.OpenRoot(f.rootDir)
 	if err != nil {
-		return "", 0, false
+		return 0, ErrFileReadError
 	}
-	return p, uint64(info.Size()), true
+	defer func() { _ = root.Close() }()
+	info, err := root.Stat(rel)
+	if err != nil || info.IsDir() {
+		return 0, ErrFileReadError
+	}
+	return uint64(info.Size()), nil
+}
+
+func (f *fakeShares) OpenUpload(_ string, virtPath string, _ bool) (*os.File, uint64, error) {
+	rel, ok := f.files[virtPath]
+	if !ok {
+		return nil, 0, ErrFileNotShared
+	}
+	file, err := os.OpenInRoot(f.rootDir, rel)
+	if err != nil {
+		return nil, 0, ErrFileReadError
+	}
+	info, err := file.Stat()
+	if err != nil || info.IsDir() {
+		_ = file.Close()
+		return nil, 0, ErrFileReadError
+	}
+	return file, uint64(info.Size()), nil
 }
 
 type fakePolicy struct {
@@ -250,6 +275,33 @@ func findSentMessage(msgs []sentMessage, kind, username string) (sentMessage, bo
 	return sentMessage{}, false
 }
 
+func startPipeDownload(t *testing.T, ctx context.Context, mgr *Manager, username, virtPath string, token uint32, size uint64) (Snapshot, net.Conn, chan error) {
+	t.Helper()
+	snap, err := mgr.EnqueueDownload(ctx, DownloadRequest{Username: username, VirtPath: virtPath, Size: size})
+	if err != nil {
+		t.Fatalf("EnqueueDownload: %v", err)
+	}
+	if ok, reason := mgr.HandleTransferRequest(ctx, username, "1.2.3.4", DirUpload, token, virtPath, size); !ok {
+		t.Fatalf("HandleTransferRequest denied: %s", reason)
+	}
+	peerConn, ourConn := net.Pipe()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- mgr.HandleIncomingFileConn(ctx, username, ourConn)
+	}()
+
+	var initBuf [4]byte
+	binary.LittleEndian.PutUint32(initBuf[:], token)
+	if _, err := peerConn.Write(initBuf[:]); err != nil {
+		t.Fatal(err)
+	}
+	var offBuf [8]byte
+	if _, err := io.ReadFull(peerConn, offBuf[:]); err != nil {
+		t.Fatal(err)
+	}
+	return snap, peerConn, errCh
+}
+
 func TestDownloadLifecycleAndResume(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tmp := t.TempDir()
@@ -301,7 +353,7 @@ func TestDownloadLifecycleAndResume(t *testing.T) {
 		}
 
 		// Pre-populate incomplete file with first 512 bytes to test resume offset.
-		incPath := mgr.buildIncompletePath("alice", virtPath)
+		incPath := filepath.Join(tmp, "inc", incompleteRelName(snap.ID, virtPath))
 		if err := os.MkdirAll(filepath.Dir(incPath), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -409,14 +461,15 @@ func TestDownloadDeniedAndPauseResume(t *testing.T) {
 func TestUploadQueueBuddyPrioritySlotLimitsAndStreaming(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tmp := t.TempDir()
-		fileA := filepath.Join(tmp, "a.flac")
-		fileB := filepath.Join(tmp, "b.flac")
-		fileC := filepath.Join(tmp, "c.flac")
+		shareDir := filepath.Join(tmp, "shares")
+		if err := os.MkdirAll(shareDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
 		contentA := bytes.Repeat([]byte("A"), 1024)
 		contentB := bytes.Repeat([]byte("B"), 1024)
 		contentC := bytes.Repeat([]byte("C"), 1024)
-		for name, data := range map[string][]byte{fileA: contentA, fileB: contentB, fileC: contentC} {
-			if err := os.WriteFile(name, data, 0o644); err != nil {
+		for name, data := range map[string][]byte{"a.flac": contentA, "b.flac": contentB, "c.flac": contentC} {
+			if err := os.WriteFile(filepath.Join(shareDir, name), data, 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -425,11 +478,14 @@ func TestUploadQueueBuddyPrioritySlotLimitsAndStreaming(t *testing.T) {
 		defer broker.Close()
 		sender := newFakeSender()
 		dialer := &fakeDialer{conns: make(map[string]net.Conn)}
-		shares := &fakeShares{files: map[string]string{
-			`music\a.flac`: fileA,
-			`music\b.flac`: fileB,
-			`music\c.flac`: fileC,
-		}}
+		shares := &fakeShares{
+			rootDir: shareDir,
+			files: map[string]string{
+				`music\a.flac`: "a.flac",
+				`music\b.flac`: "b.flac",
+				`music\c.flac`: "c.flac",
+			},
+		}
 		policy := &fakePolicy{
 			buddies: map[string]bool{"buddy1": true},
 			banned:  map[string]bool{"baduser": true},
@@ -515,19 +571,9 @@ func TestUploadQueueBuddyPrioritySlotLimitsAndStreaming(t *testing.T) {
 	})
 }
 
-func TestRateLimiterAndRestore(t *testing.T) {
+func TestRestoreAndCloseRejectsIncomingConn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		rl := NewRateLimiter(64 * 1024)
 		ctx := context.Background()
-		n, err := rl.Wait(ctx, 16*1024)
-		if err != nil || n == 0 {
-			t.Fatalf("expected non-zero grant, got n=%d err=%v", n, err)
-		}
-		rl.SetLimit(0)
-		if n, err := rl.Wait(ctx, 100000); err != nil || n != 100000 {
-			t.Fatalf("unlimited Wait failed: n=%d err=%v", n, err)
-		}
-
 		store := newMemStore()
 		now := time.Now()
 		_ = store.UpsertTransfer(ctx, PersistenceRecord{
@@ -571,20 +617,25 @@ func TestRateLimiterAndRestore(t *testing.T) {
 	})
 }
 
-func TestCheckpointBatchingTickTrimAndOnDemandUploadQueuePos(t *testing.T) {
+func TestCheckpointBatchingTickTrimAndLoop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tmp := t.TempDir()
 		broker := events.NewBroker()
 		defer broker.Close()
 		st := newMemStore()
 
-		mgr := newTestManager(t, tmp, nil, Dependencies{
+		mgr := newTestManager(t, tmp, func(cfg *Config) {
+			cfg.TickInterval = time.Second
+			cfg.CheckpointInterval = 10 * time.Second
+		}, Dependencies{
 			Broker: broker,
 			Store:  st,
 		})
 		ctx := context.Background()
+		mgr.Start(ctx)
 		defer func() { _ = mgr.Close(ctx) }()
 
+		// Queued-only transfers must not trigger checkpoint writes or ticks.
 		if _, err := mgr.EnqueueDownload(ctx, DownloadRequest{
 			Username: "alice",
 			VirtPath: `music\queued.flac`,
@@ -594,7 +645,6 @@ func TestCheckpointBatchingTickTrimAndOnDemandUploadQueuePos(t *testing.T) {
 		}
 		synctest.Wait()
 
-		// Queued-only transfers must not trigger checkpoint writes.
 		if err := mgr.checkpointAll(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -605,72 +655,134 @@ func TestCheckpointBatchingTickTrimAndOnDemandUploadQueuePos(t *testing.T) {
 			t.Fatalf("checkpointCalls with only queued transfers = %d, want 0", callsAfterQueued)
 		}
 
-		// Add an active transferring download and verify a single batched checkpoint runs.
-		trActive := &Transfer{
-			ID:        "dl-active",
-			Dir:       DirDownload,
-			State:     StateTransferring,
-			Username:  "bob",
-			VirtPath:  `music\active.flac`,
-			Size:      2000,
-			CreatedAt: time.Now(),
-			UpdatedAt: time.Now(),
-		}
-		trActive.BytesDone.Store(500)
-		_ = st.UpsertTransfer(ctx, trActive.persistenceRecord())
-		mgr.mu.Lock()
-		mgr.byID[trActive.ID] = trActive
-		mgr.byKey[Key{Dir: DirDownload, Username: "bob", VirtPath: `music\active.flac`}] = trActive
-		mgr.active[trActive.ID] = trActive
-		mgr.mu.Unlock()
-
-		if err := mgr.checkpointAll(ctx); err != nil {
+		// Start a real active transferring download over net.Pipe.
+		snap, peerConn, errCh := startPipeDownload(t, ctx, mgr, "bob", `music\active.flac`, 51, 2000)
+		if _, err := peerConn.Write(make([]byte, 500)); err != nil {
 			t.Fatal(err)
 		}
-		st.mu.Lock()
-		callsAfterActive := st.checkpointCalls
-		saved := st.recs[trActive.ID]
-		st.mu.Unlock()
-		if callsAfterActive != 1 {
-			t.Fatalf("checkpointCalls after active transfer = %d, want 1", callsAfterActive)
-		}
-		if saved.BytesDone != 500 {
-			t.Fatalf("checkpointed BytesDone = %d, want 500", saved.BytesDone)
-		}
+		synctest.Wait()
 
-		// With 0 subscribers, emitTick must not publish.
+		// With 0 subscribers, advancing 1s must not publish tick events.
 		pubBefore := broker.PublishedCount()
-		mgr.emitTick(time.Now())
+		time.Sleep(time.Second)
+		synctest.Wait()
 		if broker.PublishedCount() != pubBefore {
-			t.Fatalf("expected no publish with 0 subscribers")
+			t.Fatal("expected no tick publish with 0 subscribers")
 		}
 
-		// With a subscriber, emitTick publishes only StateTransferring (not queued).
-		ch, unsub := broker.Subscribe(4)
+		// With a subscriber, tickLoop publishes only the active transfer and checkpoints at 10s.
+		ch, unsub := broker.Subscribe(8)
 		defer unsub()
-		mgr.emitTick(time.Now())
+		time.Sleep(time.Second)
+		synctest.Wait()
 		ev := <-ch
 		if ev.Type != events.TypeTransfersTick {
 			t.Fatalf("expected TypeTransfersTick, got %s", ev.Type)
 		}
 		tick := ev.Payload.(events.TransfersTickPayload)
-		if len(tick.Downloads) != 1 || tick.Downloads[0].ID != "dl-active" {
-			t.Fatalf("expected only active download in tick, got %+v", tick.Downloads)
+		if len(tick.Downloads) != 1 || tick.Downloads[0].ID != snap.ID {
+			t.Fatalf("expected only active download %s in tick, got %+v", snap.ID, tick.Downloads)
 		}
 
-		// On-demand upload QueuePos calculation.
-		u1 := &Transfer{ID: "ul-1", Dir: DirUpload, State: StateQueued, Username: "carol", VirtPath: `music\u1.flac`, seq: 1}
-		u2 := &Transfer{ID: "ul-2", Dir: DirUpload, State: StateQueued, Username: "dave", VirtPath: `music\u2.flac`, seq: 2}
-		mgr.mu.Lock()
-		mgr.byID[u1.ID] = u1
-		mgr.byID[u2.ID] = u2
-		mgr.uploadQueue = []*Transfer{u1, u2}
-		mgr.mu.Unlock()
+		time.Sleep(9 * time.Second)
+		synctest.Wait()
+		st.mu.Lock()
+		cpCalls := st.checkpointCalls
+		saved := st.recs[snap.ID]
+		st.mu.Unlock()
+		if cpCalls < 1 {
+			t.Fatalf("expected >= 1 periodic checkpoint calls, got %d", cpCalls)
+		}
+		if saved.BytesDone != 500 {
+			t.Fatalf("checkpointed BytesDone = %d, want 500", saved.BytesDone)
+		}
 
-		snap1, _ := mgr.Get("ul-1")
-		snap2, _ := mgr.Get("ul-2")
-		if snap1.QueuePos != 1 || snap2.QueuePos != 2 {
-			t.Fatalf("expected upload QueuePos (1, 2), got (%d, %d)", snap1.QueuePos, snap2.QueuePos)
+		if _, err := peerConn.Write(make([]byte, 1500)); err != nil {
+			t.Fatal(err)
+		}
+		_ = peerConn.Close()
+		if err := <-errCh; err != nil {
+			t.Fatalf("download finish failed: %v", err)
+		}
+	})
+}
+
+func TestEmitTickPublishesTrailingZeroOnIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tmp := t.TempDir()
+		broker := events.NewBroker()
+		defer broker.Close()
+		ch, unsub := broker.Subscribe(8)
+		defer unsub()
+
+		mgr := newTestManager(t, tmp, func(cfg *Config) {
+			cfg.TickInterval = time.Second
+		}, Dependencies{Broker: broker})
+		ctx := context.Background()
+		mgr.Start(ctx)
+		defer func() { _ = mgr.Close(ctx) }()
+
+		_, peerConn, errCh := startPipeDownload(t, ctx, mgr, "alice", `music\track.flac`, 71, 4096)
+		if _, err := peerConn.Write(make([]byte, 2048)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		// Drain initial queued/transferring state events before the 1s tick fires.
+		drainStateEvents := func() {
+			for {
+				select {
+				case ev := <-ch:
+					if ev.Type == events.TypeTransfersTick {
+						t.Fatalf("unexpected early tick: %+v", ev)
+					}
+				default:
+					return
+				}
+			}
+		}
+		drainStateEvents()
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		ev1 := <-ch
+		if ev1.Type != events.TypeTransfersTick {
+			t.Fatalf("expected TypeTransfersTick, got %s", ev1.Type)
+		}
+		tick1 := ev1.Payload.(events.TransfersTickPayload)
+		if tick1.DownloadBps == 0 || tick1.ActiveDownloads != 1 {
+			t.Fatalf("expected non-zero active tick, got %+v", tick1)
+		}
+
+		// Finish download and verify one trailing zero tick, then silence.
+		if _, err := peerConn.Write(make([]byte, 2048)); err != nil {
+			t.Fatal(err)
+		}
+		_ = peerConn.Close()
+		if err := <-errCh; err != nil {
+			t.Fatalf("download completion failed: %v", err)
+		}
+		synctest.Wait()
+		drainStateEvents()
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		select {
+		case ev2 := <-ch:
+			tick2 := ev2.Payload.(events.TransfersTickPayload)
+			if tick2.DownloadBps != 0 || tick2.UploadBps != 0 || tick2.ActiveDownloads != 0 || tick2.ActiveUploads != 0 {
+				t.Fatalf("expected zeroed trailing tick, got %+v", tick2)
+			}
+		default:
+			t.Fatal("expected trailing zero transfers.tick when transfer finishes")
+		}
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		select {
+		case extra := <-ch:
+			t.Fatalf("unexpected extra idle tick: %+v", extra)
+		default:
 		}
 	})
 }
@@ -699,8 +811,8 @@ func TestRestoredTransferCleansIncompleteOnSizeMismatchAndRemove(t *testing.T) {
 	}
 	defer func() { _ = mgr.Close(ctx) }()
 
-	// Restored transfer must know its incompletePath for size-mismatch wipe and RemoveDownload cleanup.
-	incPath := mgr.buildIncompletePath("alice", `music\song.flac`)
+	// Restored transfer must derive its incomplete filename for size-mismatch wipe and RemoveDownload cleanup.
+	incPath := filepath.Join(tmp, "inc", incompleteRelName("dl-restored", `music\song.flac`))
 	if err := os.MkdirAll(filepath.Dir(incPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -735,29 +847,8 @@ func TestStalledDownloadTimesOutOnTransferIdleTimeout(t *testing.T) {
 		ctx := context.Background()
 		defer func() { _ = mgr.Close(ctx) }()
 
-		snap, err := mgr.EnqueueDownload(ctx, DownloadRequest{Username: "alice", VirtPath: `music\stall.flac`, Size: 100})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ok, _ := mgr.HandleTransferRequest(ctx, "alice", "1.2.3.4", DirUpload, 12, `music\stall.flac`, 100); !ok {
-			t.Fatal("expected HandleTransferRequest allowed for stall test")
-		}
-
-		peerConn, ourConn := net.Pipe()
+		snap, peerConn, errCh := startPipeDownload(t, ctx, mgr, "alice", `music\stall.flac`, 12, 100)
 		defer func() { _ = peerConn.Close() }()
-
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- mgr.HandleIncomingFileConn(ctx, "alice", ourConn)
-		}()
-
-		var initBuf [4]byte
-		binary.LittleEndian.PutUint32(initBuf[:], 12)
-		_, _ = peerConn.Write(initBuf[:])
-		var offBuf [8]byte
-		if _, err := io.ReadFull(peerConn, offBuf[:]); err != nil {
-			t.Fatal(err)
-		}
 
 		// Peer stalls without sending payload bytes; advance fake clock past TransferIdleTimeout (60s).
 		synctest.Wait()
@@ -781,27 +872,8 @@ func TestTruncatedDownloadFailsWithError(t *testing.T) {
 		ctx := context.Background()
 		defer func() { _ = mgr.Close(ctx) }()
 
-		snap, err := mgr.EnqueueDownload(ctx, DownloadRequest{Username: "alice", VirtPath: `music\trunc_dl.flac`, Size: 1000})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ok, _ := mgr.HandleTransferRequest(ctx, "alice", "1.2.3.4", DirUpload, 21, `music\trunc_dl.flac`, 1000); !ok {
-			t.Fatal("expected HandleTransferRequest allowed")
-		}
+		snap, peerConn, errCh := startPipeDownload(t, ctx, mgr, "alice", `music\trunc_dl.flac`, 21, 1000)
 
-		peerConn, ourConn := net.Pipe()
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- mgr.HandleIncomingFileConn(ctx, "alice", ourConn)
-		}()
-
-		var initBuf [4]byte
-		binary.LittleEndian.PutUint32(initBuf[:], 21)
-		_, _ = peerConn.Write(initBuf[:])
-		var offBuf [8]byte
-		if _, err := io.ReadFull(peerConn, offBuf[:]); err != nil {
-			t.Fatal(err)
-		}
 		// Send only 128 of 1000 expected bytes and close.
 		_, _ = peerConn.Write(make([]byte, 128))
 		_ = peerConn.Close()
@@ -819,7 +891,11 @@ func TestTruncatedDownloadFailsWithError(t *testing.T) {
 func TestTruncatedUploadErrors(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tmp := t.TempDir()
-		truncPath := filepath.Join(tmp, "trunc.flac")
+		shareDir := filepath.Join(tmp, "shares")
+		if err := os.MkdirAll(shareDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		truncPath := filepath.Join(shareDir, "trunc.flac")
 		if err := os.WriteFile(truncPath, make([]byte, 512), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -828,7 +904,7 @@ func TestTruncatedUploadErrors(t *testing.T) {
 		mgr := newTestManager(t, tmp, nil, Dependencies{
 			Sender: sender,
 			Dialer: dialer,
-			Shares: &fakeShares{files: map[string]string{`music\trunc.flac`: truncPath}},
+			Shares: &fakeShares{rootDir: shareDir, files: map[string]string{`music\trunc.flac`: "trunc.flac"}},
 		})
 		ctx := context.Background()
 		mgr.Start(ctx)
@@ -873,8 +949,11 @@ func TestTruncatedUploadErrors(t *testing.T) {
 func TestAwaitingTimeoutTransitionsDownloadAndUploadToErrored(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tmp := t.TempDir()
-		fPath := filepath.Join(tmp, "wait.flac")
-		if err := os.WriteFile(fPath, make([]byte, 256), 0o644); err != nil {
+		shareDir := filepath.Join(tmp, "shares")
+		if err := os.MkdirAll(shareDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(shareDir, "wait.flac"), make([]byte, 256), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		sender := newFakeSender()
@@ -882,7 +961,7 @@ func TestAwaitingTimeoutTransitionsDownloadAndUploadToErrored(t *testing.T) {
 			cfg.AwaitingTimeout = 45 * time.Second
 		}, Dependencies{
 			Sender: sender,
-			Shares: &fakeShares{files: map[string]string{`music\wait.flac`: fPath}},
+			Shares: &fakeShares{rootDir: shareDir, files: map[string]string{`music\wait.flac`: "wait.flac"}},
 		})
 		ctx := context.Background()
 		mgr.Start(ctx)
@@ -909,122 +988,6 @@ func TestAwaitingTimeoutTransitionsDownloadAndUploadToErrored(t *testing.T) {
 		uls := mgr.ListUploads()
 		if len(uls) != 1 || uls[0].State != StateErrored || uls[0].Err == "" {
 			t.Fatalf("expected upload StateErrored after AwaitingTimeout, got %+v", uls)
-		}
-	})
-}
-
-func TestTickLoopEmitsTicksAndPeriodicCheckpoints(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		tmp := t.TempDir()
-		broker := events.NewBroker()
-		defer broker.Close()
-		ch, unsub := broker.Subscribe(8)
-		defer unsub()
-		st := newMemStore()
-
-		mgr := newTestManager(t, tmp, func(cfg *Config) {
-			cfg.TickInterval = time.Second
-			cfg.CheckpointInterval = 10 * time.Second
-		}, Dependencies{
-			Broker: broker,
-			Store:  st,
-		})
-		ctx := context.Background()
-		mgr.Start(ctx)
-		defer func() { _ = mgr.Close(ctx) }()
-
-		trActive := &Transfer{
-			ID:        "dl-tick",
-			Dir:       DirDownload,
-			State:     StateTransferring,
-			Username:  "alice",
-			VirtPath:  `music\tick.flac`,
-			Size:      4096,
-			CreatedAt: time.Now(),
-			UpdatedAt: time.Now(),
-		}
-		trActive.BytesDone.Store(1024)
-		_ = st.UpsertTransfer(ctx, trActive.persistenceRecord())
-		mgr.mu.Lock()
-		mgr.byID[trActive.ID] = trActive
-		mgr.byKey[Key{Dir: DirDownload, Username: "alice", VirtPath: `music\tick.flac`}] = trActive
-		mgr.active[trActive.ID] = trActive
-		mgr.mu.Unlock()
-
-		// Advance 1s to fire tickLoop emission.
-		time.Sleep(time.Second)
-		synctest.Wait()
-		select {
-		case ev := <-ch:
-			if ev.Type != events.TypeTransfersTick {
-				t.Fatalf("expected TypeTransfersTick, got %s", ev.Type)
-			}
-		default:
-			t.Fatal("expected TypeTransfersTick event after 1s")
-		}
-
-		// Advance 9s more (total 10s) to fire periodic CheckpointInterval.
-		time.Sleep(9 * time.Second)
-		synctest.Wait()
-		st.mu.Lock()
-		cpCalls := st.checkpointCalls
-		st.mu.Unlock()
-		if cpCalls < 1 {
-			t.Fatalf("expected >= 1 periodic checkpoint calls at 10s, got %d", cpCalls)
-		}
-	})
-}
-
-func TestSetOnlineNonBlockingAndResumesUploads(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		tmp := t.TempDir()
-		fPath := filepath.Join(tmp, "u.flac")
-		if err := os.WriteFile(fPath, make([]byte, 128), 0o644); err != nil {
-			t.Fatal(err)
-		}
-
-		gate := make(chan struct{})
-		sentCh := make(chan sentMessage, 4)
-		blockSender := &blockingFakeSender{gate: gate, sentCh: sentCh}
-
-		mgr := newTestManager(t, tmp, nil, Dependencies{
-			Sender: blockSender,
-			Shares: &fakeShares{files: map[string]string{`music\u.flac`: fPath}},
-		})
-		ctx := context.Background()
-		mgr.Start(ctx)
-		defer func() { _ = mgr.Close(ctx) }()
-		defer close(gate)
-
-		mgr.SetOnline(ctx, false)
-		if _, err := mgr.EnqueueDownload(ctx, DownloadRequest{Username: "alice", VirtPath: `music\d.flac`, Size: 100}); err != nil {
-			t.Fatal(err)
-		}
-		mgr.HandleQueueUpload(ctx, "bob", "1.2.3.4", `music\u.flac`)
-		mgr.SetOnline(ctx, false) // pauses queued upload with "offline"
-		synctest.Wait()
-
-		// SetOnline(true) must return even while blockSender is parked at <-gate.
-		mgr.SetOnline(ctx, true)
-		synctest.Wait()
-
-		// Release gate for alice download and bob upload dispatches.
-		gate <- struct{}{}
-		gate <- struct{}{}
-		synctest.Wait()
-
-		var gotDL, gotUL bool
-		for len(sentCh) > 0 {
-			m := <-sentCh
-			if m.kind == "queue_upload" && m.username == "alice" {
-				gotDL = true
-			}
-			if m.kind == "transfer_req" && m.username == "bob" {
-				gotUL = true
-			}
-		}
-		if !gotDL || !gotUL {
-			t.Fatalf("missing resumed dispatches: dl=%v ul=%v", gotDL, gotUL)
 		}
 	})
 }
@@ -1063,6 +1026,63 @@ func (b *blockingFakeSender) SendUploadDenied(ctx context.Context, username, vir
 	}
 	b.sentCh <- sentMessage{kind: "upload_denied", username: username, virtPath: virtPath, reason: reason}
 	return nil
+}
+
+func TestSetOnlineNonBlockingAndResumesUploads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tmp := t.TempDir()
+		shareDir := filepath.Join(tmp, "shares")
+		if err := os.MkdirAll(shareDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(shareDir, "u.flac"), make([]byte, 128), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		gate := make(chan struct{})
+		sentCh := make(chan sentMessage, 4)
+		blockSender := &blockingFakeSender{gate: gate, sentCh: sentCh}
+
+		mgr := newTestManager(t, tmp, nil, Dependencies{
+			Sender: blockSender,
+			Shares: &fakeShares{rootDir: shareDir, files: map[string]string{`music\u.flac`: "u.flac"}},
+		})
+		ctx := context.Background()
+		mgr.Start(ctx)
+		defer func() { _ = mgr.Close(ctx) }()
+		defer close(gate)
+
+		mgr.SetOnline(ctx, false)
+		if _, err := mgr.EnqueueDownload(ctx, DownloadRequest{Username: "alice", VirtPath: `music\d.flac`, Size: 100}); err != nil {
+			t.Fatal(err)
+		}
+		mgr.HandleQueueUpload(ctx, "bob", "1.2.3.4", `music\u.flac`)
+		mgr.SetOnline(ctx, false) // pauses queued upload with "offline"
+		synctest.Wait()
+
+		// SetOnline(true) must return even while blockSender is parked at <-gate.
+		mgr.SetOnline(ctx, true)
+		synctest.Wait()
+
+		// Release gate for alice download and bob upload dispatches.
+		gate <- struct{}{}
+		gate <- struct{}{}
+		synctest.Wait()
+
+		var gotDL, gotUL bool
+		for len(sentCh) > 0 {
+			m := <-sentCh
+			if m.kind == "queue_upload" && m.username == "alice" {
+				gotDL = true
+			}
+			if m.kind == "transfer_req" && m.username == "bob" {
+				gotUL = true
+			}
+		}
+		if !gotDL || !gotUL {
+			t.Fatalf("missing resumed dispatches: dl=%v ul=%v", gotDL, gotUL)
+		}
+	})
 }
 
 func TestEnqueueAndResumeDownloadNonBlocking(t *testing.T) {
@@ -1108,8 +1128,11 @@ func TestEnqueueAndResumeDownloadNonBlocking(t *testing.T) {
 func TestBanUserNonBlockingAndHandleUserStatusResumesUploads(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tmp := t.TempDir()
-		fPath := filepath.Join(tmp, "track.flac")
-		if err := os.WriteFile(fPath, make([]byte, 256), 0o644); err != nil {
+		shareDir := filepath.Join(tmp, "shares")
+		if err := os.MkdirAll(shareDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(shareDir, "track.flac"), make([]byte, 256), 0o644); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1120,7 +1143,7 @@ func TestBanUserNonBlockingAndHandleUserStatusResumesUploads(t *testing.T) {
 
 		mgr := newTestManager(t, tmp, nil, Dependencies{
 			Sender: blockSender,
-			Shares: &fakeShares{files: map[string]string{`music\track.flac`: fPath}},
+			Shares: &fakeShares{rootDir: shareDir, files: map[string]string{`music\track.flac`: "track.flac"}},
 			Policy: pol,
 		})
 		ctx := context.Background()
@@ -1128,7 +1151,7 @@ func TestBanUserNonBlockingAndHandleUserStatusResumesUploads(t *testing.T) {
 		defer func() { _ = mgr.Close(ctx) }()
 		defer close(gate)
 
-		// Queue an upload offline so it stays queued with Token == 0, then verify BanUser is non-blocking.
+		// Queue an upload offline so it stays queued without a session, then verify BanUser is non-blocking.
 		mgr.SetOnline(ctx, false)
 		mgr.HandleQueueUpload(ctx, "eve", "1.2.3.4", `music\track.flac`)
 		mgr.BanUser(ctx, "eve")
@@ -1313,68 +1336,6 @@ func TestColdHistoryRestoreEvictionAndStats(t *testing.T) {
 	}
 }
 
-func TestEmitTickPublishesTrailingZeroOnIdle(t *testing.T) {
-	tmp := t.TempDir()
-	broker := events.NewBroker()
-	defer broker.Close()
-	ch, unsub := broker.Subscribe(8)
-	defer unsub()
-
-	mgr := newTestManager(t, tmp, nil, Dependencies{Broker: broker})
-	t0 := time.Now()
-	tr := &Transfer{
-		ID:            "dl-finish",
-		Dir:           DirDownload,
-		State:         StateTransferring,
-		Username:      "alice",
-		VirtPath:      `music\track.flac`,
-		Size:          4096,
-		lastTickAt:    t0,
-		lastTickBytes: 0,
-		CreatedAt:     t0,
-		UpdatedAt:     t0,
-	}
-	tr.BytesDone.Store(2048)
-
-	mgr.mu.Lock()
-	mgr.byID[tr.ID] = tr
-	mgr.active[tr.ID] = tr
-	mgr.mu.Unlock()
-
-	mgr.emitTick(t0.Add(time.Second))
-	ev := <-ch
-	tick1 := ev.Payload.(events.TransfersTickPayload)
-	if tick1.DownloadBps == 0 || tick1.ActiveDownloads != 1 {
-		t.Fatalf("expected non-zero active tick, got %+v", tick1)
-	}
-
-	// Simulate transfer completing before next tick.
-	mgr.mu.Lock()
-	tr.State = StateCompleted
-	tr.SpeedBps.Store(0)
-	delete(mgr.active, tr.ID)
-	mgr.mu.Unlock()
-
-	mgr.emitTick(t0.Add(2 * time.Second))
-	select {
-	case ev2 := <-ch:
-		tick2 := ev2.Payload.(events.TransfersTickPayload)
-		if tick2.DownloadBps != 0 || tick2.UploadBps != 0 || tick2.ActiveDownloads != 0 || tick2.ActiveUploads != 0 {
-			t.Fatalf("expected zeroed trailing tick, got %+v", tick2)
-		}
-	default:
-		t.Fatal("expected trailing zero transfers.tick when transfer finishes")
-	}
-
-	// Subsequent idle tick must not spam duplicate zero ticks.
-	mgr.emitTick(t0.Add(3 * time.Second))
-	select {
-	case extra := <-ch:
-		t.Fatalf("unexpected extra idle tick: %+v", extra)
-	default:
-	}
-}
-
 type hookMemStore struct {
 	*memStore
 	onProgress func(id string, state State)
@@ -1391,11 +1352,14 @@ func (s *hookMemStore) UpdateTransferProgress(ctx context.Context, id string, st
 func TestHandleTransferResponseConcurrentRetryAndCloseRaceFree(t *testing.T) {
 	ctx := context.Background()
 
-	// Case 1: HandleTransferResponse(allowed=false) vs concurrent RetryUpload while unlocked.
-	{
+	// Case 1: HandleTransferResponse(allowed=false) vs concurrent RetryUpload using deterministic synctest barriers.
+	synctest.Test(t, func(t *testing.T) {
 		tmp := t.TempDir()
-		fPath := filepath.Join(tmp, "track.flac")
-		if err := os.WriteFile(fPath, make([]byte, 256), 0o644); err != nil {
+		shareDir := filepath.Join(tmp, "shares")
+		if err := os.MkdirAll(shareDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(shareDir, "track.flac"), make([]byte, 256), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		sender := newFakeSender()
@@ -1412,30 +1376,48 @@ func TestHandleTransferResponseConcurrentRetryAndCloseRaceFree(t *testing.T) {
 					retryWG.Go(func() {
 						_ = mgr.RetryUpload(ctx, id)
 					})
-					time.Sleep(5 * time.Millisecond)
 				})
 			},
 		}
 		mgr = newTestManager(t, tmp, nil, Dependencies{
 			Sender: sender,
 			Store:  st,
-			Shares: &fakeShares{files: map[string]string{`music\track.flac`: fPath}},
+			Shares: &fakeShares{rootDir: shareDir, files: map[string]string{`music\track.flac`: "track.flac"}},
 		})
 		mgr.Start(ctx)
 		mgr.HandleQueueUpload(ctx, "bob", "1.2.3.4", `music\track.flac`)
-		mgr.mu.Lock()
-		tok := mgr.byKey[Key{Dir: DirUpload, Username: "bob", VirtPath: `music\track.flac`}].Token
-		mgr.mu.Unlock()
-		mgr.HandleTransferResponse(ctx, "bob", tok, false, "denied")
-		retryWG.Wait()
-		_ = mgr.Close(ctx)
-	}
+		synctest.Wait()
 
-	// Case 2: HandleTransferResponse(allowed=true) vs concurrent Close while runWG.Wait is in progress.
-	{
+		req, ok := findSentMessage(sender.all(), "transfer_req", "bob")
+		if !ok || req.token == 0 {
+			t.Fatalf("expected TransferRequest, got %+v", sender.all())
+		}
+		mgr.HandleTransferResponse(ctx, "bob", req.token, false, "denied")
+		retryWG.Wait()
+		synctest.Wait()
+
+		// DB state must reflect the final StateQueued from RetryUpload, not stale StateErrored.
+		uls := mgr.ListUploads()
+		if len(uls) != 1 || uls[0].State != StateQueued {
+			t.Fatalf("expected StateQueued after RetryUpload, got %+v", uls)
+		}
+		st.mu.Lock()
+		saved := st.recs[uls[0].ID]
+		st.mu.Unlock()
+		if saved.State != StateQueued {
+			t.Fatalf("expected persisted StateQueued, got %s", saved.State.String())
+		}
+		_ = mgr.Close(ctx)
+	})
+
+	// Case 2: HandleTransferResponse(allowed=true) vs concurrent Close while runWG.Wait is active.
+	synctest.Test(t, func(t *testing.T) {
 		tmp := t.TempDir()
-		fPath := filepath.Join(tmp, "track2.flac")
-		if err := os.WriteFile(fPath, make([]byte, 256), 0o644); err != nil {
+		shareDir := filepath.Join(tmp, "shares")
+		if err := os.MkdirAll(shareDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(shareDir, "track2.flac"), make([]byte, 256), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		dialer := &fakeDialer{conns: make(map[string]net.Conn)}
@@ -1455,7 +1437,6 @@ func TestHandleTransferResponseConcurrentRetryAndCloseRaceFree(t *testing.T) {
 					closeWG.Go(func() {
 						_ = mgr.Close(ctx)
 					})
-					time.Sleep(5 * time.Millisecond)
 				})
 			},
 		}
@@ -1463,24 +1444,21 @@ func TestHandleTransferResponseConcurrentRetryAndCloseRaceFree(t *testing.T) {
 			Sender: sender,
 			Dialer: dialer,
 			Store:  st,
-			Shares: &fakeShares{files: map[string]string{`music\track2.flac`: fPath}},
+			Shares: &fakeShares{rootDir: shareDir, files: map[string]string{`music\track2.flac`: "track2.flac"}},
 		})
 		mgr.Start(ctx)
-		// Keep a task in runWG briefly so Close stays inside runWG.Wait() while HandleTransferResponse returns.
 		mgr.spawnAsync(func(_ context.Context) {
 			close(holdReady)
 			<-releaseHold
 		})
 		<-holdReady
-		go func() {
-			time.Sleep(15 * time.Millisecond)
-			close(releaseHold)
-		}()
 
 		mgr.HandleQueueUpload(ctx, "bob", "1.2.3.4", `music\track2.flac`)
-		mgr.mu.Lock()
-		tok := mgr.byKey[Key{Dir: DirUpload, Username: "bob", VirtPath: `music\track2.flac`}].Token
-		mgr.mu.Unlock()
+		synctest.Wait()
+		req, ok := findSentMessage(sender.all(), "transfer_req", "bob")
+		if !ok || req.token == 0 {
+			t.Fatalf("expected TransferRequest, got %+v", sender.all())
+		}
 
 		cPeer, cOur := net.Pipe()
 		dialer.mu.Lock()
@@ -1488,24 +1466,23 @@ func TestHandleTransferResponseConcurrentRetryAndCloseRaceFree(t *testing.T) {
 		dialer.mu.Unlock()
 		_ = cPeer.Close()
 
-		mgr.HandleTransferResponse(ctx, "bob", tok, true, "")
+		mgr.HandleTransferResponse(ctx, "bob", req.token, true, "")
+		synctest.Wait()
+		close(releaseHold)
 		closeWG.Wait()
-	}
+	})
 }
 
 type countingDeadlineConn struct {
 	net.Conn
-	mu          sync.Mutex
-	readCalls   int
-	writeCalls  int
-	lastReadDL  time.Time
-	lastWriteDL time.Time
+	mu         sync.Mutex
+	readCalls  int
+	writeCalls int
 }
 
 func (c *countingDeadlineConn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	c.readCalls++
-	c.lastReadDL = t
 	c.mu.Unlock()
 	return c.Conn.SetReadDeadline(t)
 }
@@ -1513,7 +1490,6 @@ func (c *countingDeadlineConn) SetReadDeadline(t time.Time) error {
 func (c *countingDeadlineConn) SetWriteDeadline(t time.Time) error {
 	c.mu.Lock()
 	c.writeCalls++
-	c.lastWriteDL = t
 	c.mu.Unlock()
 	return c.Conn.SetWriteDeadline(t)
 }
@@ -1524,6 +1500,16 @@ type netConnWrapper struct {
 
 func (w *netConnWrapper) NetConn() net.Conn {
 	return w.Conn
+}
+
+type countingReaderFromConn struct {
+	net.Conn
+	readFromCalls atomic.Int64
+}
+
+func (c *countingReaderFromConn) ReadFrom(r io.Reader) (int64, error) {
+	c.readFromCalls.Add(1)
+	return io.Copy(c.Conn, r)
 }
 
 func TestRateLimiterReturnAndUnlimitedFastPath(t *testing.T) {
@@ -1612,124 +1598,173 @@ func TestStreamIdleConnCoarseDeadlines(t *testing.T) {
 	})
 }
 
-func TestUploadTCPBufferedConnSendfileAndDownloadFlushResume(t *testing.T) {
-	tmp := t.TempDir()
-	payload := bytes.Repeat([]byte("solly-transfer-chunk-0123456789abcdef"), 16*1024) // ~640 KiB
-	srcPath := filepath.Join(tmp, "large.flac")
-	if err := os.WriteFile(srcPath, payload, 0o644); err != nil {
-		t.Fatal(err)
+func TestUploadSendfilePathUnthrottledAndThrottled(t *testing.T) {
+	cases := []struct {
+		name      string
+		limitKBps uint64
+		size      int
+	}{
+		{name: "unthrottled", limitKBps: 0, size: 640 * 1024},
+		{name: "throttled", limitKBps: 2048, size: 128 * 1024},
 	}
 
-	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = ln.Close() }()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			shareDir := filepath.Join(tmp, "shares")
+			if err := os.MkdirAll(shareDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			payload := bytes.Repeat([]byte("solly-sendfile-chunk-0123456789!"), tc.size/32)
+			if err := os.WriteFile(filepath.Join(shareDir, "file.flac"), payload, 0o644); err != nil {
+				t.Fatal(err)
+			}
 
-	acceptCh := make(chan net.Conn, 1)
-	go func() {
-		c, acceptErr := ln.Accept()
-		if acceptErr == nil {
-			acceptCh <- c
+			ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = ln.Close() }()
+
+			acceptCh := make(chan net.Conn, 1)
+			go func() {
+				if c, err := ln.Accept(); err == nil {
+					acceptCh <- c
+				}
+			}()
+
+			clientConn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = clientConn.Close() }()
+			serverConn := <-acceptCh
+			defer func() { _ = serverConn.Close() }()
+
+			if _, ok := unwrapNetConn(&netConnWrapper{Conn: serverConn}).(*net.TCPConn); !ok {
+				t.Fatal("expected unwrapNetConn to expose underlying *net.TCPConn")
+			}
+
+			rfConn := &countingReaderFromConn{Conn: serverConn}
+			sender := newFakeSender()
+			dialer := &fakeDialer{conns: map[string]net.Conn{"bob": rfConn}}
+			mgr := newTestManager(t, tmp, func(cfg *Config) {
+				cfg.UploadLimitKBps = tc.limitKBps
+			}, Dependencies{
+				Sender: sender,
+				Dialer: dialer,
+				Shares: &fakeShares{rootDir: shareDir, files: map[string]string{`music\file.flac`: "file.flac"}},
+			})
+			ctx := context.Background()
+			mgr.Start(ctx)
+			defer func() { _ = mgr.Close(ctx) }()
+
+			mgr.HandleQueueUpload(ctx, "bob", "1.2.3.4", `music\file.flac`)
+			<-sender.notify
+			req, ok := findSentMessage(sender.all(), "transfer_req", "bob")
+			if !ok || req.token == 0 {
+				t.Fatalf("expected TransferRequest to bob, got %+v", sender.all())
+			}
+			mgr.HandleTransferResponse(ctx, "bob", req.token, true, "")
+
+			var gotTok [4]byte
+			if _, err := io.ReadFull(clientConn, gotTok[:]); err != nil {
+				t.Fatal(err)
+			}
+			if binary.LittleEndian.Uint32(gotTok[:]) != req.token {
+				t.Fatalf("unexpected token: got %d want %d", binary.LittleEndian.Uint32(gotTok[:]), req.token)
+			}
+			var offBuf [8]byte
+			if _, err := clientConn.Write(offBuf[:]); err != nil {
+				t.Fatal(err)
+			}
+			received := make([]byte, len(payload))
+			if _, err := io.ReadFull(clientConn, received); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(received, payload) {
+				t.Fatal("TCP sendfile upload payload mismatch")
+			}
+			if rfConn.readFromCalls.Load() == 0 {
+				t.Fatal("expected upload to use io.ReaderFrom sendfile path")
+			}
+		})
+	}
+}
+
+func TestDownloadFlushOnPausePreservesResumeOffset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tmp := t.TempDir()
+		mgr := newTestManager(t, tmp, nil, Dependencies{})
+		ctx := context.Background()
+		mgr.Start(ctx)
+		defer func() { _ = mgr.Close(ctx) }()
+
+		dlSnap, pPeer, dlDone := startPipeDownload(t, ctx, mgr, "alice", `music\partial.flac`, 77, 100000)
+		defer func() { _ = pPeer.Close() }()
+
+		part := bytes.Repeat([]byte("z"), 4096)
+		if _, err := pPeer.Write(part); err != nil {
+			t.Fatal(err)
 		}
-	}()
+		// Wait until streamDownload buffers the 4096 bytes and blocks on the next Read.
+		synctest.Wait()
 
-	clientConn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = clientConn.Close() }()
-	serverConn := <-acceptCh
-	defer func() { _ = serverConn.Close() }()
+		if err := mgr.PauseDownload(ctx, dlSnap.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-dlDone; err == nil {
+			t.Fatal("expected paused download stream to return error")
+		}
 
-	if _, ok := unwrapNetConn(&netConnWrapper{Conn: serverConn}).(*net.TCPConn); !ok {
-		t.Fatal("expected unwrapNetConn to expose underlying *net.TCPConn")
-	}
-
-	dialer := &fakeDialer{conns: map[string]net.Conn{
-		"bob": &netConnWrapper{Conn: serverConn},
-	}}
-	mgr := newTestManager(t, tmp, nil, Dependencies{
-		Sender: newFakeSender(),
-		Dialer: dialer,
-		Shares: &fakeShares{files: map[string]string{`music\large.flac`: srcPath}},
+		incPath := filepath.Join(tmp, "inc", incompleteRelName(dlSnap.ID, `music\partial.flac`))
+		info, err := os.Stat(incPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size() != int64(len(part)) {
+			t.Fatalf("expected flushed incomplete file size %d after pause, got %d", len(part), info.Size())
+		}
 	})
-	ctx := context.Background()
-	mgr.Start(ctx)
-	defer func() { _ = mgr.Close(ctx) }()
+}
 
-	mgr.HandleQueueUpload(ctx, "bob", "1.2.3.4", `music\large.flac`)
-	mgr.mu.Lock()
-	tok := mgr.byKey[Key{Dir: DirUpload, Username: "bob", VirtPath: `music\large.flac`}].Token
-	mgr.mu.Unlock()
+func TestDownloadStorageRootOpsAndCopyFallback(t *testing.T) {
+	tmp := t.TempDir()
+	st := newDownloadStorage(filepath.Join(tmp, "dl"), filepath.Join(tmp, "inc"))
 
-	mgr.HandleTransferResponse(ctx, "bob", tok, true, "")
-
-	var gotTokBuf [4]byte
-	if _, err := io.ReadFull(clientConn, gotTokBuf[:]); err != nil {
-		t.Fatal(err)
-	}
-	if binary.LittleEndian.Uint32(gotTokBuf[:]) != tok {
-		t.Fatalf("unexpected token: got %d want %d", binary.LittleEndian.Uint32(gotTokBuf[:]), tok)
-	}
-	var offBuf [8]byte
-	if _, err := clientConn.Write(offBuf[:]); err != nil {
-		t.Fatal(err)
-	}
-	received := make([]byte, len(payload))
-	if _, err := io.ReadFull(clientConn, received); err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(received, payload) {
-		t.Fatal("TCP sendfile upload payload mismatch")
-	}
-
-	// Verify download bufio.Writer flushes buffered <128 KiB tail on mid-transfer pause so resume offset on disk matches.
-	dlSnap, err := mgr.EnqueueDownload(ctx, DownloadRequest{Username: "alice", VirtPath: `music\partial.flac`, Size: 100000})
+	incRoot, err := openOrCreateRoot(st.incDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := mgr.HandleTransferRequest(ctx, "alice", "1.2.3.4", DirUpload, 77, `music\partial.flac`, 100000); !ok {
-		t.Fatal("expected HandleTransferRequest allowed")
-	}
-	pPeer, pOur := net.Pipe()
-	defer func() { _ = pPeer.Close() }()
-	dlDone := make(chan error, 1)
-	go func() {
-		dlDone <- mgr.HandleFileDownloadInit(ctx, "alice", 77, pOur)
-	}()
-	var dlOff [8]byte
-	if _, err := io.ReadFull(pPeer, dlOff[:]); err != nil {
-		t.Fatal(err)
-	}
-	part := bytes.Repeat([]byte("z"), 4096)
-	if _, err := pPeer.Write(part); err != nil {
-		t.Fatal(err)
-	}
-	// Wait briefly for streamDownload to buffer and count the 4096 bytes before pausing.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if snap, ok := mgr.Get(dlSnap.ID); ok && snap.BytesDone == uint64(len(part)) {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if err := mgr.PauseDownload(ctx, dlSnap.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-dlDone; err == nil {
-		t.Fatal("expected paused download stream to return error")
-	}
+	defer func() { _ = incRoot.Close() }()
 
-	mgr.mu.Lock()
-	incPath := mgr.byID[dlSnap.ID].incompletePath
-	mgr.mu.Unlock()
-	info, err := os.Stat(incPath)
+	dlRoot, err := openOrCreateRoot(st.dlDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Size() != int64(len(part)) {
-		t.Fatalf("expected flushed incomplete file size %d after pause, got %d", len(part), info.Size())
+	defer func() { _ = dlRoot.Close() }()
+
+	if err := incRoot.WriteFile("part1.dat", []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dstRel := filepath.Join("Album", "track.flac")
+	if _, err := st.commit("part1.dat", dstRel, 5); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if ok, err := st.existsWithSize(dstRel, 5); err != nil || !ok {
+		t.Fatalf("existsWithSize = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	// Different size on same destination resolves conflict to "track (1).flac" via copyToRoot.
+	if err := incRoot.WriteFile("part2.dat", []byte("hello world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyToRoot(incRoot, "part2.dat", dlRoot, resolveConflictInRoot(dlRoot, dstRel, 11)); err != nil {
+		t.Fatalf("copyToRoot: %v", err)
+	}
+	wantAlt := filepath.Join("Album", "track (1).flac")
+	if ok, err := st.existsWithSize(wantAlt, 11); err != nil || !ok {
+		t.Fatalf("conflict file existsWithSize(%q) = (%v, %v), want (true, nil)", wantAlt, ok, err)
 	}
 }
 
@@ -1818,68 +1853,4 @@ func TestRateLimiterFIFOFairnessPacingCancelAndZeroAlloc(t *testing.T) {
 			t.Fatalf("canceled reservation was not rolled back cleanly, elapsed=%v", elapsed)
 		}
 	})
-}
-
-func TestThrottledTCPUploadUsesSendfilePath(t *testing.T) {
-	tmp := t.TempDir()
-	payload := bytes.Repeat([]byte("throttled-sendfile-check-0123456"), 4*1024) // 128 KiB
-	srcPath := filepath.Join(tmp, "throttled.flac")
-	if err := os.WriteFile(srcPath, payload, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = ln.Close() }()
-
-	acceptCh := make(chan net.Conn, 1)
-	go func() {
-		c, acceptErr := ln.Accept()
-		if acceptErr == nil {
-			acceptCh <- c
-		}
-	}()
-
-	clientConn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = clientConn.Close() }()
-	serverConn := <-acceptCh
-	defer func() { _ = serverConn.Close() }()
-
-	mgr := newTestManager(t, tmp, func(cfg *Config) {
-		cfg.UploadLimitKBps = 2048 // 2 MiB/s throttled sendfile path
-	}, Dependencies{
-		Sender: newFakeSender(),
-		Dialer: &fakeDialer{conns: map[string]net.Conn{"bob": &netConnWrapper{Conn: serverConn}}},
-		Shares: &fakeShares{files: map[string]string{`music\throttled.flac`: srcPath}},
-	})
-	ctx := context.Background()
-	mgr.Start(ctx)
-	defer func() { _ = mgr.Close(ctx) }()
-
-	mgr.HandleQueueUpload(ctx, "bob", "1.2.3.4", `music\throttled.flac`)
-	mgr.mu.Lock()
-	tok := mgr.byKey[Key{Dir: DirUpload, Username: "bob", VirtPath: `music\throttled.flac`}].Token
-	mgr.mu.Unlock()
-	mgr.HandleTransferResponse(ctx, "bob", tok, true, "")
-
-	var gotTok [4]byte
-	if _, err := io.ReadFull(clientConn, gotTok[:]); err != nil {
-		t.Fatal(err)
-	}
-	var offBuf [8]byte
-	if _, err := clientConn.Write(offBuf[:]); err != nil {
-		t.Fatal(err)
-	}
-	received := make([]byte, len(payload))
-	if _, err := io.ReadFull(clientConn, received); err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(received, payload) {
-		t.Fatal("throttled TCP sendfile upload payload mismatch")
-	}
 }

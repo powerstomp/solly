@@ -3,9 +3,7 @@ package transfers
 import (
 	"bufio"
 	"context"
-	"crypto/md5"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -16,7 +14,6 @@ import (
 	"time"
 
 	"github.com/powerstomp/solly/internal/dlpath"
-	"github.com/powerstomp/solly/internal/events"
 )
 
 // DownloadRequest describes a file to enqueue for download from a remote peer.
@@ -41,24 +38,22 @@ func (m *Manager) EnqueueDownload(ctx context.Context, req DownloadRequest) (Sna
 		m.mu.Unlock()
 		return snap, nil
 	}
-
-	dlBaseDir := m.downloadDirLocked()
+	storage := m.storage
 	tmpl := m.dlTmpl
 	m.mu.Unlock()
 
-	relDest, err := dlpath.ExpandRelPath(tmpl, req.Username, req.VirtPath, req.DestSubdir)
+	destRel, err := dlpath.ExpandRelPath(tmpl, req.Username, req.VirtPath, req.DestSubdir)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
-	dlRoot, cleanDLDir, err := dlpath.OpenOrCreateRoot(dlBaseDir)
-	if err != nil {
-		return Snapshot{}, err
+	var alreadyComplete bool
+	if req.Size > 0 && !req.Paused {
+		alreadyComplete, err = storage.existsWithSize(destRel, req.Size)
+		if err != nil {
+			return Snapshot{}, err
+		}
 	}
-	alreadyComplete := req.Size > 0 && dlpath.FileExistsWithSizeInRoot(dlRoot, relDest, req.Size)
-	_ = dlRoot.Close()
-
-	localPath := filepath.Join(cleanDLDir, relDest)
-	incompletePath := m.buildIncompletePath(req.Username, req.VirtPath)
+	localPath := storage.displayPath(destRel)
 
 	m.mu.Lock()
 	if existing, ok := m.byKey[key]; ok {
@@ -70,37 +65,35 @@ func (m *Manager) EnqueueDownload(ctx context.Context, req DownloadRequest) (Sna
 	now := time.Now()
 	m.nextSeq++
 	tr := &Transfer{
-		ID:             makeTransferID(DirDownload, req.Username, req.VirtPath),
-		Dir:            DirDownload,
-		State:          StateQueued,
-		Username:       req.Username,
-		VirtPath:       req.VirtPath,
-		LocalPath:      localPath,
-		Size:           req.Size,
-		CreatedAt:      now,
-		UpdatedAt:      now,
-		seq:            m.nextSeq,
-		incompletePath: incompletePath,
+		ID:        makeTransferID(DirDownload, req.Username, req.VirtPath),
+		Dir:       DirDownload,
+		Username:  req.Username,
+		VirtPath:  req.VirtPath,
+		LocalPath: localPath,
+		Size:      req.Size,
+		CreatedAt: now,
+		destRel:   destRel,
+		seq:       m.nextSeq,
 	}
 
-	if req.Paused {
-		tr.State = StatePaused
-	} else if alreadyComplete {
-		tr.State = StateCompleted
+	initialState := StateQueued
+	switch {
+	case req.Paused:
+		initialState = StatePaused
+	case alreadyComplete:
+		initialState = StateCompleted
 		tr.BytesDone.Store(req.Size)
 	}
 
 	m.byID[tr.ID] = tr
 	m.byKey[key] = tr
+	res := m.transitionLocked(tr, initialState, "")
 	shouldDispatch := tr.State == StateQueued && m.online
-	rec := tr.persistenceRecord()
-	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
-	m.persistUpsertRecord(ctx, rec)
-	m.publishState(ev)
+	m.finishTransition(ctx, res, true)
 	m.notifyDownloadLifecycle("enqueue", req.Username, req.VirtPath)
-	if rec.State == StateCompleted {
+	if res.rec.State == StateCompleted {
 		m.mu.Lock()
 		m.recordCompletedLocked(tr)
 		m.mu.Unlock()
@@ -126,14 +119,9 @@ func (m *Manager) dispatchDownloadRequest(ctx context.Context, tr *Transfer) {
 		return
 	}
 	if !m.isOnline(tr.Username) {
-		tr.State = StatePaused
-		tr.Err = "offline"
-		tr.UpdatedAt = time.Now()
-		rec := tr.persistenceRecord()
-		ev := m.eventPayloadLocked(tr)
+		res := m.transitionLocked(tr, StatePaused, "offline")
 		m.mu.Unlock()
-		m.persistStateRecord(ctx, rec)
-		m.publishState(ev)
+		m.finishTransition(ctx, res, false)
 		return
 	}
 	sender := m.deps.Sender
@@ -150,41 +138,22 @@ func (m *Manager) dispatchDownloadRequest(ctx context.Context, tr *Transfer) {
 		m.mu.Lock()
 		var (
 			changed bool
-			rec     PersistenceRecord
-			ev      events.TransferPayload
+			res     transitionResult
 		)
-		if tr.State == StateQueued && tr.Token == 0 {
-			tr.State = StateErrored
-			tr.Err = err.Error()
-			tr.UpdatedAt = time.Now()
-			rec = tr.persistenceRecord()
-			ev = m.eventPayloadLocked(tr)
+		if tr.isQueuedLocally() {
+			res = m.transitionLocked(tr, StateErrored, err.Error())
 			changed = true
 		}
 		m.mu.Unlock()
 		if changed {
-			m.persistStateRecord(ctx, rec)
-			m.publishState(ev)
+			m.finishTransition(ctx, res, false)
 		}
 	}
 }
 
 // PauseDownload pauses an active or queued download, closing any active socket.
 func (m *Manager) PauseDownload(ctx context.Context, id string) error {
-	m.mu.Lock()
-	tr, ok := m.byID[id]
-	if !ok || tr.Dir != DirDownload {
-		m.mu.Unlock()
-		return ErrTransferNotFound
-	}
-	if tr.State == StateCompleted {
-		m.mu.Unlock()
-		return ErrInvalidState
-	}
-	m.mu.Unlock()
-
-	m.pauseTransferLockedCall(ctx, tr, "")
-	return nil
+	return m.pauseByDir(ctx, DirDownload, id)
 }
 
 // ResumeDownload resumes a paused or errored download.
@@ -203,20 +172,11 @@ func (m *Manager) ResumeDownload(ctx context.Context, id string) error {
 		m.mu.Unlock()
 		return nil
 	}
-	if tr.incompletePath == "" {
-		tr.incompletePath = m.buildIncompletePath(tr.Username, tr.VirtPath)
-	}
-	tr.State = StateQueued
-	tr.Err = ""
-	tr.QueuePos = 0
-	tr.UpdatedAt = time.Now()
+	res := m.transitionLocked(tr, StateQueued, "")
 	shouldDispatch := m.online
-	rec := tr.persistenceRecord()
-	ev := m.eventPayloadLocked(tr)
 	m.mu.Unlock()
 
-	m.persistStateRecord(ctx, rec)
-	m.publishState(ev)
+	m.finishTransition(ctx, res, false)
 	if shouldDispatch {
 		m.spawnAsync(func(bgCtx context.Context) {
 			m.dispatchDownloadRequest(bgCtx, tr)
@@ -232,46 +192,7 @@ func (m *Manager) RetryDownload(ctx context.Context, id string) error {
 
 // RemoveDownload cancels and removes a download from memory and persistent storage.
 func (m *Manager) RemoveDownload(ctx context.Context, id string, deleteIncomplete bool) error {
-	m.mu.Lock()
-	tr, ok := m.byID[id]
-	if !ok {
-		store := m.deps.Store
-		m.mu.Unlock()
-		if hs, hasHist := store.(TransferHistoryStore); hasHist {
-			deleted, err := hs.DeleteTransferByDir(ctx, DirDownload, id)
-			if err != nil {
-				return err
-			}
-			if deleted {
-				return nil
-			}
-		}
-		return ErrTransferNotFound
-	}
-	if tr.Dir != DirDownload {
-		m.mu.Unlock()
-		return ErrTransferNotFound
-	}
-	m.cleanupTransferRuntimeLocked(tr)
-	delete(m.byID, tr.ID)
-	delete(m.byKey, Key{Dir: tr.Dir, Username: tr.Username, VirtPath: tr.VirtPath})
-	incPath := tr.incompletePath
-	incBaseDir := m.incompleteDirLocked()
-	store := m.deps.Store
-	m.mu.Unlock()
-
-	if deleteIncomplete && incPath != "" {
-		if incRoot, _, err := dlpath.OpenOrCreateRoot(incBaseDir); err == nil {
-			if incRel, ok := dlpath.ConfineExistingPath(incBaseDir, incPath); ok {
-				_ = incRoot.Remove(incRel)
-			}
-			_ = incRoot.Close()
-		}
-	}
-	if store != nil {
-		return store.DeleteTransfer(ctx, id)
-	}
-	return nil
+	return m.removeByDir(ctx, DirDownload, id, deleteIncomplete)
 }
 
 // ClearDownloads removes downloads matching any of the given states (or all if states is empty).
@@ -288,21 +209,15 @@ func (m *Manager) ClearDownloadsFiltered(ctx context.Context, userQuery string, 
 func (m *Manager) HandlePlaceInQueueResponse(ctx context.Context, username, virtPath string, place uint32) {
 	m.mu.Lock()
 	tr, ok := m.byKey[Key{Dir: DirDownload, Username: username, VirtPath: virtPath}]
-	if !ok {
+	if !ok || tr.State != StateQueued {
 		m.mu.Unlock()
 		return
 	}
-	if tr.State == StateQueued {
-		tr.QueuePos = place
-		tr.UpdatedAt = time.Now()
-		rec := tr.persistenceRecord()
-		ev := m.eventPayloadLocked(tr)
-		m.mu.Unlock()
-		m.persistStateRecord(ctx, rec)
-		m.publishState(ev)
-		return
-	}
+	tr.QueuePos = place
+	res := m.transitionLocked(tr, StateQueued, tr.Err)
 	m.mu.Unlock()
+
+	m.finishTransition(ctx, res, false)
 }
 
 // HandleTransferRequest processes an incoming TransferRequest from a peer.
@@ -327,44 +242,34 @@ func (m *Manager) HandleTransferRequest(ctx context.Context, username, ip string
 		return false, ReasonCancelled
 	}
 
+	var wipeInc bool
+	var incRel string
+	storage := m.storage
 	if size > 0 {
-		if tr.Size > 0 && tr.Size != size && tr.incompletePath != "" {
+		if tr.Size > 0 && tr.Size != size {
 			// Remote file changed size since queued; wipe partial file to avoid corruption.
-			incBaseDir := m.incompleteDirLocked()
-			if incRoot, _, err := dlpath.OpenOrCreateRoot(incBaseDir); err == nil {
-				if incRel, ok := dlpath.ConfineExistingPath(incBaseDir, tr.incompletePath); ok {
-					_ = incRoot.Remove(incRel)
-				}
-				_ = incRoot.Close()
-			}
+			wipeInc = true
+			incRel = incompleteRelName(tr.ID, tr.VirtPath)
 			tr.BytesDone.Store(0)
 		}
 		tr.Size = size
 	}
 
-	if tr.Token != 0 {
-		delete(m.byToken, peerTokenKey{dir: DirDownload, username: username, token: tr.Token})
-	}
-	tr.Token = token
-	tr.QueuePos = 0
-	tr.Err = ""
-	tr.State = StateQueued
-	tr.UpdatedAt = time.Now()
-	m.byToken[peerTokenKey{dir: DirDownload, username: username, token: token}] = tr
-
-	if tr.awaitingTimer != nil {
-		tr.awaitingTimer.Stop()
-	}
+	m.cleanupSessionLocked(tr)
 	timeout := m.cfg.AwaitingTimeout
-	tr.awaitingTimer = time.AfterFunc(timeout, func() {
+	sess := &transferSession{token: token}
+	sess.awaitingTimer = time.AfterFunc(timeout, func() {
 		m.handleAwaitingTimeout(tr, token)
 	})
-	rec := tr.persistenceRecord()
-	ev := m.eventPayloadLocked(tr)
+	tr.session = sess
+	m.byToken[peerTokenKey{dir: DirDownload, username: username, token: token}] = tr
+	res := m.transitionLocked(tr, StateQueued, "")
 	m.mu.Unlock()
 
-	m.persistStateRecord(ctx, rec)
-	m.publishState(ev)
+	if wipeInc {
+		storage.removeIncomplete(incRel)
+	}
+	m.finishTransition(ctx, res, false)
 	return true, ""
 }
 
@@ -372,55 +277,34 @@ func (m *Manager) HandleTransferRequest(ctx context.Context, username, ip string
 func (m *Manager) HandleUploadDenied(ctx context.Context, username, virtPath, reason string) {
 	m.mu.Lock()
 	tr, ok := m.byKey[Key{Dir: DirDownload, Username: username, VirtPath: virtPath}]
-	if !ok {
-		m.mu.Unlock()
-		return
-	}
-	if tr.State == StateCompleted || tr.State == StateTransferring {
+	if !ok || tr.State == StateCompleted || tr.State == StateTransferring {
 		m.mu.Unlock()
 		return
 	}
 
-	m.cleanupTransferRuntimeLocked(tr)
+	m.cleanupSessionLocked(tr)
+	nextState := StateErrored
 	if reason == ReasonTooManyFiles || reason == ReasonTooManyMegabytes || strings.HasPrefix(reason, "User limit of") {
-		tr.State = StateQueued
-		tr.Err = reason
-	} else {
-		tr.State = StateErrored
-		tr.Err = reason
+		nextState = StateQueued
 	}
-	tr.UpdatedAt = time.Now()
-	rec := tr.persistenceRecord()
-	ev := m.eventPayloadLocked(tr)
+	res := m.transitionLocked(tr, nextState, reason)
 	m.mu.Unlock()
 
-	m.persistStateRecord(ctx, rec)
-	m.publishState(ev)
+	m.finishTransition(ctx, res, false)
 }
 
 // HandleUploadFailed processes a peer UploadFailed message for one of our downloads.
 func (m *Manager) HandleUploadFailed(ctx context.Context, username, virtPath string) {
 	m.mu.Lock()
 	tr, ok := m.byKey[Key{Dir: DirDownload, Username: username, VirtPath: virtPath}]
-	if !ok {
+	if !ok || tr.State == StateCompleted || tr.State == StatePaused {
 		m.mu.Unlock()
 		return
 	}
-	if tr.State == StateCompleted || tr.State == StatePaused {
-		m.mu.Unlock()
-		return
-	}
-	m.cleanupTransferRuntimeLocked(tr)
-	tr.State = StateErrored
-	tr.Err = "upload failed"
-	tr.SpeedBps.Store(0)
-	tr.UpdatedAt = time.Now()
-	rec := tr.persistenceRecord()
-	ev := m.eventPayloadLocked(tr)
+	res := m.transitionLocked(tr, StateErrored, "upload failed")
 	m.mu.Unlock()
 
-	m.persistStateRecord(ctx, rec)
-	m.publishState(ev)
+	m.finishTransition(ctx, res, false)
 }
 
 // HandleIncomingFileConn reads the 4-byte FileTransferInit token on an incoming "F" socket
@@ -438,89 +322,29 @@ func (m *Manager) HandleIncomingFileConn(ctx context.Context, username string, c
 // HandleFileDownloadInit attaches an authenticated "F" socket (with pre-read token)
 // and streams the file starting at the current incomplete file offset.
 func (m *Manager) HandleFileDownloadInit(ctx context.Context, username string, token uint32, conn net.Conn) error {
-	m.mu.Lock()
-	if m.shuttingDown {
-		m.mu.Unlock()
-		_ = conn.Close()
-		return context.Canceled
-	}
-	tr, ok := m.byToken[peerTokenKey{dir: DirDownload, username: username, token: token}]
-	if !ok || tr.activeConn != nil || tr.State != StateQueued || tr.Token != token {
-		m.mu.Unlock()
-		_ = conn.Close()
-		return ErrTransferNotFound
-	}
-	if tr.awaitingTimer != nil {
-		tr.awaitingTimer.Stop()
-		tr.awaitingTimer = nil
-	}
-	if tr.incompletePath == "" {
-		tr.incompletePath = m.buildIncompletePath(tr.Username, tr.VirtPath)
-	}
-
-	dlCtx, cancel := context.WithCancel(ctx)
-	tr.activeConn = conn
-	tr.cancelActive = cancel
-	tr.startedAt = time.Now()
-	incPath := tr.incompletePath
-	incBaseDir := m.incompleteDirLocked()
-	targetSize := tr.Size
-	m.mu.Unlock()
-
-	incRel, ok := dlpath.ConfineExistingPath(incBaseDir, incPath)
-	if !ok {
-		err := fmt.Errorf("incomplete path outside root: %s", incPath)
-		m.failDownloadStream(ctx, tr, conn, err.Error())
+	tr, dlCtx, incRel, storage, targetSize, err := m.prepareDownloadStream(ctx, username, token, conn)
+	if err != nil {
 		return err
 	}
-	incRoot, _, err := dlpath.OpenOrCreateRoot(incBaseDir)
+
+	f, offset, err := storage.openIncomplete(incRel)
 	if err != nil {
 		m.failDownloadStream(ctx, tr, conn, err.Error())
 		return err
 	}
-	defer func() { _ = incRoot.Close() }()
-
-	f, err := incRoot.OpenFile(incRel, os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		m.failDownloadStream(ctx, tr, conn, err.Error())
-		return err
-	}
-
-	offsetInt, err := f.Seek(0, io.SeekEnd)
-	if err != nil {
-		_ = f.Close()
-		m.failDownloadStream(ctx, tr, conn, err.Error())
-		return err
-	}
-	offset := uint64(offsetInt)
 
 	// If incomplete file is already complete on disk, finalize without requesting bytes.
 	if targetSize > 0 && offset >= targetSize {
 		_ = f.Close()
 		_ = conn.Close()
-		_ = incRoot.Close()
-		return m.finalizeDownload(ctx, tr, incPath)
+		return m.finalizeDownload(ctx, tr, incRel)
 	}
 
-	m.mu.Lock()
-	if tr.activeConn != conn {
-		m.mu.Unlock()
+	if err := m.beginDownloadStream(ctx, tr, conn, offset); err != nil {
 		_ = f.Close()
 		_ = conn.Close()
-		return context.Canceled
+		return err
 	}
-	tr.State = StateTransferring
-	m.active[tr.ID] = tr
-	tr.BytesDone.Store(offset)
-	tr.lastTickBytes = offset
-	tr.lastTickAt = time.Now()
-	tr.UpdatedAt = time.Now()
-	rec := tr.persistenceRecord()
-	ev := m.eventPayloadLocked(tr)
-	m.mu.Unlock()
-
-	m.persistStateRecord(ctx, rec)
-	m.publishState(ev)
 
 	// Send 8-byte little-endian FileOffset handshake.
 	var offBuf [8]byte
@@ -531,45 +355,84 @@ func (m *Manager) HandleFileDownloadInit(ctx context.Context, username string, t
 		return err
 	}
 
-	// Stream remaining bytes synchronously or in goroutine?
-	// HandleIncomingFileConn / HandleFileDownloadInit is typically invoked on a per-conn goroutine.
-	// Doing the copy here keeps socket lifecycle direct and backpressure-aware.
 	err = m.streamDownload(dlCtx, tr, conn, f, offset, targetSize)
 	_ = f.Close()
 	_ = conn.Close()
-	_ = incRoot.Close()
 
 	if err != nil {
-		m.mu.Lock()
-		var (
-			changed bool
-			rec     PersistenceRecord
-			ev      events.TransferPayload
-		)
-		wasPaused := tr.State == StatePaused
-		if !wasPaused && tr.activeConn == conn {
-			m.cleanupTransferRuntimeLocked(tr)
-			if errors.Is(err, context.Canceled) {
-				tr.State = StatePaused
-			} else {
-				tr.State = StateErrored
-				tr.Err = err.Error()
-			}
-			tr.SpeedBps.Store(0)
-			tr.UpdatedAt = time.Now()
-			rec = tr.persistenceRecord()
-			ev = m.eventPayloadLocked(tr)
-			changed = true
-		}
-		m.mu.Unlock()
-		if changed {
-			m.persistStateRecord(ctx, rec)
-			m.publishState(ev)
-		}
+		m.finishDownloadError(ctx, tr, conn, err)
 		return err
 	}
+	return m.finalizeDownload(ctx, tr, incRel)
+}
 
-	return m.finalizeDownload(ctx, tr, incPath)
+func (m *Manager) prepareDownloadStream(
+	ctx context.Context,
+	username string,
+	token uint32,
+	conn net.Conn,
+) (tr *Transfer, dlCtx context.Context, incRel string, storage downloadStorage, targetSize uint64, err error) {
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		_ = conn.Close()
+		return nil, nil, "", downloadStorage{}, 0, context.Canceled
+	}
+	tr, ok := m.byToken[peerTokenKey{dir: DirDownload, username: username, token: token}]
+	if !ok || !tr.isAwaitingToken(token) {
+		m.mu.Unlock()
+		_ = conn.Close()
+		return nil, nil, "", downloadStorage{}, 0, ErrTransferNotFound
+	}
+	if tr.session.awaitingTimer != nil {
+		tr.session.awaitingTimer.Stop()
+		tr.session.awaitingTimer = nil
+	}
+	dlCtx, cancel := context.WithCancel(ctx)
+	tr.session.activeConn = conn
+	tr.session.cancelActive = cancel
+	tr.session.startedAt = time.Now()
+	incRel = incompleteRelName(tr.ID, tr.VirtPath)
+	storage = m.storage
+	targetSize = tr.Size
+	m.mu.Unlock()
+	return tr, dlCtx, incRel, storage, targetSize, nil
+}
+
+func (m *Manager) beginDownloadStream(ctx context.Context, tr *Transfer, conn net.Conn, offset uint64) error {
+	m.mu.Lock()
+	if tr.session == nil || tr.session.activeConn != conn {
+		m.mu.Unlock()
+		return context.Canceled
+	}
+	tr.BytesDone.Store(offset)
+	tr.lastTickBytes = offset
+	tr.lastTickAt = time.Now()
+	res := m.transitionLocked(tr, StateTransferring, "")
+	m.mu.Unlock()
+
+	m.finishTransition(ctx, res, false)
+	return nil
+}
+
+func (m *Manager) finishDownloadError(ctx context.Context, tr *Transfer, conn net.Conn, err error) {
+	m.mu.Lock()
+	var (
+		changed bool
+		res     transitionResult
+	)
+	if tr.State != StatePaused && tr.session != nil && tr.session.activeConn == conn {
+		if errors.Is(err, context.Canceled) {
+			res = m.transitionLocked(tr, StatePaused, "")
+		} else {
+			res = m.transitionLocked(tr, StateErrored, err.Error())
+		}
+		changed = true
+	}
+	m.mu.Unlock()
+	if changed {
+		m.finishTransition(ctx, res, false)
+	}
 }
 
 func (m *Manager) streamDownload(ctx context.Context, tr *Transfer, conn net.Conn, f *os.File, offset, targetSize uint64) error {
@@ -639,73 +502,42 @@ func (m *Manager) streamDownload(ctx context.Context, tr *Transfer, conn net.Con
 	return completeIfExact(written, targetSize)
 }
 
-func (m *Manager) finalizeDownload(ctx context.Context, tr *Transfer, incPath string) error {
+func (m *Manager) finalizeDownload(ctx context.Context, tr *Transfer, incRel string) error {
 	m.mu.Lock()
-	destPath := tr.LocalPath
+	destRel := tr.destRel
+	if destRel == "" {
+		var err error
+		destRel, err = dlpath.ExpandRelPath(m.dlTmpl, tr.Username, tr.VirtPath, "")
+		if err != nil {
+			m.mu.Unlock()
+			m.failDownloadStream(ctx, tr, nil, err.Error())
+			return err
+		}
+		tr.destRel = destRel
+	}
 	targetSize := tr.Size
-	dlBaseDir := m.downloadDirLocked()
-	incBaseDir := m.incompleteDirLocked()
+	storage := m.storage
 	username := tr.Username
 	virtPath := tr.VirtPath
 	m.mu.Unlock()
 
-	incRel, incOK := dlpath.ConfineExistingPath(incBaseDir, incPath)
-	destRel, destOK := dlpath.ConfineExistingPath(dlBaseDir, destPath)
-	if !incOK || !destOK {
-		err := errors.New("transfer path escapes configured root")
-		m.failDownloadStream(ctx, tr, nil, err.Error())
-		return err
-	}
-
-	incRoot, _, err := dlpath.OpenOrCreateRoot(incBaseDir)
+	finalRel, err := storage.commit(incRel, destRel, targetSize)
 	if err != nil {
 		m.failDownloadStream(ctx, tr, nil, err.Error())
 		return err
 	}
-	defer func() { _ = incRoot.Close() }()
-
-	dlRoot, cleanDLDir, err := dlpath.OpenOrCreateRoot(dlBaseDir)
-	if err != nil {
-		m.failDownloadStream(ctx, tr, nil, err.Error())
-		return err
-	}
-	defer func() { _ = dlRoot.Close() }()
-
-	if parent := filepath.Dir(destRel); parent != "." && parent != "" {
-		if err := dlRoot.MkdirAll(parent, 0o755); err != nil {
-			m.failDownloadStream(ctx, tr, nil, err.Error())
-			return err
-		}
-	}
-
-	finalRel := dlpath.ResolveConflictInRoot(dlRoot, destRel, targetSize)
-	if !dlpath.FileExistsWithSizeInRoot(dlRoot, finalRel, targetSize) || targetSize == 0 {
-		if err := dlpath.MoveToRoot(incRoot, incRel, dlRoot, finalRel); err != nil {
-			m.failDownloadStream(ctx, tr, nil, err.Error())
-			return err
-		}
-	} else {
-		_ = incRoot.Remove(incRel)
-	}
-	finalPath := filepath.Join(cleanDLDir, finalRel)
+	finalPath := storage.displayPath(finalRel)
 
 	m.mu.Lock()
-	m.cleanupTransferRuntimeLocked(tr)
+	tr.destRel = finalRel
 	tr.LocalPath = finalPath
 	if targetSize > 0 {
 		tr.BytesDone.Store(targetSize)
 	}
-	tr.State = StateCompleted
-	tr.SpeedBps.Store(0)
-	tr.Err = ""
-	tr.QueuePos = 0
-	tr.UpdatedAt = time.Now()
-	rec := tr.persistenceRecord()
-	ev := m.eventPayloadLocked(tr)
+	res := m.transitionLocked(tr, StateCompleted, "")
 	m.mu.Unlock()
 
-	m.persistStateRecord(ctx, rec)
-	m.publishState(ev)
+	m.finishTransition(ctx, res, false)
 	m.mu.Lock()
 	m.recordCompletedLocked(tr)
 	m.mu.Unlock()
@@ -718,107 +550,32 @@ func (m *Manager) failDownloadStream(ctx context.Context, tr *Transfer, conn net
 		_ = conn.Close()
 	}
 	m.mu.Lock()
-	m.cleanupTransferRuntimeLocked(tr)
-	if tr.State != StatePaused {
-		tr.State = StateErrored
-		tr.Err = errMsg
+	if tr.State == StatePaused {
+		m.cleanupSessionLocked(tr)
+		m.mu.Unlock()
+		return
 	}
-	tr.SpeedBps.Store(0)
-	tr.UpdatedAt = time.Now()
-	rec := tr.persistenceRecord()
-	ev := m.eventPayloadLocked(tr)
+	res := m.transitionLocked(tr, StateErrored, errMsg)
 	m.mu.Unlock()
 
-	m.persistStateRecord(ctx, rec)
-	m.publishState(ev)
+	m.finishTransition(ctx, res, false)
 }
 
 func (m *Manager) handleAwaitingTimeout(tr *Transfer, token uint32) {
 	m.mu.Lock()
-	if tr.Token != token || tr.State != StateQueued || tr.activeConn != nil {
+	if !tr.isAwaitingToken(token) {
 		m.mu.Unlock()
 		return
 	}
-	m.cleanupTransferRuntimeLocked(tr)
-	tr.State = StateErrored
-	tr.Err = "connection timeout"
-	tr.SpeedBps.Store(0)
-	tr.UpdatedAt = time.Now()
 	dir := tr.Dir
-	rec := tr.persistenceRecord()
-	ev := m.eventPayloadLocked(tr)
+	res := m.transitionLocked(tr, StateErrored, "connection timeout")
 	m.mu.Unlock()
 
 	ctx := context.Background()
-	m.persistStateRecord(ctx, rec)
-	m.publishState(ev)
-
+	m.finishTransition(ctx, res, false)
 	if dir == DirUpload {
 		m.scheduleUploads(ctx)
 	}
-}
-
-func (m *Manager) pauseTransferLockedCall(ctx context.Context, tr *Transfer, reason string) {
-	m.mu.Lock()
-	if tr.State == StateCompleted || tr.State == StatePaused {
-		m.mu.Unlock()
-		return
-	}
-	wasUpload := tr.Dir == DirUpload
-	m.dequeueUploadLocked(tr)
-	m.cleanupTransferRuntimeLocked(tr)
-	tr.State = StatePaused
-	tr.Err = reason
-	tr.SpeedBps.Store(0)
-	tr.QueuePos = 0
-	tr.UpdatedAt = time.Now()
-	rec := tr.persistenceRecord()
-	ev := m.eventPayloadLocked(tr)
-	m.mu.Unlock()
-
-	m.persistStateRecord(ctx, rec)
-	m.publishState(ev)
-
-	if wasUpload {
-		m.scheduleUploads(ctx)
-	}
-}
-
-func (m *Manager) cleanupTransferRuntimeLocked(tr *Transfer) {
-	delete(m.active, tr.ID)
-	if tr.awaitingTimer != nil {
-		tr.awaitingTimer.Stop()
-		tr.awaitingTimer = nil
-	}
-	if tr.Token != 0 {
-		delete(m.byToken, peerTokenKey{dir: tr.Dir, username: tr.Username, token: tr.Token})
-		tr.Token = 0
-	}
-	if tr.cancelActive != nil {
-		tr.cancelActive()
-		tr.cancelActive = nil
-	}
-	if tr.activeConn != nil {
-		_ = tr.activeConn.Close()
-		tr.activeConn = nil
-	}
-	if tr.Dir == DirUpload && m.uploadActive[tr.Username] == tr {
-		delete(m.uploadActive, tr.Username)
-	}
-}
-
-func (m *Manager) downloadDirLocked() string {
-	if m.cfg.DownloadDir == "" {
-		return "./downloads"
-	}
-	return m.cfg.DownloadDir
-}
-
-func (m *Manager) incompleteDirLocked() string {
-	if m.cfg.IncompleteDir != "" {
-		return m.cfg.IncompleteDir
-	}
-	return filepath.Join(m.downloadDirLocked(), "incomplete")
 }
 
 func (m *Manager) notifyDownloadLifecycle(stage, username, virtPath string) {
@@ -833,27 +590,22 @@ func (m *Manager) notifyDownloadLifecycle(stage, username, virtPath string) {
 	})
 }
 
-func (m *Manager) buildIncompletePath(username, virtPath string) string {
-	incDir := m.incompleteDirLocked()
-	sum := md5.Sum([]byte(virtPath + username))
-	prefix := "INCOMPLETE" + hex.EncodeToString(sum[:])
+func incompleteRelName(id, virtPath string) string {
 	base := dlpath.SanitizeFilename(virtualBasename(virtPath))
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
+	prefix := id + "-"
 	maxStem := max(240-len(prefix)-len(ext), 1)
 	if len(stem) > maxStem {
 		stem = stem[:maxStem]
 	}
-	return filepath.Join(incDir, prefix+stem+ext)
+	return prefix + stem + ext
 }
 
 func virtualBasename(virtPath string) string {
-	normalized := strings.ReplaceAll(virtPath, "\\", "/")
+	normalized := strings.ReplaceAll(virtPath, `\`, "/")
 	parts := strings.Split(normalized, "/")
-	for i := len(parts) - 1; ; i-- {
-		if i < 0 {
-			break
-		}
+	for i := len(parts) - 1; i >= 0; i-- {
 		if parts[i] != "" {
 			return parts[i]
 		}
