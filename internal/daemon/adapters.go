@@ -518,7 +518,7 @@ func (a searchEventAdapter) Publish(typ events.Type, payload any) {
 				Idle:      ev.Idle,
 			})
 			if ev.Idle && ev.HitCount > 0 && strings.HasPrefix(ev.SessionID, wishlistSessionPrefix) {
-				a.d.scheduleWishlistPersist(ev.SessionID)
+				a.d.wishlist.SchedulePersist(ev.SessionID)
 			}
 			return
 		}

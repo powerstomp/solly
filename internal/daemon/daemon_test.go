@@ -186,8 +186,8 @@ func TestDaemonWiringSharesAPIAndShutdown(t *testing.T) {
 	if err := d.Shutdown(shutCtx); err != nil {
 		t.Fatalf("Shutdown failed: %v", err)
 	}
-	if !d.shuttingDown.Load() {
-		t.Fatal("expected shuttingDown=true after Shutdown")
+	if !d.bg.Closing() {
+		t.Fatal("expected Closing=true after Shutdown")
 	}
 	// Calling OnFileSearchRequest after Shutdown must be a safe no-op.
 	d.slskHandlers().OnFileSearchRequest(ctx, slsk.MsgTypeServer, "bob", 1, "miles")
@@ -308,16 +308,14 @@ func TestDaemonWishlistAutoSearchScheduler(t *testing.T) {
 	}
 
 	wishlistStarted := make(chan struct{}, 2)
-	d.wishlistMu.Lock()
-	d.wishlistHook = func(interval time.Duration) {
+	d.wishlist.SetHook(func(interval time.Duration) {
 		if interval == time.Second {
 			select {
 			case wishlistStarted <- struct{}{}:
 			default:
 			}
 		}
-	}
-	d.wishlistMu.Unlock()
+	})
 
 	if err := d.connectNet(); err != nil {
 		t.Fatalf("connectNet: %v", err)
@@ -330,7 +328,7 @@ func TestDaemonWishlistAutoSearchScheduler(t *testing.T) {
 	}
 
 	// Speed up interval locally after server handshake to test 3 round-robin ticks quickly.
-	d.setWishlistInterval(25 * time.Millisecond)
+	d.wishlist.SetInterval(25 * time.Millisecond)
 
 	var got []wishReq
 	deadline := time.After(3 * time.Second)
@@ -851,7 +849,7 @@ func TestDaemonConcurrentLifecycleAndShutdownRaceFree(t *testing.T) {
 				})
 			})
 			wg.Go(func() {
-				d.setWishlistInterval(20 * time.Millisecond)
+				d.wishlist.SetInterval(20 * time.Millisecond)
 			})
 		}
 		wg.Go(func() {

@@ -76,33 +76,15 @@ type Daemon struct {
 	browseMu       sync.Mutex
 	browseCache    atomic.Pointer[browseCache]
 
-	netMu          sync.Mutex
-	netLifecycleMu sync.Mutex
-	netMgr         *slsk.NetManager
-	netErr         string
+	net       *netController
+	rooms     *roomState
+	peers     *peerCache
+	wishlist  *wishlistRunner
+	bg        bgGroup
 
 	excludedPhrases atomic.Pointer[[]string]
-
-	roomsMu        sync.RWMutex
-	joinedRooms    map[string]struct{}
-	availableRooms []api.RoomInfo
-
-	peers *peerCache
-
-	shuttingDown         atomic.Bool
-	searchReplyCh        chan searchReplyTask
-	autoBuddyMu          sync.Mutex
-	wishlistMu           sync.Mutex
-	wishlistCancel       context.CancelFunc
-	wishlistLastID       string
-	wishlistHook         func(time.Duration)
-	wishlistPersistMu    sync.Mutex
-	wishlistPersistedRev map[string]uint64
-	bgMu                 sync.Mutex
-	bgCtx                context.Context
-	bgCancel             context.CancelFunc
-	bgClosed             bool
-	bgWG                 sync.WaitGroup
+	searchReplyCh   chan searchReplyTask
+	autoBuddyMu     sync.Mutex
 }
 
 func New(ctx context.Context, logger *slog.Logger, cfgPath string, cfg config.Config) (*Daemon, error) {
@@ -152,25 +134,26 @@ func New(ctx context.Context, logger *slog.Logger, cfgPath string, cfg config.Co
 	})
 
 	d := &Daemon{
-		log:                  logger,
-		cfgPath:              cfgPath,
-		cfg:                  cfg.Clone(),
-		db:                   db,
-		cacheDB:              cacheDB,
-		broker:               broker,
-		sharesStore:          sharesStore,
-		scanner:              scanner,
-		browseMgr:            browseMgr,
-		policy:               policy,
-		joinedRooms:          make(map[string]struct{}),
-		peers:                newPeerCache(),
-		searchReplyCh:        make(chan searchReplyTask, searchReplyQueueSize),
-		wishlistPersistedRev: make(map[string]uint64),
+		log:           logger,
+		cfgPath:       cfgPath,
+		cfg:           cfg.Clone(),
+		db:            db,
+		cacheDB:       cacheDB,
+		broker:        broker,
+		sharesStore:   sharesStore,
+		scanner:       scanner,
+		browseMgr:     browseMgr,
+		policy:        policy,
+		net:           &netController{},
+		rooms:         newRoomState(),
+		peers:         newPeerCache(),
+		searchReplyCh: make(chan searchReplyTask, searchReplyQueueSize),
 	}
 	d.searchMgr = search.NewManagerWithOptions(search.ManagerOptions{
 		Publisher: searchEventAdapter{d: d},
 	})
-	if err := d.restoreWishlists(ctx); err != nil {
+	d.wishlist = newWishlistRunner(logger, db, d.searchMgr, &d.bg, d.currentNet)
+	if err := d.wishlist.Restore(ctx); err != nil {
 		_ = cacheDB.Close()
 		_ = db.Close()
 		broker.Close()
@@ -210,12 +193,7 @@ func (d *Daemon) SetDebug(enabled bool) {
 
 // Start launches background workers and optionally initiates share scan and Soulseek login.
 func (d *Daemon) Start(ctx context.Context, noConnect, noScan bool) {
-	bgCtx, cancel := context.WithCancel(context.Background())
-	d.bgMu.Lock()
-	d.bgCtx = bgCtx
-	d.bgCancel = cancel
-	d.bgClosed = false
-	d.bgMu.Unlock()
+	bgCtx := d.bg.Start()
 
 	d.transferMgr.Start(bgCtx)
 	d.spawnBackground(func(ctx context.Context) {
@@ -248,18 +226,10 @@ func (d *Daemon) Start(ctx context.Context, noConnect, noScan bool) {
 
 func (d *Daemon) Shutdown(ctx context.Context) error {
 	// 1. Stop admitting background/search tasks immediately before closing sockets.
-	d.shuttingDown.Store(true)
-	d.bgMu.Lock()
-	d.bgClosed = true
-	bgCancel := d.bgCancel
-	d.bgMu.Unlock()
+	d.bg.BeginShutdown()
 
 	// 2. Cancel background tickers/scans and close Soulseek sockets before waiting.
-	d.log.Info("disconnecting from Soulseek")
-	d.setWishlistInterval(0)
-	if bgCancel != nil {
-		bgCancel()
-	}
+	d.wishlist.Stop()
 	var firstErr error
 	if err := d.disconnectNet(); err != nil {
 		firstErr = err
@@ -267,8 +237,8 @@ func (d *Daemon) Shutdown(ctx context.Context) error {
 	if err := d.transferMgr.Close(ctx); err != nil && firstErr == nil {
 		firstErr = err
 	}
-	d.bgWG.Wait()
-	d.persistDirtyWishlists(ctx)
+	d.bg.Wait()
+	d.wishlist.PersistDirty(ctx)
 
 	// 4. Flush pending SQLite writes and close databases.
 	if d.cacheDB != nil {
@@ -405,32 +375,11 @@ func (d *Daemon) rebuildBrowseCache(cat *shares.ShareCatalog, revealBuddy bool) 
 }
 
 func (d *Daemon) spawnBackground(fn func(context.Context)) bool {
-	d.bgMu.Lock()
-	if d.shuttingDown.Load() || d.bgClosed {
-		d.bgMu.Unlock()
-		return false
-	}
-	parent := d.bgCtx
-	if parent == nil {
-		parent = context.Background()
-	}
-	if parent.Err() != nil {
-		d.bgMu.Unlock()
-		return false
-	}
-	d.bgWG.Go(func() {
-		fn(parent)
-	})
-	d.bgMu.Unlock()
-	return true
+	return d.bg.Spawn(fn)
 }
 
 func (d *Daemon) dispatchAsync(timeout time.Duration, fn func(context.Context)) {
-	d.spawnBackground(func(parent context.Context) {
-		ctx, cancel := context.WithTimeout(parent, timeout)
-		defer cancel()
-		fn(ctx)
-	})
+	d.bg.Dispatch(timeout, fn)
 }
 
 func (d *Daemon) setExcludedPhrases(phrases []string) {
@@ -471,7 +420,7 @@ func (d *Daemon) runSearchReplyWorker(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case task := <-d.searchReplyCh:
-			if d.shuttingDown.Load() || task.nm == nil {
+			if d.bg.Closing() || task.nm == nil {
 				continue
 			}
 			debugEnabled := d.log.Enabled(ctx, slog.LevelDebug)
@@ -546,346 +495,18 @@ func (d *Daemon) runSearchReplyWorker(ctx context.Context) {
 }
 
 func (d *Daemon) currentNet() *slsk.NetManager {
-	d.netMu.Lock()
-	defer d.netMu.Unlock()
-	return d.netMgr
-}
-
-func (d *Daemon) lifecycleContext() context.Context {
-	d.bgMu.Lock()
-	bg := d.bgCtx
-	d.bgMu.Unlock()
-	if bg != nil {
-		return bg
-	}
-	return context.Background()
+	return d.net.Current()
 }
 
 func (d *Daemon) connectNet() error {
-	d.netLifecycleMu.Lock()
-	defer d.netLifecycleMu.Unlock()
-
-	if d.shuttingDown.Load() {
-		return fmt.Errorf("%w: daemon is shutting down", api.ErrUnavailable)
-	}
-	cfg := d.snapshotConfig()
-	if cfg.NeedSetup() {
-		return fmt.Errorf("%w: username and password are required", api.ErrInvalidInput)
-	}
-
-	var stale *slsk.NetManager
-	d.netMu.Lock()
-	if d.netMgr != nil {
-		st := d.netMgr.State()
-		if st != slsk.StateAuthFailed && st != slsk.StateDisconnected && st != slsk.StateShuttingDown {
-			d.netMu.Unlock()
-			return nil
-		}
-		stale = d.netMgr
-		d.netMgr = nil
-	}
-	d.netMu.Unlock()
-	if stale != nil {
-		_ = stale.Close()
-	}
-
-	if d.shuttingDown.Load() {
-		return fmt.Errorf("%w: daemon is shutting down", api.ErrUnavailable)
-	}
-
-	d.netMu.Lock()
-	if d.netMgr != nil {
-		d.netMu.Unlock()
-		return nil
-	}
-	listenAddr := fmt.Sprintf(":%d", cfg.ListenPort)
-	nm := slsk.NewNetManager(slsk.Config{
-		ServerAddr:           cfg.ServerAddr,
-		Username:             cfg.Username,
-		Password:             cfg.Password,
-		ListenAddr:           listenAddr,
-		MaxPeers:             cfg.MaxPeers,
-		MaxBrowseFrameBytes:  uint32(max(cfg.MaxBrowseFrameMB, 0)) << 20,
-		MaxDecompressedBytes: int64(max(cfg.MaxBrowseDecompressedMB, 0)) << 20,
-		StrictResponseFilter: true,
-		Logger:               d.log,
-	}, d.slskHandlers())
-	d.netMgr = nm
-	d.netErr = ""
-	d.netMu.Unlock()
-
-	d.log.Info("connecting to Soulseek", "server", cfg.ServerAddr, "slsk_port", cfg.ListenPort)
-	if err := nm.Start(d.lifecycleContext()); err != nil {
-		d.netMu.Lock()
-		if d.netMgr == nm {
-			d.netMgr = nil
-			d.netErr = err.Error()
-		}
-		d.netMu.Unlock()
-		return err
-	}
-	return nil
+	return d.net.Connect(d.bg.Context(), d.bg.Closing, d.snapshotConfig(), d.slskHandlers(), d.log)
 }
 
 func (d *Daemon) disconnectNet() error {
-	d.netLifecycleMu.Lock()
-	defer d.netLifecycleMu.Unlock()
-
-	d.netMu.Lock()
-	nm := d.netMgr
-	d.netMgr = nil
-	d.netErr = ""
-	d.netMu.Unlock()
-
-	if nm == nil {
-		return nil
-	}
-	d.log.Info("disconnecting from Soulseek")
-	d.setWishlistInterval(0)
-	d.transferMgr.SetOnline(context.Background(), false)
-	return nm.Close()
-}
-
-func (d *Daemon) setWishlistInterval(interval time.Duration) {
-	parent := d.lifecycleContext()
-	d.wishlistMu.Lock()
-	if d.wishlistCancel != nil {
-		d.wishlistCancel()
-		d.wishlistCancel = nil
-	}
-	if interval <= 0 || d.shuttingDown.Load() {
-		d.wishlistMu.Unlock()
-		return
-	}
-	loopCtx, cancel := context.WithCancel(parent)
-	d.wishlistCancel = cancel
-	hook := d.wishlistHook
-	d.wishlistMu.Unlock()
-
-	if hook != nil {
-		hook(interval)
-	}
-	if !d.spawnBackground(func(_ context.Context) {
-		d.runWishlistLoop(loopCtx, interval)
-	}) {
-		cancel()
-	}
-}
-
-func (d *Daemon) runWishlistLoop(ctx context.Context, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			d.runNextWishlistSearch(ctx)
-		}
-	}
-}
-
-func (d *Daemon) runNextWishlistSearch(ctx context.Context) {
-	if d.shuttingDown.Load() {
-		return
-	}
-	nm := d.currentNet()
-	if nm == nil || nm.State() != slsk.StateOnline {
-		return
-	}
-
-	entries, err := d.db.ListWishlists(ctx)
-	if err != nil || len(entries) == 0 {
-		return
-	}
-
-	d.wishlistMu.Lock()
-	entry, ok := pickNextAutoWishlist(entries, d.wishlistLastID)
-	if ok {
-		d.wishlistLastID = entry.ID
-	}
-	d.wishlistMu.Unlock()
-	if !ok {
-		return
-	}
-
-	sess, prevToken, err := d.searchMgr.EnsureWishlistSession(wishlistSessionPrefix+entry.ID, entry.Query)
-	if err != nil {
-		return
-	}
-	if prevToken != 0 {
-		nm.UnregisterSearchToken(prevToken)
-	}
-	if err := nm.SendServer(ctx, &slsk.WishlistSearch{
-		Token:      sess.Token,
-		SearchTerm: sess.Query,
-	}); err != nil && ctx.Err() == nil {
-		d.log.Warn("send wishlist search", "id", entry.ID, "err", err)
-	}
-}
-
-func pickNextAutoWishlist(entries []store.WishlistEntry, lastID string) (store.WishlistEntry, bool) {
-	n := len(entries)
-	if n == 0 {
-		return store.WishlistEntry{}, false
-	}
-	start := 0
-	if lastID != "" {
-		for i, e := range entries {
-			if e.ID == lastID {
-				start = (i + 1) % n
-				break
-			}
-		}
-	}
-	for i := range n {
-		cand := entries[(start+i)%n]
-		if cand.AutoSearch && strings.TrimSpace(cand.Query) != "" {
-			return cand, true
-		}
-	}
-	return store.WishlistEntry{}, false
-}
-
-func (d *Daemon) scheduleWishlistPersist(sessID string) {
-	d.spawnBackground(func(ctx context.Context) {
-		d.persistWishlistSession(ctx, sessID)
-	})
-}
-
-func (d *Daemon) persistDirtyWishlists(ctx context.Context) {
-	for _, sum := range d.searchMgr.List() {
-		if strings.HasPrefix(sum.ID, wishlistSessionPrefix) && sum.HitCount > 0 {
-			d.persistWishlistSession(ctx, sum.ID)
-		}
-	}
-}
-
-func (d *Daemon) persistWishlistSession(ctx context.Context, sessID string) {
-	wID, ok := strings.CutPrefix(sessID, wishlistSessionPrefix)
-	if !ok || wID == "" {
-		return
-	}
-	sess, found := d.searchMgr.Get(sessID)
-	if !found || sess.Mode != search.ModeWishlist {
-		return
-	}
-
-	resps, rev, lastHitAt := sess.ExportResponses(maxPersistedWishlistHits)
-	if len(resps) == 0 {
-		return
-	}
-
-	d.wishlistPersistMu.Lock()
-	if rev <= d.wishlistPersistedRev[wID] {
-		d.wishlistPersistMu.Unlock()
-		return
-	}
-	d.wishlistPersistMu.Unlock()
-
-	seenAt := lastHitAt
-	if seenAt.IsZero() {
-		seenAt = time.Now().UTC()
-	}
-	rows := make([]store.WishlistResultRecord, 0, len(resps)*4)
-	for _, pr := range resps {
-		for _, f := range pr.Files {
-			rows = append(rows, store.WishlistResultRecord{
-				WishlistID:    wID,
-				Username:      pr.Username,
-				Country:       pr.Country,
-				UploadSpeed:   pr.UploadSpeed,
-				QueueLen:      pr.QueueLen,
-				SlotAvailable: pr.SlotAvailable,
-				VirtPath:      f.VirtPath,
-				Size:          f.Size,
-				Duration:      f.Duration,
-				Bitrate:       f.Bitrate,
-				SampleRate:    f.SampleRate,
-				BitDepth:      f.BitDepth,
-				IsVBR:         f.IsVBR,
-				IsPrivate:     f.IsPrivate,
-				SeenAt:        seenAt,
-			})
-		}
-	}
-	if err := d.db.UpsertWishlistResults(ctx, wID, rows, maxPersistedWishlistHits); err != nil {
-		if ctx.Err() == nil {
-			d.log.Debug("persist wishlist results", "wishlist_id", wID, "err", err)
-		}
-		return
-	}
-
-	d.wishlistPersistMu.Lock()
-	if rev > d.wishlistPersistedRev[wID] {
-		d.wishlistPersistedRev[wID] = rev
-	}
-	d.wishlistPersistMu.Unlock()
-}
-
-func (d *Daemon) clearWishlistPersistedResults(ctx context.Context, wishlistID string) {
-	d.wishlistPersistMu.Lock()
-	delete(d.wishlistPersistedRev, wishlistID)
-	d.wishlistPersistMu.Unlock()
-	if err := d.db.DeleteWishlistResults(ctx, wishlistID); err != nil && ctx.Err() == nil {
-		d.log.Warn("clear wishlist persisted results", "wishlist_id", wishlistID, "err", err)
-	}
-}
-
-func (d *Daemon) restoreWishlists(ctx context.Context) error {
-	entries, err := d.db.ListWishlists(ctx)
-	if err != nil {
-		return err
-	}
-	for _, w := range entries {
-		rows, err := d.db.ListWishlistResults(ctx, w.ID)
-		if err != nil {
-			return err
-		}
-		if len(rows) == 0 {
-			continue
-		}
-		sess, _, err := d.searchMgr.EnsureWishlistSession(wishlistSessionPrefix+w.ID, w.Query)
-		if err != nil {
-			continue
-		}
-		var (
-			resps     []search.PeerResponse
-			byPeer    = make(map[string]int)
-			lastHitAt time.Time
-		)
-		for _, r := range rows {
-			idx, ok := byPeer[r.Username]
-			if !ok {
-				idx = len(resps)
-				byPeer[r.Username] = idx
-				resps = append(resps, search.PeerResponse{
-					Username:      r.Username,
-					Country:       r.Country,
-					UploadSpeed:   r.UploadSpeed,
-					QueueLen:      r.QueueLen,
-					SlotAvailable: r.SlotAvailable,
-				})
-			}
-			resps[idx].Files = append(resps[idx].Files, search.ResponseFile{
-				VirtPath:   r.VirtPath,
-				Size:       r.Size,
-				Duration:   r.Duration,
-				Bitrate:    r.Bitrate,
-				SampleRate: r.SampleRate,
-				BitDepth:   r.BitDepth,
-				IsVBR:      r.IsVBR,
-				IsPrivate:  r.IsPrivate,
-			})
-			if r.SeenAt.After(lastHitAt) {
-				lastHitAt = r.SeenAt
-			}
-		}
-		sess.Restore(resps, lastHitAt)
-		d.wishlistPersistedRev[w.ID] = sess.Summary().Revision
-	}
-	return nil
+	return d.net.Disconnect(func() {
+		d.wishlist.Stop()
+		d.transferMgr.SetOnline(context.Background(), false)
+	}, d.log)
 }
 
 func (d *Daemon) beginShareScan(ctx context.Context) error {
@@ -955,18 +576,11 @@ func (d *Daemon) rescanShares(ctx context.Context, force bool) error {
 func (d *Daemon) slskHandlers() slsk.Handlers {
 	return slsk.Handlers{
 		OnStateChange: func(state slsk.ConnState, err error) {
-			d.netMu.Lock()
-			if err != nil {
-				d.netErr = err.Error()
-			} else if state == slsk.StateOnline || state == slsk.StateDisconnected {
-				d.netErr = ""
-			}
-			errText := d.netErr
-			d.netMu.Unlock()
+			errText := d.net.RecordTransition(state, err)
 
 			cfg := d.snapshotConfig()
 			if state != slsk.StateOnline {
-				d.setWishlistInterval(0)
+				d.wishlist.Stop()
 			}
 			d.transferMgr.SetOnline(context.Background(), state == slsk.StateOnline)
 
@@ -1019,7 +633,7 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 		},
 
 		OnFileSearchRequest: func(ctx context.Context, source slsk.MessageType, username string, token uint32, query string) {
-			if d.shuttingDown.Load() {
+			if d.bg.Closing() {
 				return
 			}
 			nm := d.currentNet()
@@ -1034,7 +648,7 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 		},
 
 		OnFileSearchResponse: func(username string, msg *slsk.FileSearchResponse) {
-			if d.shuttingDown.Load() {
+			if d.bg.Closing() {
 				return
 			}
 			d.log.Debug("received outbound search response", "user", username, "token", msg.Token, "public", len(msg.PublicFiles), "private", len(msg.PrivateFiles), "slot_available", msg.SlotAvailable)
@@ -1142,7 +756,7 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 
 		OnWishlistInterval: func(seconds uint32) {
 			d.log.Debug("wishlist search interval updated", "seconds", seconds)
-			d.setWishlistInterval(time.Duration(seconds) * time.Second)
+			d.wishlist.SetInterval(time.Duration(seconds) * time.Second)
 		},
 
 		OnQueueUpload: func(username string, addr netip.AddrPort, msg *slsk.QueueUpload) {
@@ -1284,15 +898,11 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 		},
 
 		OnJoinRoom: func(msg *slsk.JoinRoom) {
-			d.roomsMu.Lock()
-			d.joinedRooms[msg.RoomName] = struct{}{}
-			d.roomsMu.Unlock()
+			d.rooms.Join(msg.RoomName)
 		},
 
 		OnLeaveRoom: func(room string) {
-			d.roomsMu.Lock()
-			delete(d.joinedRooms, room)
-			d.roomsMu.Unlock()
+			d.rooms.Leave(room)
 		},
 
 		OnRoomList: func(msg *slsk.RoomList) {
@@ -1301,9 +911,7 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 			for _, r := range msg.Rooms {
 				rooms = append(rooms, api.RoomInfo{Name: r.Name, Users: r.NumUsers})
 			}
-			d.roomsMu.Lock()
-			d.availableRooms = rooms
-			d.roomsMu.Unlock()
+			d.rooms.SetAvailable(rooms)
 		},
 
 		OnUserStatus: func(msg *slsk.GetUserStatus) {

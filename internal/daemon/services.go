@@ -136,10 +136,7 @@ type connService struct {
 
 func (s connService) Status(_ context.Context) api.StatusSnapshot {
 	cfg := s.d.snapshotConfig()
-	s.d.netMu.Lock()
-	errText := s.d.netErr
-	nm := s.d.netMgr
-	s.d.netMu.Unlock()
+	nm, errText := s.d.net.Snapshot()
 
 	st := slsk.StateDisconnected
 	var lp uint16
@@ -393,7 +390,7 @@ func (s searchService) StopSearch(ctx context.Context, id string) error {
 	}
 	s.d.searchMgr.Remove(id)
 	if wID, isWish := strings.CutPrefix(id, wishlistSessionPrefix); isWish {
-		s.d.clearWishlistPersistedResults(ctx, wID)
+		s.d.wishlist.ClearPersistedResults(ctx, wID)
 	}
 	return nil
 }
@@ -581,7 +578,7 @@ func (s searchService) UpsertWishlist(ctx context.Context, req api.CreateWishlis
 		}
 		s.d.searchMgr.Remove(sessID)
 		if sess.Query != entry.Query {
-			s.d.clearWishlistPersistedResults(ctx, entry.ID)
+			s.d.wishlist.ClearPersistedResults(ctx, entry.ID)
 		}
 	}
 	dto := api.WishlistDTO{
@@ -610,9 +607,7 @@ func (s searchService) DeleteWishlist(ctx context.Context, id string) error {
 		}
 		s.d.searchMgr.Remove(sessID)
 	}
-	s.d.wishlistPersistMu.Lock()
-	delete(s.d.wishlistPersistedRev, id)
-	s.d.wishlistPersistMu.Unlock()
+	s.d.wishlist.ForgetPersistedRev(id)
 	return nil
 }
 
@@ -1054,17 +1049,7 @@ type chatService struct {
 }
 
 func (s chatService) ListRooms(ctx context.Context) (api.RoomsSnapshot, error) {
-	s.d.roomsMu.RLock()
-	joined := make([]string, 0, len(s.d.joinedRooms))
-	for r := range s.d.joinedRooms {
-		joined = append(joined, r)
-	}
-	slices.Sort(joined)
-	avail := slices.Clone(s.d.availableRooms)
-	s.d.roomsMu.RUnlock()
-	if avail == nil {
-		avail = []api.RoomInfo{}
-	}
+	joined, avail := s.d.rooms.Snapshot()
 	pmPeers, err := s.d.db.ListPrivateMessagePeers(ctx)
 	if err != nil {
 		return api.RoomsSnapshot{}, err
@@ -1087,9 +1072,7 @@ func (s chatService) JoinRoom(ctx context.Context, room string) error {
 	if err := nm.SendServer(ctx, &slsk.JoinRoom{RoomName: room}); err != nil {
 		return err
 	}
-	s.d.roomsMu.Lock()
-	s.d.joinedRooms[room] = struct{}{}
-	s.d.roomsMu.Unlock()
+	s.d.rooms.Join(room)
 	return nil
 }
 
@@ -1101,9 +1084,7 @@ func (s chatService) LeaveRoom(ctx context.Context, room string) error {
 	if err := nm.SendServer(ctx, &slsk.LeaveRoom{RoomName: room}); err != nil {
 		return err
 	}
-	s.d.roomsMu.Lock()
-	delete(s.d.joinedRooms, room)
-	s.d.roomsMu.Unlock()
+	s.d.rooms.Leave(room)
 	return nil
 }
 
