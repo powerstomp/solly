@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Debounced, PersistedState, resource, watch } from 'runed';
+  import { fade, fly } from 'svelte/transition';
+  import { Debounced, PersistedState, PressedKeys, resource, watch } from 'runed';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import {
     AlertCircle,
@@ -8,6 +9,7 @@
     ChevronRight,
     FolderDown,
     FolderOpen,
+    FolderTree,
     Info,
     LoaderCircle,
     MessageSquare,
@@ -39,8 +41,9 @@
     folderLeafName,
     limitIncludingChild,
   } from '$lib/stores/browseTree';
+  import { layout } from '$lib/stores/layout.svelte';
   import { router } from '$lib/stores/router.svelte';
-  import { sse } from '$lib/stores/sse.svelte';
+  import { useSseEvent } from '$lib/stores/sseHooks';
   import { toasts } from '$lib/stores/toast.svelte';
   import { transfersStore } from '$lib/stores/transfers.svelte';
   import { userInfoModal } from '$lib/stores/userInfo.svelte';
@@ -54,6 +57,7 @@
   let treeSearchInput = $state('');
   const debouncedTreeSearch = new Debounced(() => treeSearchInput.trim(), 200);
   let treeSearchQuery = $derived(treeSearchInput.trim() ? debouncedTreeSearch.current : '');
+  let mobileTreeOpen = $state(false);
 
   const rememberedPaths = new Map<string, string>();
 
@@ -65,6 +69,13 @@
   let resizingTree = $state(false);
   let resizeStartX = 0;
   let resizeStartWidth = 360;
+
+  const keys = new PressedKeys();
+  keys.onKeys(['Escape'], () => {
+    if (mobileTreeOpen) {
+      mobileTreeOpen = false;
+    }
+  });
 
   function clampTreeWidth(px: number): number {
     return Math.max(220, Math.min(640, Math.round(px)));
@@ -159,13 +170,11 @@
     { lazy: true },
   );
 
-  $effect(() => {
-    return sse.on('browse.updated', (ev) => {
-      // Avoid aborting an in-flight children request that is already waiting for this tree.
-      if (ev.username === activeUser && !childrenRes.loading) {
-        void childrenRes.refetch();
-      }
-    });
+  useSseEvent('browse.updated', (ev) => {
+    // Avoid aborting an in-flight children request that is already waiting for this tree.
+    if (ev.username === activeUser && !childrenRes.loading) {
+      void childrenRes.refetch();
+    }
   });
 
   async function loadFolderChildren(user: string, path: string): Promise<void> {
@@ -221,11 +230,9 @@
   }
 
   const childrenRes = resource(
-    () => ({ user: activeUser, path: currentPath, seq: refreshSeq }),
+    () => (activeUser ? { user: activeUser, path: currentPath, seq: refreshSeq } : null),
     async (params, _prev, { signal }) => {
-      if (!params.user) {
-        return null;
-      }
+      if (!params) return null;
       const refresh = forceNextRefresh;
       forceNextRefresh = false;
       const res = await unwrap(
@@ -238,8 +245,9 @@
           signal,
         }),
       );
-      if (activeUser === params.user) {
-        childrenByParent.set(params.path, res.subfolders ?? []);
+      if (activeUser !== params.user) return res;
+      childrenByParent.set(params.path, res.subfolders ?? []);
+      if (params.path) {
         void syncTreeForPath(params.user, params.path);
       }
       return res;
@@ -247,11 +255,9 @@
   );
 
   const searchTreeRes = resource(
-    () => ({ user: activeUser, q: treeSearchQuery }),
+    () => (activeUser && treeSearchQuery ? { user: activeUser, q: treeSearchQuery } : null),
     async (params, _prev, { signal }) => {
-      if (!params.user || !params.q) {
-        return null;
-      }
+      if (!params) return null;
       return unwrap(
         searchBrowseUser({
           path: { username: params.user },
@@ -275,6 +281,7 @@
 
   function enterFolder(folderPath: string): void {
     currentPath = folderPath;
+    mobileTreeOpen = false;
     if (activeUser) {
       rememberedPaths.set(activeUser, folderPath);
     }
@@ -297,6 +304,7 @@
     activeUser = '';
     currentPath = '';
     usernameInput = '';
+    mobileTreeOpen = false;
     resetTreeState();
     router.navigate('browse', undefined, true);
     toasts.success(`Closed browse session for ${target}`);
@@ -417,6 +425,23 @@
   let currentFolderName = $derived(folderLeafName(currentPath));
 </script>
 
+{#snippet treePane()}
+  <BrowseTreePane
+    {currentPath}
+    {hasExpanded}
+    showFilter={rootFolders.length > 0 || childrenByParent.size > 1}
+    {folderFilterInput}
+    folderFilterActive={Boolean(folderFilter.trim())}
+    loadingRoot={loadingDirs.has('')}
+    {treeRows}
+    {downloadingFolder}
+    onEnterFolder={enterFolder}
+    onCollapseTree={collapseTree}
+    onFolderFilterChange={(v) => (folderFilterInput = v)}
+    onTreeClick={handleTreeClick}
+  />
+{/snippet}
+
 <PageFrame label="Browse peer shares" onSubmit={openUser}>
   {#snippet toolbar()}
     <input
@@ -435,44 +460,54 @@
       <button
         type="button"
         class="btn"
+        class:btn-icon={layout.isMobile}
         disabled={childrenRes.loading}
         onclick={handleRefresh}
         title="Fetch a fresh share list from this peer"
+        aria-label="Refresh shares"
       >
         <span class:spin={childrenRes.loading}>
           <RefreshCw size={13} />
         </span>
-        {childrenRes.loading ? 'Loading...' : 'Refresh'}
+        {#if !layout.isMobile}
+          {childrenRes.loading ? 'Loading...' : 'Refresh'}
+        {/if}
       </button>
 
       <button
         type="button"
         class="btn"
+        class:btn-icon={layout.isMobile}
         title="View peer info & relationship"
+        aria-label="User info"
         onclick={() => void userInfoModal.open(activeUser, currentPath)}
       >
         <Info size={13} />
-        User Info
+        {#if !layout.isMobile}User Info{/if}
       </button>
 
       <button
         type="button"
         class="btn"
+        class:btn-icon={layout.isMobile}
         title="Open direct message with peer"
+        aria-label="Message peer"
         onclick={() => router.navigate('chat', { pm: activeUser })}
       >
         <MessageSquare size={13} />
-        Message
+        {#if !layout.isMobile}Message{/if}
       </button>
 
       <button
         type="button"
         class="btn btn-ghost"
+        class:btn-icon={layout.isMobile}
         title="Unload browse cache and close session"
+        aria-label="Close browse session"
         onclick={() => void closeActiveBrowse()}
       >
         <X size={13} />
-        Close
+        {#if !layout.isMobile}Close{/if}
       </button>
 
       <div class="spacer"></div>
@@ -489,7 +524,7 @@
             Queueing...
           {:else}
             <FolderDown size={13} />
-            Download Current Folder
+            {layout.isMobile ? 'Download Folder' : 'Download Current Folder'}
           {/if}
         </button>
       {/if}
@@ -498,6 +533,17 @@
 
   {#if activeUser}
     <nav class="path-bar" aria-label="Folder breadcrumbs">
+      {#if layout.isMobile}
+        <button
+          type="button"
+          class="btn btn-sm"
+          aria-expanded={mobileTreeOpen}
+          onclick={() => (mobileTreeOpen = !mobileTreeOpen)}
+        >
+          <FolderTree size={13} />
+          Folders
+        </button>
+      {/if}
       <button
         type="button"
         class="btn btn-sm"
@@ -573,33 +619,26 @@
           </div>
         </EmptyState>
       {:else}
-        <div class="browse-split" style:--tree-width="{clampTreeWidth(treeWidth.current)}px">
-          <BrowseTreePane
-            {currentPath}
-            {hasExpanded}
-            showFilter={rootFolders.length > 0 || childrenByParent.size > 1}
-            {folderFilterInput}
-            folderFilterActive={Boolean(folderFilter.trim())}
-            loadingRoot={loadingDirs.has('')}
-            {treeRows}
-            {downloadingFolder}
-            onEnterFolder={enterFolder}
-            onCollapseTree={collapseTree}
-            onFolderFilterChange={(v) => (folderFilterInput = v)}
-            onTreeClick={handleTreeClick}
-          />
+        <div
+          class="browse-split"
+          class:mobile={layout.isMobile}
+          style:--tree-width="{clampTreeWidth(treeWidth.current)}px"
+        >
+          {#if !layout.isMobile}
+            {@render treePane()}
 
-          <button
-            type="button"
-            class="split-resizer"
-            class:dragging={resizingTree}
-            aria-label="Resize folder pane"
-            onpointerdown={startTreeResize}
-            onpointermove={moveTreeResize}
-            onpointerup={stopTreeResize}
-            onpointercancel={stopTreeResize}
-            onkeydown={keyTreeResize}
-          ></button>
+            <button
+              type="button"
+              class="split-resizer"
+              class:dragging={resizingTree}
+              aria-label="Resize folder pane"
+              onpointerdown={startTreeResize}
+              onpointermove={moveTreeResize}
+              onpointerup={stopTreeResize}
+              onpointercancel={stopTreeResize}
+              onkeydown={keyTreeResize}
+            ></button>
+          {/if}
 
           <BrowseFilesPane
             {treeSearchQuery}
@@ -624,6 +663,36 @@
             onDownloadFile={downloadFile}
           />
         </div>
+
+        {#if layout.isMobile && mobileTreeOpen}
+          <div
+            class="tree-drawer-backdrop"
+            role="presentation"
+            transition:fade={{ duration: 140 }}
+            onclick={() => (mobileTreeOpen = false)}
+          ></div>
+          <div
+            class="tree-drawer"
+            role="dialog"
+            aria-label="Folder directory"
+            transition:fly={{ x: -24, duration: 180 }}
+          >
+            <div class="tree-drawer-head">
+              <strong>Folders</strong>
+              <button
+                type="button"
+                class="btn btn-sm btn-ghost btn-icon"
+                aria-label="Close folder drawer"
+                onclick={() => (mobileTreeOpen = false)}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div class="tree-drawer-body">
+              {@render treePane()}
+            </div>
+          </div>
+        {/if}
       {/if}
     </div>
   {:else}
@@ -638,13 +707,15 @@
 
 <style>
   .user-input {
-    width: 16rem;
+    width: 15rem;
+    flex: 0 1 15rem;
   }
 
   .path-bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 0.55rem;
+    gap: 0.45rem;
     padding: 0.4rem 0.875rem;
     border-bottom: 1px solid var(--color-border);
     background-color: var(--color-bg);
@@ -658,7 +729,7 @@
     flex-wrap: nowrap;
     overflow-x: auto;
     gap: 0.2rem;
-    flex: 1;
+    flex: 1 1 10rem;
     min-width: 0;
   }
 
@@ -685,8 +756,8 @@
   .crumb {
     border: none;
     background: transparent;
-    padding: 0.15rem 0.35rem;
-    border-radius: 4px;
+    padding: 0.2rem 0.38rem;
+    border-radius: var(--radius-xs);
     color: var(--color-accent);
     font-size: 12.5px;
     max-width: 22rem;
@@ -731,6 +802,10 @@
     min-height: 0;
   }
 
+  .browse-split.mobile {
+    grid-template-columns: 1fr;
+  }
+
   .split-resizer {
     border: none;
     padding: 0;
@@ -738,7 +813,7 @@
     width: 5px;
     cursor: col-resize;
     background-color: var(--color-border);
-    transition: background-color 120ms ease;
+    transition: background-color var(--dur-fast) var(--ease-out);
   }
 
   .split-resizer:hover,
@@ -748,14 +823,55 @@
     outline: none;
   }
 
+  .tree-drawer-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 42;
+    background-color: var(--color-backdrop);
+  }
+
+  .tree-drawer {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: min(86vw, 23rem);
+    z-index: 48;
+    background-color: var(--color-surface);
+    border-right: 1px solid var(--color-border-strong);
+    box-shadow: var(--shadow-modal);
+    display: flex;
+    flex-direction: column;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .tree-drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.55rem 0.75rem;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .tree-drawer-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
   @media (max-width: 760px) {
-    .browse-split {
-      grid-template-columns: 1fr;
-      grid-template-rows: 13rem 1fr;
+    .user-input {
+      flex: 1 1 9rem;
     }
 
-    .split-resizer {
-      display: none;
+    .path-bar {
+      padding: 0.45rem 0.75rem;
+    }
+
+    .share-search-box {
+      width: 100%;
     }
   }
 </style>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { TextareaAutosize, watch } from 'runed';
   import { FolderOpen, LoaderCircle, MessageSquare, RefreshCw, User, X } from '@lucide/svelte';
   import ModalDialog from '$lib/components/ModalDialog.svelte';
   import StatusBadge from '$lib/components/StatusBadge.svelte';
@@ -6,14 +7,39 @@
   import { formatSpeed } from '$lib/utils/format';
 
   let noteDraft = $state('');
+  let noteDirty = $state(false);
+  let noteEl = $state<HTMLTextAreaElement | undefined>();
 
-  $effect(() => {
-    noteDraft = userInfoModal.peer?.note ?? '';
+  new TextareaAutosize({
+    element: () => noteEl,
+    input: () => noteDraft,
+    maxHeight: 110,
   });
+
+  watch(
+    () => [userInfoModal.isOpen, userInfoModal.username] as const,
+    ([open]) => {
+      if (open) {
+        noteDirty = false;
+        noteDraft = userInfoModal.peer?.note ?? '';
+      }
+    },
+  );
+
+  watch(
+    () => userInfoModal.peer?.note,
+    (serverNote) => {
+      if (!noteDirty) {
+        noteDraft = serverNote ?? '';
+      }
+    },
+    { lazy: true },
+  );
 
   async function handleSaveNote(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     await userInfoModal.saveNote(noteDraft);
+    noteDirty = false;
   }
 </script>
 
@@ -82,7 +108,7 @@
       <span>Loading peer details...</span>
     </div>
   {:else if userInfoModal.error && !userInfoModal.peer}
-    <p class="error-text">{userInfoModal.error}</p>
+    <p class="modal-error" role="alert">{userInfoModal.error}</p>
   {:else if userInfoModal.peer}
     {@const peer = userInfoModal.peer}
     <div class="modal-body">
@@ -130,12 +156,13 @@
         <label class="fg">
           <span>Note</span>
           <div class="note-row">
-            <input
+            <textarea
+              bind:this={noteEl}
               class="field grow"
-              type="text"
+              rows={1}
               bind:value={noteDraft}
-              placeholder="Reason or note about this user..."
-            />
+              oninput={() => (noteDirty = true)}
+              placeholder="Reason or note about this user..."></textarea>
             <button type="submit" class="btn btn-sm btn-primary" disabled={userInfoModal.saving}>
               Save
             </button>
@@ -145,7 +172,7 @@
     </div>
   {/if}
 
-  <footer class="modal-actions">
+  {#snippet footer()}
     <button type="button" class="btn btn-sm" onclick={() => userInfoModal.openBrowse()}>
       <FolderOpen size={13} />
       {userInfoModal.browsePath ? 'Browse Folder' : 'Browse Shares'}
@@ -154,7 +181,7 @@
       <MessageSquare size={13} />
       Send PM
     </button>
-  </footer>
+  {/snippet}
 </ModalDialog>
 
 <style>
@@ -176,7 +203,7 @@
   .avatar-fallback {
     width: 2.75rem;
     height: 2.75rem;
-    border-radius: 8px;
+    border-radius: var(--radius-md);
     flex-shrink: 0;
   }
 
@@ -237,7 +264,7 @@
     white-space: pre-wrap;
     word-break: break-word;
     padding: 0.65rem 0.75rem;
-    border-radius: 7px;
+    border-radius: var(--radius-md);
     background-color: var(--color-bg);
     border: 1px solid var(--color-border);
     font-size: 12.5px;
@@ -254,38 +281,11 @@
     gap: 0.4rem;
   }
 
-  .error-text {
-    margin: 0;
-    color: var(--color-danger);
-    font-size: 12.5px;
-  }
-
   .flag-row,
   .note-row {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 0.45rem;
     flex-wrap: wrap;
-  }
-
-  .fg {
-    display: flex;
-    flex-direction: column;
-    gap: 0.3rem;
-    font-size: 12px;
-    color: var(--color-text-muted);
-  }
-
-  .grow {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .modal-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 0.5rem;
-    border-top: 1px solid var(--color-border);
-    padding-top: 0.75rem;
   }
 </style>

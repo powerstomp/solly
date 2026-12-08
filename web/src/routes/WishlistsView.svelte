@@ -12,15 +12,15 @@
     startSearch,
     upsertWishlist,
   } from '$lib/api/generated/sdk.gen';
-  import type { WishlistDto } from '$lib/api/generated/types.gen';
+  import type { SearchHistoryDto, WishlistDto } from '$lib/api/generated/types.gen';
   import { router } from '$lib/stores/router.svelte';
-  import { sse } from '$lib/stores/sse.svelte';
+  import { useSseEvent } from '$lib/stores/sseHooks';
   import { toasts } from '$lib/stores/toast.svelte';
-  import { formatTimestamp } from '$lib/utils/format';
+  import { formatDateTime, formatFullDateTime } from '$lib/utils/format';
 
-  let runningQuery = $state('');
   let newQuery = $state('');
   let autoSearch = $state(true);
+  let runningQuery = $state('');
 
   const dataRes = resource(
     () => null,
@@ -30,8 +30,8 @@
         unwrap(listSearchHistory({ query: { limit: 100 }, signal })),
       ]);
       return {
-        wishlists: wRes.items ?? [],
-        history: hRes.items ?? [],
+        wishlists: wRes.items ?? ([] as WishlistDto[]),
+        history: hRes.items ?? ([] as SearchHistoryDto[]),
       };
     },
     { once: true },
@@ -50,10 +50,8 @@
     },
   );
 
-  $effect(() => {
-    return sse.on('wishlist.updated', () => {
-      void dataRes.refetch();
-    });
+  useSseEvent('wishlist.updated', () => {
+    void dataRes.refetch();
   });
 
   async function addWishlist(event: SubmitEvent): Promise<void> {
@@ -160,21 +158,28 @@
               <li class="item-row">
                 <div class="item-main">
                   <strong>{w.query}</strong>
-                  <span class="muted">Created {formatTimestamp(w.created_at)}</span>
+                  <span class="muted">
+                    Created
+                    <time datetime={w.created_at} title={formatFullDateTime(w.created_at)}>
+                      {formatDateTime(w.created_at)}
+                    </time>
+                  </span>
                 </div>
                 <div class="item-actions">
                   <button
                     type="button"
                     class="btn btn-sm"
                     class:btn-primary={w.auto_search}
+                    aria-pressed={w.auto_search}
                     onclick={() => toggleAuto(w)}
                   >
                     {w.auto_search ? 'Auto: On' : 'Auto: Off'}
                   </button>
                   <button
                     type="button"
-                    class="btn btn-sm btn-primary"
+                    class="btn btn-sm btn-primary btn-icon"
                     title="Search now"
+                    aria-label="Search {w.query} now"
                     disabled={runningQuery === w.query}
                     onclick={() => runQuery(w.query)}
                   >
@@ -186,8 +191,9 @@
                   </button>
                   <button
                     type="button"
-                    class="btn btn-sm btn-danger"
+                    class="btn btn-sm btn-danger btn-icon"
                     title="Delete wishlist"
+                    aria-label="Delete wishlist {w.query}"
                     onclick={() => removeWishlist(w.id)}
                   >
                     <Trash2 size={12} />
@@ -220,13 +226,20 @@
               <li class="item-row">
                 <div class="item-main">
                   <span>{h.query}</span>
-                  <span class="muted">{formatTimestamp(h.last_used_at)}</span>
+                  <time
+                    class="muted"
+                    datetime={h.last_used_at}
+                    title={formatFullDateTime(h.last_used_at)}
+                  >
+                    {formatDateTime(h.last_used_at)}
+                  </time>
                 </div>
                 <div class="item-actions">
                   <button
                     type="button"
-                    class="btn btn-sm btn-primary"
+                    class="btn btn-sm btn-primary btn-icon"
                     title="Run search"
+                    aria-label="Run search for {h.query}"
                     disabled={runningQuery === h.query}
                     onclick={() => runQuery(h.query)}
                   >
@@ -238,8 +251,9 @@
                   </button>
                   <button
                     type="button"
-                    class="btn btn-sm"
+                    class="btn btn-sm btn-icon"
                     title="Remove entry"
+                    aria-label="Remove history entry {h.query}"
                     onclick={() => removeHistory(h.query)}
                   >
                     <Trash2 size={12} />
@@ -255,10 +269,6 @@
 </PageFrame>
 
 <style>
-  .grow {
-    flex: 1;
-  }
-
   .checkbox-label {
     display: inline-flex;
     align-items: center;
@@ -308,7 +318,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.75rem;
+    flex-wrap: wrap;
+    gap: 0.5rem 0.75rem;
     padding: 0.55rem 0.875rem;
     border-bottom: 1px solid var(--color-border);
   }
@@ -317,20 +328,18 @@
     display: flex;
     flex-direction: column;
     min-width: 0;
+    flex: 1;
   }
 
   .item-actions {
     display: inline-flex;
     gap: 0.35rem;
+    flex-shrink: 0;
   }
 
-  .muted,
   .empty {
     color: var(--color-text-dim);
     font-size: 12px;
-  }
-
-  .empty {
     padding: 1.5rem;
     text-align: center;
   }
@@ -338,6 +347,7 @@
   @media (max-width: 820px) {
     .split-grid {
       grid-template-columns: 1fr;
+      padding: 0.75rem;
     }
   }
 </style>

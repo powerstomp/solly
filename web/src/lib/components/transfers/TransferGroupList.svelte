@@ -2,9 +2,6 @@
   import type { Snippet } from 'svelte';
   import {
     ArrowDownUp,
-    ChevronDown,
-    ChevronRight,
-    Folder,
     FolderSearch,
     Pause,
     Play,
@@ -13,7 +10,9 @@
     Trash2,
   } from '@lucide/svelte';
   import EmptyState from '$lib/components/EmptyState.svelte';
+  import FolderGroupBlock from '$lib/components/FolderGroupBlock.svelte';
   import TransferProgress from '$lib/components/transfers/TransferProgress.svelte';
+  import UserGroupCard from '$lib/components/UserGroupCard.svelte';
   import type { Snapshot } from '$lib/api/generated/types.gen';
   import { router } from '$lib/stores/router.svelte';
   import type {
@@ -22,8 +21,7 @@
     TransferUserGroup,
   } from '$lib/stores/transferGrouping';
   import { transfersStore } from '$lib/stores/transfers.svelte';
-  import { userInfoModal } from '$lib/stores/userInfo.svelte';
-  import { folderParts, formatBytes, formatPercent, formatSpeed } from '$lib/utils/format';
+  import { formatBytes, formatPercent, formatSpeed } from '$lib/utils/format';
 
   interface Props {
     direction: 'download' | 'upload';
@@ -117,45 +115,22 @@
       {@const userPausable = idsForStates(userItems, ['transferring', 'queued'])}
       {@const userResumable = idsForStates(userItems, ['paused'])}
       {@const userRetryable = idsForStates(userItems, ['errored'])}
-      <section class="group-card">
-        <div class="transfer-grid group-user-header">
-          <div class="group-left">
-            <button
-              type="button"
-              class="group-toggle-btn"
-              aria-expanded={!userCollapsed}
-              aria-label={userCollapsed ? `Expand ${ug.username}` : `Collapse ${ug.username}`}
-              onclick={() => onToggleUser(ug.username)}
-            >
-              {#if userCollapsed}
-                <ChevronRight size={14} />
-              {:else}
-                <ChevronDown size={14} />
-              {/if}
-            </button>
+      <UserGroupCard
+        username={ug.username}
+        collapsed={userCollapsed}
+        headerClass="transfer-grid group-user-header"
+        leftClass="group-left"
+        onToggle={() => onToggleUser(ug.username)}
+      >
+        {#snippet summary()}
+          <span class="meta tabular-nums">
+            {ug.folders.length} folder{ug.folders.length === 1 ? '' : 's'} · {ug.fileCount}
+            file{ug.fileCount === 1 ? '' : 's'}
+          </span>
+          <span class="badge">{formatCountSummary(ug.counts)}</span>
+        {/snippet}
 
-            <button
-              type="button"
-              class="user-link user-title"
-              onclick={() => void userInfoModal.open(ug.username)}
-            >
-              {ug.username}
-            </button>
-
-            <button
-              type="button"
-              class="group-summary-trigger"
-              aria-expanded={!userCollapsed}
-              onclick={() => onToggleUser(ug.username)}
-            >
-              <span class="meta tabular-nums">
-                {ug.folders.length} folder{ug.folders.length === 1 ? '' : 's'} · {ug.fileCount}
-                file{ug.fileCount === 1 ? '' : 's'}
-              </span>
-              <span class="badge">{formatCountSummary(ug.counts)}</span>
-            </button>
-          </div>
-
+        {#snippet extra()}
           <div class="col-prog">
             <TransferProgress
               pct={userPct}
@@ -166,7 +141,7 @@
             />
           </div>
 
-          <span class="col-speed tabular-nums speed-col" class:muted={ug.speedBps === 0}>
+          <span class="col-speed tabular-nums speed-col" class:dim={ug.speedBps === 0}>
             {ug.speedBps > 0 ? formatSpeed(ug.speedBps) : '—'}
           </span>
 
@@ -220,152 +195,126 @@
               <Trash2 size={12} />
             </button>
           </span>
-        </div>
+        {/snippet}
 
-        {#if !userCollapsed}
-          <div class="group-folders-list">
-            {#each ug.folders as fg (fg.key)}
-              {@const folderCollapsed = isFolderCollapsed(fg)}
-              {@const folderPct = formatPercent(fg.bytesDone, fg.totalSize)}
-              {@const folderTone = progressTone(fg.counts, folderPct)}
-              {@const parts = folderParts(fg.folder)}
-              {@const folderPausable = idsForStates(fg.items, ['transferring', 'queued'])}
-              {@const folderResumable = idsForStates(fg.items, ['paused'])}
-              {@const folderRetryable = idsForStates(fg.items, ['errored'])}
-              <div class="group-folder-block">
-                <div class="transfer-grid folder-header group-folder-header">
+        {#each ug.folders as fg (fg.key)}
+          {@const folderCollapsed = isFolderCollapsed(fg)}
+          {@const folderPct = formatPercent(fg.bytesDone, fg.totalSize)}
+          {@const folderTone = progressTone(fg.counts, folderPct)}
+          {@const folderPausable = idsForStates(fg.items, ['transferring', 'queued'])}
+          {@const folderResumable = idsForStates(fg.items, ['paused'])}
+          {@const folderRetryable = idsForStates(fg.items, ['errored'])}
+          <FolderGroupBlock
+            dir={fg.folder}
+            collapsed={folderCollapsed}
+            headerClass="transfer-grid tf-folder-header group-folder-header"
+            triggerClass="group-summary-trigger group-left"
+            onToggle={() => onToggleFolder(fg)}
+          >
+            {#snippet meta()}
+              <span class="meta">
+                {fg.items.length} file{fg.items.length === 1 ? '' : 's'}
+              </span>
+              <span class="badge">{formatCountSummary(fg.counts)}</span>
+            {/snippet}
+
+            {#snippet extra()}
+              <div class="col-prog">
+                <TransferProgress
+                  pct={folderPct}
+                  tone={folderTone}
+                  label="{folderPct.toFixed(0)}% ({formatBytes(fg.bytesDone)} / {formatBytes(
+                    fg.totalSize,
+                  )})"
+                />
+              </div>
+
+              <span class="col-speed tabular-nums speed-col" class:dim={fg.speedBps === 0}>
+                {fg.speedBps > 0 ? formatSpeed(fg.speedBps) : '—'}
+              </span>
+
+              <span class="col-act row-actions">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost btn-icon"
+                  title="Browse folder"
+                  aria-label="Browse folder"
+                  onclick={() =>
+                    router.navigate('browse', {
+                      user: fg.username,
+                      ...(fg.folder !== '(root)' ? { path: fg.folder } : {}),
+                    })}
+                >
+                  <FolderSearch size={12} />
+                </button>
+                {#if folderPausable.length > 0}
                   <button
                     type="button"
-                    class="group-summary-trigger group-left"
-                    aria-expanded={!folderCollapsed}
-                    onclick={() => onToggleFolder(fg)}
+                    class="btn btn-sm btn-ghost btn-icon"
+                    title="Pause folder"
+                    aria-label="Pause folder"
+                    onclick={() =>
+                      void transfersStore.batchAction(direction, folderPausable, 'pause')}
                   >
-                    <span class="group-toggle-btn" aria-hidden="true">
-                      {#if folderCollapsed}
-                        <ChevronRight size={13} />
-                      {:else}
-                        <ChevronDown size={13} />
-                      {/if}
-                    </span>
-
-                    <span class="group-folder-icon" aria-hidden="true">
-                      <Folder size={13} />
-                    </span>
-                    <span class="group-folder-label" title={fg.folder}>
-                      <strong class="group-folder-name">{parts.name}</strong>
-                      {#if parts.parent}
-                        <span class="group-folder-parent folder-parent-mono">{parts.parent}</span>
-                      {/if}
-                    </span>
-
-                    <span class="group-folder-meta tabular-nums">
-                      <span class="meta">
-                        {fg.items.length} file{fg.items.length === 1 ? '' : 's'}
-                      </span>
-                      <span class="badge">{formatCountSummary(fg.counts)}</span>
-                    </span>
+                    <Pause size={12} />
                   </button>
-
-                  <div class="col-prog">
-                    <TransferProgress
-                      pct={folderPct}
-                      tone={folderTone}
-                      label="{folderPct.toFixed(0)}% ({formatBytes(fg.bytesDone)} / {formatBytes(
-                        fg.totalSize,
-                      )})"
-                    />
-                  </div>
-
-                  <span class="col-speed tabular-nums speed-col" class:muted={fg.speedBps === 0}>
-                    {fg.speedBps > 0 ? formatSpeed(fg.speedBps) : '—'}
-                  </span>
-
-                  <span class="col-act row-actions">
-                    <button
-                      type="button"
-                      class="btn btn-sm btn-ghost btn-icon"
-                      title="Browse folder"
-                      aria-label="Browse folder"
-                      onclick={() =>
-                        router.navigate('browse', {
-                          user: fg.username,
-                          ...(fg.folder !== '(root)' ? { path: fg.folder } : {}),
-                        })}
-                    >
-                      <FolderSearch size={12} />
-                    </button>
-                    {#if folderPausable.length > 0}
-                      <button
-                        type="button"
-                        class="btn btn-sm btn-ghost btn-icon"
-                        title="Pause folder"
-                        aria-label="Pause folder"
-                        onclick={() =>
-                          void transfersStore.batchAction(direction, folderPausable, 'pause')}
-                      >
-                        <Pause size={12} />
-                      </button>
-                    {/if}
-                    {#if folderResumable.length > 0}
-                      <button
-                        type="button"
-                        class="btn btn-sm btn-ghost btn-icon"
-                        title="Resume folder"
-                        aria-label="Resume folder"
-                        onclick={() =>
-                          void transfersStore.batchAction(direction, folderResumable, 'resume')}
-                      >
-                        <Play size={12} />
-                      </button>
-                    {/if}
-                    {#if folderRetryable.length > 0}
-                      <button
-                        type="button"
-                        class="btn btn-sm btn-ghost btn-icon"
-                        title="Retry errored in folder"
-                        aria-label="Retry errored in folder"
-                        onclick={() =>
-                          void transfersStore.batchAction(direction, folderRetryable, 'retry')}
-                      >
-                        <RotateCcw size={12} />
-                      </button>
-                    {/if}
-                    <button
-                      type="button"
-                      class="btn btn-sm btn-danger btn-icon"
-                      title="Remove folder"
-                      aria-label="Remove folder"
-                      onclick={() =>
-                        void transfersStore.batchAction(
-                          direction,
-                          fg.items.map((i) => i.id),
-                          'remove',
-                          true,
-                        )}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </span>
-                </div>
-
-                {#if !folderCollapsed}
-                  <div class="file-rows">
-                    {#each fg.items as item (item.id)}
-                      <div class="transfer-grid file-row">
-                        <div class="col-file">{@render fileCell(item)}</div>
-                        <div class="col-state">{@render stateCell(item)}</div>
-                        <div class="col-prog">{@render progressCell(item)}</div>
-                        <div class="col-speed">{@render speedCell(item)}</div>
-                        <div class="col-act">{@render actionsCell(item)}</div>
-                      </div>
-                    {/each}
-                  </div>
                 {/if}
-              </div>
-            {/each}
-          </div>
-        {/if}
-      </section>
+                {#if folderResumable.length > 0}
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost btn-icon"
+                    title="Resume folder"
+                    aria-label="Resume folder"
+                    onclick={() =>
+                      void transfersStore.batchAction(direction, folderResumable, 'resume')}
+                  >
+                    <Play size={12} />
+                  </button>
+                {/if}
+                {#if folderRetryable.length > 0}
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost btn-icon"
+                    title="Retry errored in folder"
+                    aria-label="Retry errored in folder"
+                    onclick={() =>
+                      void transfersStore.batchAction(direction, folderRetryable, 'retry')}
+                  >
+                    <RotateCcw size={12} />
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-danger btn-icon"
+                  title="Remove folder"
+                  aria-label="Remove folder"
+                  onclick={() =>
+                    void transfersStore.batchAction(
+                      direction,
+                      fg.items.map((i) => i.id),
+                      'remove',
+                      true,
+                    )}
+                >
+                  <Trash2 size={12} />
+                </button>
+              </span>
+            {/snippet}
+
+            <div class="file-rows">
+              {#each fg.items as item (item.id)}
+                <div class="transfer-grid file-row">
+                  <div class="col-file">{@render fileCell(item)}</div>
+                  <div class="col-state">{@render stateCell(item)}</div>
+                  <div class="col-prog">{@render progressCell(item)}</div>
+                  <div class="col-speed">{@render speedCell(item)}</div>
+                  <div class="col-act">{@render actionsCell(item)}</div>
+                </div>
+              {/each}
+            </div>
+          </FolderGroupBlock>
+        {/each}
+      </UserGroupCard>
     {/each}
   {/if}
 </div>
@@ -382,7 +331,7 @@
   }
 
   /* Shared 5-column track across user, folder, and file rows so progress bars align vertically */
-  .transfer-grid {
+  :global(.transfer-grid) {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 7rem 12.5rem 5.5rem 7.25rem;
     align-items: center;
@@ -390,12 +339,16 @@
     padding: 0.45rem 0.625rem;
   }
 
-  .group-left {
+  :global(.transfer-grid .group-left) {
     grid-column: 1 / 3;
     display: flex;
     align-items: center;
     gap: 0.45rem;
     min-width: 0;
+  }
+
+  :global(.tf-folder-header) {
+    padding-left: 1.35rem;
   }
 
   .col-file {
@@ -423,17 +376,6 @@
     justify-content: flex-end;
   }
 
-  .row-actions {
-    display: inline-flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 0.25rem;
-  }
-
-  .folder-header {
-    padding-left: 1.35rem;
-  }
-
   .file-rows {
     display: flex;
     flex-direction: column;
@@ -444,6 +386,7 @@
     padding-bottom: 0.35rem;
     border-bottom: 1px solid var(--color-border);
     font-size: 12.5px;
+    transition: background-color var(--dur-fast) var(--ease-out);
   }
 
   .file-row:last-child {
@@ -454,23 +397,13 @@
     background-color: var(--color-surface-hover);
   }
 
-  .user-title {
-    font-weight: 600;
-    flex-shrink: 0;
-  }
-
-  .folder-parent-mono {
-    max-width: 14rem;
-    font-family: var(--font-mono);
-  }
-
   .meta {
     font-size: 11.5px;
     color: var(--color-text-muted);
     white-space: nowrap;
   }
 
-  .muted {
+  .dim {
     color: var(--color-text-dim);
   }
 
@@ -480,34 +413,38 @@
   }
 
   @media (max-width: 820px) {
-    .transfer-grid {
+    :global(.transfer-grid) {
       grid-template-columns: minmax(0, 1fr) auto auto;
       gap: 0.35rem 0.5rem;
     }
 
-    .group-left {
+    :global(.transfer-grid .group-left) {
       grid-column: 1 / -1;
       flex-wrap: wrap;
     }
 
+    :global(.tf-folder-header) {
+      padding-left: 0.75rem;
+    }
+
     .col-file {
       grid-column: 1 / -1;
-      padding-left: 1.5rem;
+      padding-left: 1.15rem;
     }
 
     .col-state {
       grid-column: 1;
-      padding-left: 1.5rem;
+      padding-left: 1.15rem;
     }
 
-    .folder-header .col-prog,
-    .group-user-header .col-prog {
+    :global(.tf-folder-header .col-prog),
+    :global(.group-user-header .col-prog) {
       grid-column: 1 / 3;
     }
 
     .col-prog {
       grid-column: 2;
-      min-width: 7.5rem;
+      min-width: 7rem;
     }
 
     .col-speed {

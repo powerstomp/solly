@@ -1,9 +1,11 @@
 <script lang="ts">
-  import { FolderDown, FolderOpen, LoaderCircle, RefreshCw, X } from '@lucide/svelte';
+  import { untrack } from 'svelte';
+  import { resource, watch } from 'runed';
   import { SvelteSet } from 'svelte/reactivity';
+  import { FolderDown, FolderOpen, LoaderCircle, RefreshCw, X } from '@lucide/svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import ModalDialog from '$lib/components/ModalDialog.svelte';
-  import { isAbortError, unwrap } from '$lib/api/client';
+  import { unwrap } from '$lib/api/client';
   import { browseUserFolder, downloadBrowseFolder } from '$lib/api/generated/sdk.gen';
   import type { RemoteFileDto, SearchHitDto } from '$lib/api/generated/types.gen';
   import { router } from '$lib/stores/router.svelte';
@@ -21,6 +23,29 @@
     onQueued?: (count: number) => void;
   }
 
+  const AUDIO_EXTS = new Set([
+    'flac',
+    'wav',
+    'aiff',
+    'aif',
+    'alac',
+    'ape',
+    'wv',
+    'dsf',
+    'dff',
+    'mp3',
+    'ogg',
+    'opus',
+    'aac',
+    'm4a',
+    'wma',
+  ]);
+
+  function leafName(path: string): string {
+    const clean = path.replace(/[\\/]+$/, '');
+    return folderLeaf(clean) || clean || '(root)';
+  }
+
   let {
     open,
     username,
@@ -31,32 +56,8 @@
     onQueued,
   }: Props = $props();
 
-  const AUDIO_EXTS = new Set([
-    'flac',
-    'wav',
-    'alac',
-    'aiff',
-    'aif',
-    'ape',
-    'wv',
-    'dsf',
-    'dff',
-    'mp3',
-    'opus',
-    'ogg',
-    'oga',
-    'aac',
-    'm4a',
-    'wma',
-  ]);
-
-  let loading = $state(false);
   let queueing = $state(false);
-  let loadError = $state('');
-  let usingFallback = $state(false);
-  let resolvedPath = $state('');
   let destSubdir = $state('');
-  let files = $state<RemoteFileDto[]>([]);
   let reloadSeq = $state(0);
 
   const selectedNames = new SvelteSet<string>();
@@ -72,63 +73,96 @@
     }
   }
 
-  $effect(() => {
-    if (!open || !username || !folderPath) {
-      return;
-    }
-    const seq = reloadSeq;
-    void seq;
-    const ctrl = new AbortController();
+  interface FolderLoadState {
+    resolvedPath: string;
+    files: RemoteFileDto[];
+    loadError: string;
+    usingFallback: boolean;
+  }
 
-    loading = true;
-    loadError = '';
-    usingFallback = false;
-    resolvedPath = folderPath;
-    destSubdir = '';
-    files = [];
-    selectedNames.clear();
-
-    void (async () => {
+  const folderRes = resource(
+    () => (open && username && folderPath ? { username, folderPath, reloadSeq } : null),
+    async (req, _prev, { signal }): Promise<FolderLoadState> => {
+      if (!req) {
+        return { resolvedPath: '', files: [], loadError: '', usingFallback: false };
+      }
       try {
         const res = await unwrap(
           browseUserFolder({
-            path: { username },
-            query: { path: folderPath },
-            signal: ctrl.signal,
+            path: { username: req.username },
+            query: { path: req.folderPath },
+            signal,
           }),
         );
-        if (ctrl.signal.aborted) return;
-        resolvedPath = res.path || folderPath;
-        files = res.files ?? [];
-        applyDefaultSelection(files, preferredExts);
+        return {
+          resolvedPath: res.path || req.folderPath,
+          files: res.files ?? [],
+          loadError: '',
+          usingFallback: false,
+        };
       } catch (err) {
-        if (ctrl.signal.aborted || isAbortError(err)) return;
-        loadError = err instanceof Error ? err.message : 'Failed to load folder contents';
-        if (fallbackFiles.length > 0) {
-          usingFallback = true;
-          files = fallbackFiles.map((h) => ({
-            name: h.filename,
-            ext: h.ext,
-            size: h.size,
-            duration: h.duration,
-            bitrate: h.bitrate,
-            sample_rate: h.sample_rate,
-            bit_depth: h.bit_depth,
-            is_vbr: h.is_vbr,
-          }));
-          applyDefaultSelection(files, preferredExts);
+        const msg = err instanceof Error ? err.message : 'Failed to load folder contents';
+        const fb = untrack(() => fallbackFiles);
+        if (fb.length > 0) {
+          return {
+            resolvedPath: req.folderPath,
+            files: fb.map((h) => ({
+              name: h.filename,
+              ext: h.ext,
+              size: h.size,
+              duration: h.duration,
+              bitrate: h.bitrate,
+              sample_rate: h.sample_rate,
+              bit_depth: h.bit_depth,
+              is_vbr: h.is_vbr,
+            })),
+            loadError: msg,
+            usingFallback: true,
+          };
         }
-      } finally {
-        if (!ctrl.signal.aborted) {
-          loading = false;
-        }
+        return {
+          resolvedPath: req.folderPath,
+          files: [],
+          loadError: msg,
+          usingFallback: false,
+        };
       }
-    })();
+    },
+    {
+      initialValue: { resolvedPath: '', files: [], loadError: '', usingFallback: false },
+    },
+  );
 
-    return () => {
-      ctrl.abort();
-    };
-  });
+  watch(
+    () => [open, username, folderPath, reloadSeq] as const,
+    ([isOpen]) => {
+      if (isOpen) {
+        destSubdir = '';
+        selectedNames.clear();
+      }
+    },
+  );
+
+  watch(
+    () => folderRes.current.files,
+    (nextFiles) => {
+      if (nextFiles.length > 0) {
+        applyDefaultSelection(
+          nextFiles,
+          untrack(() => preferredExts),
+        );
+      } else {
+        selectedNames.clear();
+      }
+    },
+    { lazy: true },
+  );
+
+  let loading = $derived(folderRes.loading);
+  let resolvedPath = $derived(folderRes.current.resolvedPath || folderPath);
+  let files = $derived(folderRes.current.files);
+  let loadError = $derived(folderRes.current.loadError);
+  let usingFallback = $derived(folderRes.current.usingFallback);
 
   let audioFormats = $derived.by(() => {
     const set = new SvelteSet<string>();
@@ -198,7 +232,7 @@
           downloadBrowseFolder({
             path: { username },
             body: {
-              folder_path: resolvedPath || folderPath,
+              folder_path: resolvedPath,
               recursive: false,
               files: chosen.map((f) => f.name),
               ...(destSubdir.trim() ? { dest_subdir: destSubdir.trim() } : {}),
@@ -212,7 +246,7 @@
           const hit = fallbackFiles.find((h) => h.filename === f.name);
           await transfersStore.enqueue({
             username,
-            virt_path: hit?.virt_path || joinVirtPath(resolvedPath || folderPath, f.name),
+            virt_path: hit?.virt_path || joinVirtPath(resolvedPath, f.name),
             size: f.size,
             ...(destSubdir.trim() ? { dest_subdir: destSubdir.trim() } : {}),
           });
@@ -220,7 +254,7 @@
         }
       }
       toasts.success(
-        `Queued ${queuedCount} file${queuedCount === 1 ? '' : 's'} from ${folderLeaf(resolvedPath || folderPath)}`,
+        `Queued ${queuedCount} file${queuedCount === 1 ? '' : 's'} from ${leafName(resolvedPath)}`,
       );
       onQueued?.(queuedCount);
       onClose();
@@ -235,16 +269,16 @@
 <ModalDialog
   {open}
   labelledBy="folder-modal-title"
-  maxWidth="min(44rem, calc(100vw - 2rem))"
+  maxWidth="min(44rem, calc(100vw - 1.5rem))"
   {onClose}
 >
   <header class="modal-head">
     <div class="head-meta">
       <h2 id="folder-modal-title" class="modal-title">
-        {folderLeaf(resolvedPath || folderPath)}
+        {leafName(resolvedPath)}
       </h2>
-      <p class="path-sub" title={resolvedPath || folderPath}>
-        <span class="peer-name">{username}</span> · {resolvedPath || folderPath}
+      <p class="path-sub" title={resolvedPath}>
+        <span class="peer-name">{username}</span> · {resolvedPath}
       </p>
     </div>
     <div class="head-actions">
@@ -254,7 +288,7 @@
         title="Browse full shares for this peer"
         onclick={() => {
           onClose();
-          router.navigate('browse', { user: username, path: resolvedPath || folderPath });
+          router.navigate('browse', { user: username, path: resolvedPath });
         }}
       >
         <FolderOpen size={13} />
@@ -288,8 +322,8 @@
       <span>Querying folder contents from {username}...</span>
     </div>
   {:else if loadError && !usingFallback}
-    <div class="error-box">
-      <p class="error-text">{loadError}</p>
+    <div class="error-box" role="alert">
+      <p class="modal-error">{loadError}</p>
       <button type="button" class="btn btn-sm" onclick={() => (reloadSeq += 1)}>
         <RefreshCw size={12} />
         Retry
@@ -367,7 +401,7 @@
     </div>
 
     <div class="dest-row">
-      <label class="dest-label">
+      <label class="fg">
         <span>Subfolder override (optional)</span>
         <input
           class="field field-sm"
@@ -379,7 +413,7 @@
     </div>
   {/if}
 
-  <footer class="modal-actions">
+  {#snippet footer()}
     <button type="button" class="btn" onclick={onClose}>Cancel</button>
     <button
       type="button"
@@ -395,7 +429,7 @@
         Download Selected ({selectedStats.count})
       {/if}
     </button>
-  </footer>
+  {/snippet}
 </ModalDialog>
 
 <style>
@@ -451,24 +485,9 @@
     justify-content: space-between;
     gap: 0.75rem;
     padding: 0.65rem 0.75rem;
-    border-radius: 7px;
+    border-radius: var(--radius-md);
     border: 1px solid var(--color-danger-border);
     background: var(--color-danger-soft);
-  }
-
-  .error-text {
-    margin: 0;
-    color: var(--color-danger);
-    font-size: 12.5px;
-  }
-
-  .warn-note {
-    margin: 0;
-    padding: 0.45rem 0.65rem;
-    border-radius: 6px;
-    font-size: 12px;
-    background: var(--color-warn-soft);
-    border: 1px solid var(--color-warn-border);
   }
 
   .select-bar {
@@ -493,7 +512,7 @@
     max-height: 22rem;
     overflow: auto;
     border: 1px solid var(--color-border);
-    border-radius: 7px;
+    border-radius: var(--radius-md);
     background: var(--color-bg);
   }
 
@@ -521,12 +540,12 @@
   }
 
   .folder-files-table td {
-    padding: 0.35rem 0.5rem;
+    padding: 0.42rem 0.5rem;
     white-space: nowrap;
   }
 
   .col-chk {
-    width: 1.8rem;
+    width: 2rem;
     text-align: center;
   }
 
@@ -559,24 +578,15 @@
     text-align: right;
   }
 
-  .dest-label {
-    display: flex;
-    flex-direction: column;
-    gap: 0.25rem;
-    font-size: 11.5px;
-    color: var(--color-text-muted);
-  }
-
-  .modal-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 0.5rem;
-    border-top: 1px solid var(--color-border);
-    padding-top: 0.65rem;
-  }
-
   .pad {
     padding: 0.85rem;
     margin: 0;
+  }
+
+  @media (max-width: 600px) {
+    .col-qual,
+    .col-dur {
+      display: none;
+    }
   }
 </style>

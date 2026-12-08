@@ -87,6 +87,10 @@ class UiPreferencesStore {
   resetRankDefaults(): void {
     this.update({ searchRank: createDefaultRankConfig() });
   }
+
+  setSearchRank(searchRank: SearchRankConfig): void {
+    this.update({ searchRank });
+  }
 }
 
 export const uiPrefs = new UiPreferencesStore();

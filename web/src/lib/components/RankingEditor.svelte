@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { GripVertical, RotateCcw } from '@lucide/svelte';
+  import { flip } from 'svelte/animate';
+  import { StateHistory } from 'runed';
+  import { GripVertical, Redo2, RotateCcw, Undo2 } from '@lucide/svelte';
   import { uiPrefs } from '$lib/stores/preferences.svelte';
   import type { BitDepthPreference, RankRuleId } from '$lib/stores/rankHelpers';
 
@@ -43,6 +45,12 @@
   let listEl = $state<HTMLDivElement | null>(null);
   let dragIndex = $state<number | null>(null);
   let dropIndex = $state<number | null>(null);
+
+  const history = new StateHistory(
+    () => uiPrefs.searchRank,
+    (next) => uiPrefs.setSearchRank(next),
+    { capacity: 25 },
+  );
 
   function targetIndexForY(clientY: number): number {
     if (!listEl) return dragIndex ?? 0;
@@ -101,15 +109,37 @@
     <span class="rank-caption">
       Drag handles to set tie-breaker priority when <strong>Recommended</strong> sort is active.
     </span>
-    <button
-      type="button"
-      class="btn btn-sm btn-ghost"
-      onclick={() => uiPrefs.resetRankDefaults()}
-      title="Restore default ranking order"
-    >
-      <RotateCcw size={12} />
-      Reset
-    </button>
+    <div class="rank-head-actions">
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost btn-icon"
+        disabled={!history.canUndo}
+        onclick={() => history.undo()}
+        title="Undo ranking change"
+        aria-label="Undo ranking change"
+      >
+        <Undo2 size={12} />
+      </button>
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost btn-icon"
+        disabled={!history.canRedo}
+        onclick={() => history.redo()}
+        title="Redo ranking change"
+        aria-label="Redo ranking change"
+      >
+        <Redo2 size={12} />
+      </button>
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost"
+        onclick={() => uiPrefs.resetRankDefaults()}
+        title="Restore default ranking order"
+      >
+        <RotateCcw size={12} />
+        Reset
+      </button>
+    </div>
   </div>
 
   <div class="rank-list" role="list" bind:this={listEl}>
@@ -125,6 +155,7 @@
         class:is-dragging={isDragging}
         class:drop-before={dropBefore}
         class:drop-after={dropAfter}
+        animate:flip={{ duration: 150 }}
       >
         <div class="rank-main">
           <button
@@ -189,6 +220,7 @@
     display: flex;
     flex-direction: column;
     gap: 0.5rem;
+    min-width: 0;
   }
 
   .rank-editor.dragging-active {
@@ -200,6 +232,13 @@
     align-items: center;
     justify-content: space-between;
     gap: 0.5rem;
+  }
+
+  .rank-head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
+    flex-shrink: 0;
   }
 
   .rank-caption {
@@ -216,7 +255,7 @@
     display: flex;
     flex-direction: column;
     border: 1px solid var(--color-border);
-    border-radius: 6px;
+    border-radius: var(--radius-sm);
     overflow: hidden;
     background-color: var(--color-surface);
   }
@@ -225,12 +264,13 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.65rem;
+    flex-wrap: wrap;
+    gap: 0.5rem 0.65rem;
     padding: 0.45rem 0.6rem 0.45rem 0.4rem;
     border-bottom: 1px solid var(--color-border);
     transition:
-      background-color 110ms ease,
-      opacity 110ms ease;
+      background-color var(--dur-fast) var(--ease-out),
+      opacity var(--dur-fast) var(--ease-out);
   }
 
   .rank-row:last-child {
@@ -270,8 +310,11 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    min-width: 1.75rem;
+    min-height: 1.75rem;
     padding: 0.15rem 0.1rem;
     border: none;
+    border-radius: var(--radius-xs);
     background: transparent;
     color: var(--color-text-dim);
     cursor: grab;
@@ -318,11 +361,14 @@
     display: flex;
     align-items: center;
     gap: 0.45rem;
-    flex-shrink: 0;
+    min-width: 0;
+    max-width: 100%;
+    flex-shrink: 1;
   }
 
   .format-input {
     width: 11rem;
+    max-width: 100%;
   }
 
   .compact .format-input {
@@ -331,5 +377,6 @@
 
   .depth-select {
     width: 7.75rem;
+    max-width: 100%;
   }
 </style>

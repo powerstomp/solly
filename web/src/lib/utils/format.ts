@@ -62,15 +62,79 @@ export function formatPercent(done: number, total: number): number {
   return Math.min(100, Math.max(0, (done / total) * 100));
 }
 
-export function formatTimestamp(ts: string | number | undefined | null): string {
+export function parseTimestamp(ts: string | number | undefined | null): Date | null {
   if (ts == null || ts === '') {
-    return '-';
+    return null;
   }
   const date = typeof ts === 'number' ? new Date(ts > 1e12 ? ts : ts * 1000) : new Date(ts);
-  if (Number.isNaN(date.getTime())) {
-    return '-';
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+export function isSameLocalDay(a: Date, b: Date): boolean {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+export function formatTimeShort(ts: string | number | undefined | null): string {
+  const date = parseTimestamp(ts);
+  if (!date) return '-';
+  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+export function formatDayLabel(
+  ts: string | number | undefined | null,
+  now: Date = new Date(),
+): string {
+  const date = parseTimestamp(ts);
+  if (!date) return '-';
+  if (isSameLocalDay(date, now)) return 'Today';
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (isSameLocalDay(date, yesterday)) return 'Yesterday';
+  return date.toLocaleDateString([], {
+    month: 'short',
+    day: 'numeric',
+    ...(date.getFullYear() !== now.getFullYear() ? { year: 'numeric' } : {}),
+  });
+}
+
+export function formatDateTime(
+  ts: string | number | undefined | null,
+  now: Date = new Date(),
+): string {
+  const date = parseTimestamp(ts);
+  if (!date) return '-';
+  const time = formatTimeShort(date.getTime());
+  return `${formatDayLabel(date.getTime(), now)}, ${time}`;
+}
+
+export function formatRelativeTime(
+  ts: string | number | undefined | null,
+  fallback = 'Never',
+  now: Date = new Date(),
+): string {
+  const date = parseTimestamp(ts);
+  if (!date) return fallback;
+  const diffSec = Math.floor((now.getTime() - date.getTime()) / 1000);
+  if (diffSec >= 0 && diffSec < 60) return 'Just now';
+  if (diffSec >= 60 && diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec >= 3600 && diffSec < 86400 && isSameLocalDay(date, now)) {
+    return `${Math.floor(diffSec / 3600)}h ago`;
   }
-  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  return formatDateTime(date.getTime(), now);
+}
+
+export function formatFullDateTime(ts: string | number | undefined | null): string {
+  const date = parseTimestamp(ts);
+  if (!date) return '';
+  return date.toLocaleString();
+}
+
+export function formatTimestamp(ts: string | number | undefined | null): string {
+  return formatDateTime(ts);
 }
 
 export function basenameVirtPath(virtPath: string): string {

@@ -78,8 +78,8 @@
       {folderFilterActive ? 'No matching loaded folders' : 'No shared folders'}
     </p>
   {:else}
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <ul class="folder-list" role="tree" aria-label="Shared directories" onclick={onTreeClick}>
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+    <ul class="folder-list" aria-label="Shared directories" onclick={onTreeClick}>
       {#each treeRows as row (treeRowKey(row))}
         {#if row.kind === 'more'}
           <li class="tree-row tree-more-row" style:padding-left="{0.5 + row.depth * 0.9}rem">
@@ -106,9 +106,6 @@
             class:selected
             class:leaf={row.hasChildren === false}
             data-path={row.path}
-            role="treeitem"
-            aria-expanded={row.hasChildren === false ? undefined : row.expanded}
-            aria-selected={selected}
             style:padding-left="{0.35 +
               row.depth * 0.9 +
               (row.hasChildren === false ? 1.25 : 0)}rem"
@@ -121,6 +118,7 @@
                 class="tree-chevron ico ico-chev"
                 class:expanded={row.expanded}
                 data-action="toggle"
+                aria-expanded={row.expanded}
                 aria-label={row.expanded ? `Collapse ${row.name}` : `Expand ${row.name}`}
               ></button>
             {/if}
@@ -130,6 +128,7 @@
               class="folder-btn"
               class:open={row.expanded || selected}
               data-action="select"
+              aria-current={selected ? 'location' : undefined}
               title={row.path}
             >
               {row.name}
@@ -156,6 +155,7 @@
   .folders-pane {
     display: flex;
     flex-direction: column;
+    flex: 1;
     background-color: var(--color-surface);
     min-width: 0;
     min-height: 0;
@@ -216,10 +216,11 @@
     gap: 0.15rem;
     height: 26px;
     margin-bottom: 1px;
-    border-radius: 5px;
+    border-radius: var(--radius-xs);
     padding-right: 0.2rem;
     min-width: 0;
     contain: strict;
+    transition: background-color var(--dur-fast) var(--ease-out);
   }
 
   .tree-row:hover {
@@ -312,7 +313,7 @@
     height: 1.25rem;
     flex-shrink: 0;
     border: none;
-    border-radius: 4px;
+    border-radius: var(--radius-xs);
     background: transparent;
     padding: 0;
     color: var(--color-text-muted);
@@ -365,10 +366,10 @@
     height: 1.25rem;
     padding: 0;
     border: none;
-    border-radius: 4px;
+    border-radius: var(--radius-xs);
     background: transparent;
     color: var(--color-text-muted);
-    opacity: 0.22;
+    opacity: 0.25;
     flex-shrink: 0;
   }
 
@@ -387,14 +388,25 @@
     padding: 0.75rem;
   }
 
-  .muted {
-    color: var(--color-text-muted);
-    font-size: 12px;
-  }
+  @media (pointer: coarse), (max-width: 760px) {
+    .tree-row {
+      height: 36px;
+    }
 
-  @media (max-width: 760px) {
-    .folders-pane {
-      border-bottom: 1px solid var(--color-border);
+    .tree-chevron,
+    .tree-dl-btn {
+      width: 2rem;
+      height: 2rem;
+    }
+
+    .tree-dl-btn {
+      opacity: 0.78;
+    }
+
+    .folder-btn {
+      height: 32px;
+      line-height: 32px;
+      font-size: 13px;
     }
   }
 </style>

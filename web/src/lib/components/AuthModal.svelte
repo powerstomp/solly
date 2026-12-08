@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { watch } from 'runed';
   import { KeyRound, LoaderCircle } from '@lucide/svelte';
   import ModalDialog from '$lib/components/ModalDialog.svelte';
   import { auth } from '$lib/stores/auth.svelte';
@@ -19,12 +20,15 @@
 
   let isVisible = $derived(open || auth.required);
 
-  $effect(() => {
-    if (isVisible) {
-      tokenInput = auth.token;
-      errorMsg = '';
-    }
-  });
+  watch(
+    () => isVisible,
+    (visible) => {
+      if (visible) {
+        tokenInput = auth.token;
+        errorMsg = '';
+      }
+    },
+  );
 
   async function handleSubmit(event: SubmitEvent): Promise<void> {
     event.preventDefault();
@@ -99,44 +103,11 @@
     display: flex;
     align-items: center;
     gap: 0.5rem;
-    margin-bottom: 0.375rem;
   }
 
   .modal-title {
     margin: 0;
     font-size: 15px;
     font-weight: 600;
-  }
-
-  .modal-desc {
-    margin: 0 0 1rem;
-    color: var(--color-text-muted);
-    font-size: 12.5px;
-  }
-
-  .modal-form {
-    display: flex;
-    flex-direction: column;
-    gap: 0.875rem;
-  }
-
-  .field-group {
-    display: flex;
-    flex-direction: column;
-    gap: 0.375rem;
-    font-size: 12.5px;
-    color: var(--color-text-muted);
-  }
-
-  .modal-error {
-    margin: 0;
-    color: var(--color-danger);
-    font-size: 12px;
-  }
-
-  .modal-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 0.5rem;
   }
 </style>

@@ -1,6 +1,9 @@
 <script lang="ts">
+  import { cubicOut } from 'svelte/easing';
+  import { slide } from 'svelte/transition';
   import { Heart, X } from '@lucide/svelte';
   import type { SearchHistoryDto, SearchSessionDto } from '$lib/api/generated/types.gen';
+  import { layout } from '$lib/stores/layout.svelte';
 
   interface Props {
     showHistory: boolean;
@@ -25,10 +28,20 @@
     onCloseTab,
     onSaveWishlist,
   }: Props = $props();
+
+  function handleTabKeyDown(event: KeyboardEvent): void {
+    if (sessions.length < 2) return;
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    event.preventDefault();
+    const cur = sessions.findIndex((s) => s.id === activeId);
+    const delta = event.key === 'ArrowRight' ? 1 : -1;
+    const nextIdx = (Math.max(0, cur) + delta + sessions.length) % sessions.length;
+    onSelectTab(sessions[nextIdx]!.id);
+  }
 </script>
 
 {#if showHistory}
-  <div class="history-bar">
+  <div class="history-bar" transition:slide={{ duration: 150, easing: cubicOut }}>
     <span class="history-label">Recent:</span>
     {#if historyItems.length === 0}
       <span class="history-empty">No recent searches</span>
@@ -44,7 +57,13 @@
 
 {#if sessions.length > 0}
   <div class="tab-bar">
-    <div class="tab-strip" role="tablist" aria-label="Search sessions">
+    <div
+      class="tab-strip"
+      role="tablist"
+      aria-label="Search sessions"
+      tabindex={-1}
+      onkeydown={handleTabKeyDown}
+    >
       {#each sessions as sess (sess.id)}
         {@const selected = sess.id === activeId}
         <div class="tab-item" class:selected>
@@ -56,7 +75,9 @@
             onclick={() => onSelectTab(sess.id)}
           >
             {#if !sess.idle}
-              <span class="pulse-dot tab-live-dot" title="Receiving peer results"></span>
+              <span class="pulse-dot tab-live-dot" title="Receiving peer results">
+                <span class="sr-only">Receiving peer results</span>
+              </span>
             {/if}
             <span class="tab-query">{sess.query}</span>
             <span class="badge tabular-nums">{sess.hit_count.toLocaleString()}</span>
@@ -78,9 +99,10 @@
         class="btn btn-sm btn-ghost tab-wishlist-btn"
         onclick={onSaveWishlist}
         title="Save active query as an auto-searching wishlist"
+        aria-label="Save active query as wishlist"
       >
         <Heart size={12} />
-        Save Wishlist
+        {#if !layout.isMobile}Save Wishlist{/if}
       </button>
     {/if}
   </div>
@@ -135,8 +157,10 @@
     align-items: center;
     border: 1px solid transparent;
     border-bottom: none;
-    border-radius: 6px 6px 0 0;
+    border-radius: var(--radius-sm) var(--radius-sm) 0 0;
     background-color: var(--color-surface);
+    flex-shrink: 0;
+    transition: background-color var(--dur-fast) var(--ease-out);
   }
 
   .tab-item.selected {
@@ -148,6 +172,7 @@
     display: inline-flex;
     align-items: center;
     gap: 0.4rem;
+    min-height: 2rem;
     padding: 0.32rem 0.55rem;
     border: none;
     background: transparent;
@@ -163,8 +188,13 @@
 
   .tab-close {
     display: inline-flex;
-    padding: 0.25rem 0.4rem 0.25rem 0.1rem;
+    align-items: center;
+    justify-content: center;
+    min-width: 1.65rem;
+    min-height: 1.75rem;
+    padding: 0.2rem;
     border: none;
+    border-radius: var(--radius-xs);
     background: transparent;
     color: var(--color-text-dim);
   }

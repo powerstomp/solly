@@ -81,11 +81,34 @@
       </button>
     {/snippet}
 
+    {#snippet matchMobileCard(m: BrowseSearchHitDto)}
+      <div class="mc-row">
+        <div class="mc-main">
+          <span class="browse-file-cell">
+            <FileTypeIcon ext={m.file.ext} name={m.file.name} />
+            <span class="mc-name">{m.file.name}</span>
+          </span>
+          <button
+            type="button"
+            class="match-folder-link"
+            onclick={() => onOpenSearchFolder(m.folder_path)}
+          >
+            {m.folder_path}
+          </button>
+          <span class="muted tabular-nums">
+            {formatAudioQuality(m.file)} · {formatBytes(m.file.size)}
+          </span>
+        </div>
+        {@render matchDlCell(m)}
+      </div>
+    {/snippet}
+
     <DataTable
       rows={searchMatches}
       rowKey={(m) => `${m.folder_path}\0${m.file.name}`}
       loading={searchLoading}
       loadingText="Searching cached share list..."
+      mobileCard={matchMobileCard}
       columns={[
         { key: 'name', label: 'File / Folder', width: '58%', cell: matchFileCell },
         { key: 'quality', label: 'Quality', width: '20%', cell: matchQualCell },
@@ -136,11 +159,27 @@
       </button>
     {/snippet}
 
+    {#snippet fileMobileCard(f: RemoteFileDto)}
+      <div class="mc-row">
+        <div class="mc-main">
+          <span class="browse-file-cell">
+            <FileTypeIcon ext={f.ext} name={f.name} />
+            <span class="mc-name">{f.name}</span>
+          </span>
+          <span class="muted tabular-nums">
+            {formatAudioQuality(f)} · {formatBytes(f.size)} · {formatDuration(f.duration)}
+          </span>
+        </div>
+        {@render dlCell(f)}
+      </div>
+    {/snippet}
+
     <DataTable
       rows={files}
       rowKey={(f) => f.name}
       loading={childrenLoading}
       loadingText="Loading folder contents..."
+      mobileCard={fileMobileCard}
       columns={[
         { key: 'name', label: 'File', width: '48%', cell: nameCell },
         { key: 'quality', label: 'Quality', width: '22%', cell: qualCell },
@@ -180,11 +219,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  .muted {
-    color: var(--color-text-muted);
-    font-size: 12px;
   }
 
   .browse-file-cell {
@@ -233,5 +267,28 @@
     background-color: var(--color-accent-soft);
     border-color: var(--color-accent-border);
     color: var(--color-accent);
+  }
+
+  .mc-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+  }
+
+  .mc-main {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .mc-name {
+    font-size: 13px;
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 </style>

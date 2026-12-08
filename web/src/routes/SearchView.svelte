@@ -1,10 +1,13 @@
 <script lang="ts">
-  import { Debounced, onClickOutside, resource, watch } from 'runed';
+  import { cubicOut } from 'svelte/easing';
+  import { fly, slide } from 'svelte/transition';
+  import { Debounced, onClickOutside, PressedKeys, resource, watch } from 'runed';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import {
     ArrowDown,
     ArrowUp,
     Download,
+    Filter,
     FolderSearch,
     History,
     LoaderCircle,
@@ -13,12 +16,14 @@
     Search as SearchIcon,
     SlidersHorizontal,
   } from '@lucide/svelte';
+  import ClearableInput from '$lib/components/ClearableInput.svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import EmptyState from '$lib/components/EmptyState.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import FolderContentsModal from '$lib/components/FolderContentsModal.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
+  import Pager from '$lib/components/Pager.svelte';
   import RankingEditor from '$lib/components/RankingEditor.svelte';
   import SearchGroupedResults from '$lib/components/search/SearchGroupedResults.svelte';
   import SearchSessionTabs from '$lib/components/search/SearchSessionTabs.svelte';
@@ -40,9 +45,10 @@
     SearchUserGroupDto,
     StartSearchRequest,
   } from '$lib/api/generated/types.gen';
+  import { layout } from '$lib/stores/layout.svelte';
   import { uiPrefs } from '$lib/stores/preferences.svelte';
   import { router } from '$lib/stores/router.svelte';
-  import { sse } from '$lib/stores/sse.svelte';
+  import { useSseEvent } from '$lib/stores/sseHooks';
   import { toasts } from '$lib/stores/toast.svelte';
   import { transfersStore } from '$lib/stores/transfers.svelte';
   import { userInfoModal } from '$lib/stores/userInfo.svelte';
@@ -95,6 +101,7 @@
 
   let showHistory = $state(false);
   let showRankPopover = $state(false);
+  let mobileFiltersOpen = $state(false);
   let rankBox = $state<HTMLElement | undefined>();
   let rankToggleBtn = $state<HTMLButtonElement | undefined>();
   let hasPendingUpdates = $state(false);
@@ -131,6 +138,16 @@
       showRankPopover = false;
     },
   );
+
+  const keys = new PressedKeys();
+  keys.onKeys(['Escape'], () => {
+    if (showRankPopover) {
+      showRankPopover = false;
+      rankToggleBtn?.focus();
+    } else if (mobileFiltersOpen) {
+      mobileFiltersOpen = false;
+    }
+  });
 
   watch(
     () =>
@@ -176,38 +193,36 @@
 
   let historyItems = $derived(historyRes.current ?? []);
 
-  $effect(() => {
-    return sse.on('search.updated', (ev) => {
-      const idx = sessions.findIndex((s) => s.id === ev.search_id);
-      if (idx >= 0) {
-        const next = sessions.slice();
-        next[idx] = {
-          ...next[idx]!,
-          hit_count: ev.hit_count,
-          peer_count: ev.peer_count,
-          revision: ev.revision,
-          idle: ev.idle,
-        };
-        sessionsRes.mutate(next);
-      } else {
-        void sessionsRes.refetch();
-      }
-      if (ev.search_id === activeId) {
-        const isEmpty =
-          uiPrefs.searchLayout === 'grouped' ? userGroups.length === 0 : flatRows.length === 0;
-        const isAtTop = offset === 0 && resultsAtTop;
-        if (isEmpty || (isAtTop && !hoveringResults)) {
-          hasPendingUpdates = false;
-          if (uiPrefs.searchLayout === 'grouped') {
-            void groupedRes.refetch();
-          } else {
-            void flatRes.refetch();
-          }
+  useSseEvent('search.updated', (ev) => {
+    const idx = sessions.findIndex((s) => s.id === ev.search_id);
+    if (idx >= 0) {
+      const next = sessions.slice();
+      next[idx] = {
+        ...next[idx]!,
+        hit_count: ev.hit_count,
+        peer_count: ev.peer_count,
+        revision: ev.revision,
+        idle: ev.idle,
+      };
+      sessionsRes.mutate(next);
+    } else {
+      void sessionsRes.refetch();
+    }
+    if (ev.search_id === activeId) {
+      const isEmpty =
+        uiPrefs.searchLayout === 'grouped' ? userGroups.length === 0 : flatRows.length === 0;
+      const isAtTop = offset === 0 && resultsAtTop;
+      if (isEmpty || (isAtTop && !hoveringResults)) {
+        hasPendingUpdates = false;
+        if (uiPrefs.searchLayout === 'grouped') {
+          void groupedRes.refetch();
         } else {
-          hasPendingUpdates = true;
+          void flatRes.refetch();
         }
+      } else {
+        hasPendingUpdates = true;
       }
-    });
+    }
   });
 
   function applyPendingUpdates(): void {
@@ -228,52 +243,70 @@
     q: string;
     ext: string;
     require_ext: string;
+    slot: '' | 'true';
     min_bitrate: number | undefined;
-    slot_available: '' | 'true' | 'false';
   }) {
-    const query: NonNullable<Parameters<typeof listSearchResults>[0]['query']> = {
+    return {
       offset: params.offset,
       limit: params.limit,
-      dir: params.dir,
+      ...(params.sort ? { sort: params.sort, dir: params.dir } : {}),
+      ...(params.sort === 'rank' && params.rank ? { rank: params.rank } : {}),
+      ...(params.q ? { q: params.q } : {}),
+      ...(params.ext ? { ext: params.ext } : {}),
+      ...(params.require_ext ? { require_ext: params.require_ext } : {}),
+      ...(params.slot === 'true' ? { slot: true } : {}),
+      ...(params.min_bitrate ? { min_bitrate: params.min_bitrate } : {}),
     };
-    if (params.sort) query.sort = params.sort;
-    if (params.sort === 'rank' && params.rank) query.rank = params.rank;
-    if (params.q) query.q = params.q;
-    if (params.ext) query.ext = params.ext;
-    if (params.require_ext) query.require_ext = params.require_ext;
-    if (params.min_bitrate !== undefined) query.min_bitrate = params.min_bitrate;
-    if (params.slot_available) query.slot_available = params.slot_available;
-    return query;
   }
 
+  const flatRes = resource(
+    () =>
+      uiPrefs.searchLayout === 'flat' && activeId
+        ? {
+            id: activeId,
+            offset,
+            limit: pageLimit,
+            sort: sortBy,
+            dir: sortDir,
+            rank: uiPrefs.rankSpec,
+            q: filterQ,
+            ext: filterFormat,
+            require_ext: filterRequireExt,
+            slot: filterSlot,
+            min_bitrate: filterMinBitrateNum,
+          }
+        : null,
+    async (params, _prev, { signal }): Promise<SearchResultsPage | null> => {
+      if (!params) return null;
+      return unwrap(
+        listSearchResults({
+          path: { id: params.id },
+          query: buildQueryParams(params),
+          signal,
+        }),
+      );
+    },
+  );
+
   const groupedRes = resource(
-    () => ({
-      active: uiPrefs.searchLayout === 'grouped' && Boolean(activeId),
-      id: activeId,
-      offset,
-      limit: 30,
-      sort: sortBy,
-      dir: sortDir,
-      rank: sortBy === 'rank' ? uiPrefs.rankSpec : '',
-      q: filterQ,
-      ext: filterFormat,
-      require_ext: filterRequireExt,
-      min_bitrate: filterMinBitrateNum,
-      slot_available: filterSlot,
-    }),
-    async (params, _prev, { signal }): Promise<SearchGroupedResultsPage> => {
-      if (!params.active) {
-        return {
-          search_id: '',
-          revision: 0,
-          total_hits: 0,
-          total_users: 0,
-          total_folders: 0,
-          offset: 0,
-          limit: 30,
-          users: [],
-        };
-      }
+    () =>
+      uiPrefs.searchLayout === 'grouped' && activeId
+        ? {
+            id: activeId,
+            offset,
+            limit: pageLimit,
+            sort: sortBy,
+            dir: sortDir,
+            rank: uiPrefs.rankSpec,
+            q: filterQ,
+            ext: filterFormat,
+            require_ext: filterRequireExt,
+            slot: filterSlot,
+            min_bitrate: filterMinBitrateNum,
+          }
+        : null,
+    async (params, _prev, { signal }): Promise<SearchGroupedResultsPage | null> => {
+      if (!params) return null;
       return unwrap(
         listSearchGroupedResults({
           path: { id: params.id },
@@ -284,39 +317,13 @@
     },
   );
 
-  const flatRes = resource(
-    () => ({
-      active: uiPrefs.searchLayout === 'flat' && Boolean(activeId),
-      id: activeId,
-      offset,
-      limit: 100,
-      sort: sortBy,
-      dir: sortDir,
-      rank: sortBy === 'rank' ? uiPrefs.rankSpec : '',
-      q: filterQ,
-      ext: filterFormat,
-      require_ext: filterRequireExt,
-      min_bitrate: filterMinBitrateNum,
-      slot_available: filterSlot,
-    }),
-    async (params, _prev, { signal }): Promise<SearchResultsPage> => {
-      if (!params.active) {
-        return {
-          search_id: '',
-          revision: 0,
-          total: 0,
-          offset: 0,
-          limit: 100,
-          items: [],
-        };
+  watch(
+    () => [flatRes.error, groupedRes.error] as const,
+    ([flatErr, groupedErr]) => {
+      const err = uiPrefs.searchLayout === 'grouped' ? groupedErr : flatErr;
+      if (err) {
+        toasts.error(err instanceof Error ? err.message : 'Failed to load search results');
       }
-      return unwrap(
-        listSearchResults({
-          path: { id: params.id },
-          query: buildQueryParams(params),
-          signal,
-        }),
-      );
     },
   );
 
@@ -466,14 +473,83 @@
   let groupedTotalHits = $derived(groupedRes.current?.total_hits ?? 0);
   let activeSession = $derived(sessions.find((s) => s.id === activeId));
   let activeTotal = $derived(uiPrefs.searchLayout === 'grouped' ? totalUsers : flatTotalHits);
-  let hasActiveFilters = $derived(
-    Boolean(filterQ || filterPreset || freeSlotOnly || requireLogOnly),
+  let secondaryFilterCount = $derived(
+    (filterPreset ? 1 : 0) + (freeSlotOnly ? 1 : 0) + (requireLogOnly ? 1 : 0),
+  );
+  let hasActiveFilters = $derived(Boolean(filterQ) || secondaryFilterCount > 0);
+  let pagerSummary = $derived(
+    uiPrefs.searchLayout === 'grouped'
+      ? `Showing users ${totalUsers === 0 ? 0 : offset + 1}–${Math.min(
+          offset + pageLimit,
+          totalUsers,
+        )} of ${totalUsers.toLocaleString()} (${totalFolders.toLocaleString()} folders · ${groupedTotalHits.toLocaleString()} hits)`
+      : `Showing ${flatTotalHits === 0 ? 0 : offset + 1}–${Math.min(
+          offset + pageLimit,
+          flatTotalHits,
+        )} of ${flatTotalHits.toLocaleString()} hits (${activeSession?.peer_count ?? 0} peers)`,
   );
 </script>
+
+{#snippet secondaryFilters()}
+  <select
+    class="field field-sm filter-select"
+    bind:value={filterPreset}
+    onchange={() => (offset = 0)}
+    aria-label="Format and quality filter"
+  >
+    <option value="">All formats</option>
+    <option value="lossless">Lossless</option>
+    <option value="flac">FLAC</option>
+    <option value="mp3-hq">MP3 320+</option>
+    <option value="mp3">All MP3</option>
+    <option value="other-lossy">Opus / OGG / AAC</option>
+  </select>
+
+  <button
+    type="button"
+    class="btn btn-sm filter-chip"
+    class:active={freeSlotOnly}
+    aria-pressed={freeSlotOnly}
+    onclick={() => {
+      freeSlotOnly = !freeSlotOnly;
+      offset = 0;
+    }}
+    title="Show only peers with an open upload slot"
+  >
+    Free slot
+  </button>
+
+  <button
+    type="button"
+    class="btn btn-sm filter-chip"
+    class:active={requireLogOnly}
+    aria-pressed={requireLogOnly}
+    onclick={() => {
+      requireLogOnly = !requireLogOnly;
+      offset = 0;
+    }}
+    title="Only show folders containing a .log file"
+  >
+    Has .log
+  </button>
+
+  {#if hasActiveFilters}
+    <button
+      type="button"
+      class="btn btn-sm btn-ghost"
+      onclick={clearFilters}
+      title="Clear active filters"
+    >
+      <RotateCcw size={12} />
+      Clear
+    </button>
+  {/if}
+{/snippet}
 
 <PageFrame label="Search" onSubmit={handleStartSearch}>
   {#snippet toolbar()}
     <input
+      data-global-search-input
       class="field query-input"
       type="search"
       bind:value={queryInput}
@@ -509,9 +585,14 @@
       {/if}
     </button>
 
-    <button type="button" class="btn" onclick={() => (showHistory = !showHistory)}>
+    <button
+      type="button"
+      class="btn"
+      aria-expanded={showHistory}
+      onclick={() => (showHistory = !showHistory)}
+    >
       <History size={14} />
-      History
+      {#if !layout.isMobile}History{/if}
     </button>
   {/snippet}
 
@@ -533,66 +614,38 @@
   {#if activeSession}
     <div class="filter-shell">
       <div class="filter-bar">
-        <input
-          class="field field-sm filter-text-input"
-          type="search"
-          bind:value={filterQInput}
+        <ClearableInput
+          class="filter-text-input"
+          compact
+          showIcon
+          value={filterQInput}
           placeholder="Filter file, folder, or user..."
-          aria-label="Filter results"
+          ariaLabel="Filter results"
+          clearLabel="Clear text filter"
+          onInput={(v) => (filterQInput = v)}
+          onClear={() => {
+            filterQInput = '';
+            debouncedFilterQ.setImmediately('');
+            offset = 0;
+          }}
         />
 
-        <select
-          class="field field-sm filter-select"
-          bind:value={filterPreset}
-          onchange={() => (offset = 0)}
-          aria-label="Format and quality filter"
-        >
-          <option value="">All formats</option>
-          <option value="lossless">Lossless</option>
-          <option value="flac">FLAC</option>
-          <option value="mp3-hq">MP3 320+</option>
-          <option value="mp3">All MP3</option>
-          <option value="other-lossy">Opus / OGG / AAC</option>
-        </select>
-
-        <button
-          type="button"
-          class="btn btn-sm filter-chip"
-          class:active={freeSlotOnly}
-          aria-pressed={freeSlotOnly}
-          onclick={() => {
-            freeSlotOnly = !freeSlotOnly;
-            offset = 0;
-          }}
-          title="Show only peers with an open upload slot"
-        >
-          Free slot
-        </button>
-
-        <button
-          type="button"
-          class="btn btn-sm filter-chip"
-          class:active={requireLogOnly}
-          aria-pressed={requireLogOnly}
-          onclick={() => {
-            requireLogOnly = !requireLogOnly;
-            offset = 0;
-          }}
-          title="Only show folders containing a .log file"
-        >
-          Has .log
-        </button>
-
-        {#if hasActiveFilters}
+        {#if layout.isMobile}
           <button
             type="button"
-            class="btn btn-sm btn-ghost"
-            onclick={clearFilters}
-            title="Clear active filters"
+            class="btn btn-sm filter-chip"
+            class:active={mobileFiltersOpen || secondaryFilterCount > 0}
+            aria-expanded={mobileFiltersOpen}
+            onclick={() => (mobileFiltersOpen = !mobileFiltersOpen)}
           >
-            <RotateCcw size={12} />
-            Clear
+            <Filter size={12} />
+            Filters
+            {#if secondaryFilterCount > 0}
+              <span class="badge badge-accent tabular-nums">{secondaryFilterCount}</span>
+            {/if}
           </button>
+        {:else}
+          {@render secondaryFilters()}
         {/if}
 
         {#if hasPendingUpdates}
@@ -647,13 +700,14 @@
             title="Configure ranking priority"
             aria-label="Configure ranking priority"
             aria-expanded={showRankPopover}
+            aria-controls="rank-popover"
             onclick={() => (showRankPopover = !showRankPopover)}
           >
             <SlidersHorizontal size={13} />
           </button>
         </div>
 
-        {#if uiPrefs.searchLayout === 'grouped' && userGroups.length > 0}
+        {#if uiPrefs.searchLayout === 'grouped' && userGroups.length > 0 && !layout.isMobile}
           <button
             type="button"
             class="btn btn-sm btn-ghost"
@@ -664,8 +718,28 @@
         {/if}
       </div>
 
+      {#if layout.isMobile && mobileFiltersOpen}
+        <div class="mobile-filter-drawer" transition:slide={{ duration: 150, easing: cubicOut }}>
+          {@render secondaryFilters()}
+          {#if uiPrefs.searchLayout === 'grouped' && userGroups.length > 0}
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              onclick={() => (allUsersCollapsed ? expandAllGroups() : collapseAllGroups())}
+            >
+              {allUsersCollapsed ? 'Expand all' : 'Collapse all'}
+            </button>
+          {/if}
+        </div>
+      {/if}
+
       {#if showRankPopover}
-        <div class="rank-popover panel" bind:this={rankBox}>
+        <div
+          id="rank-popover"
+          class="rank-popover panel"
+          bind:this={rankBox}
+          transition:fly={{ y: -6, duration: 150 }}
+        >
           <div class="rank-popover-head">
             <strong>Search Ranking Rules</strong>
             <button
@@ -760,6 +834,27 @@
       </span>
     {/snippet}
 
+    {#snippet flatMobileCard(hit: SearchHitDto)}
+      <div class="mc-top">
+        <span class="search-file-cell mc-title">
+          <FileTypeIcon ext={hit.ext} name={hit.filename} />
+          <span class="mc-name">{hit.filename}</span>
+        </span>
+        {@render slotCell(hit)}
+      </div>
+      <div class="muted mc-dir" title={hit.dir}>{hit.dir}</div>
+      <div class="mc-bottom">
+        <div class="mc-meta tabular-nums">
+          <span>{formatAudioQuality(hit)}</span>
+          <span>·</span>
+          <span>{formatBytes(hit.size)}</span>
+          <span>·</span>
+          {@render userCell(hit)}
+        </div>
+        {@render actionsCell(hit)}
+      </div>
+    {/snippet}
+
     {#if uiPrefs.searchLayout === 'grouped'}
       <SearchGroupedResults
         {activeSession}
@@ -804,6 +899,7 @@
           {sortDir}
           loading={flatRes.loading}
           loadingText="Loading search results..."
+          mobileCard={flatMobileCard}
           onSort={handleSort}
           onRowDoubleClick={downloadHit}
           onScrollTopChange={(atTop) => {
@@ -816,40 +912,14 @@
       </section>
     {/if}
 
-    <footer class="pager">
-      <span class="muted tabular-nums">
-        {#if uiPrefs.searchLayout === 'grouped'}
-          Showing users {totalUsers === 0 ? 0 : offset + 1}–{Math.min(
-            offset + pageLimit,
-            totalUsers,
-          )} of {totalUsers.toLocaleString()} ({totalFolders.toLocaleString()} folders ·{' '}
-          {groupedTotalHits.toLocaleString()} hits)
-        {:else}
-          Showing {flatTotalHits === 0 ? 0 : offset + 1}–{Math.min(
-            offset + pageLimit,
-            flatTotalHits,
-          )} of {flatTotalHits.toLocaleString()} hits ({activeSession.peer_count} peers)
-        {/if}
-      </span>
-      <div class="pager-btns">
-        <button
-          type="button"
-          class="btn btn-sm"
-          disabled={offset === 0}
-          onclick={() => (offset = Math.max(0, offset - pageLimit))}
-        >
-          Previous
-        </button>
-        <button
-          type="button"
-          class="btn btn-sm"
-          disabled={offset + pageLimit >= activeTotal}
-          onclick={() => (offset += pageLimit)}
-        >
-          Next
-        </button>
-      </div>
-    </footer>
+    <Pager
+      summary={pagerSummary}
+      {offset}
+      limit={pageLimit}
+      total={activeTotal}
+      onPrev={() => (offset = Math.max(0, offset - pageLimit))}
+      onNext={() => (offset += pageLimit)}
+    />
   {:else if sessionsLoading}
     <LoadingState title="Loading search sessions..." />
   {:else}
@@ -875,13 +945,8 @@
 
 <style>
   .query-input {
-    flex: 1;
-    min-width: 14rem;
-  }
-
-  .muted {
-    color: var(--color-text-muted);
-    font-size: 12px;
+    flex: 1 1 14rem;
+    min-width: 10rem;
   }
 
   .filter-shell {
@@ -890,18 +955,17 @@
 
   .filter-bar {
     display: flex;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0.4rem;
     padding: 0.42rem 0.875rem;
     background-color: var(--color-surface);
     border-bottom: 1px solid var(--color-border);
-    overflow-x: auto;
   }
 
-  .filter-text-input {
+  :global(.filter-text-input) {
     flex: 1 1 11rem;
-    min-width: 9rem;
+    min-width: 8.5rem;
     max-width: 19rem;
   }
 
@@ -919,6 +983,16 @@
     background-color: var(--color-accent-soft);
     border-color: var(--color-accent);
     color: var(--color-accent);
+  }
+
+  .mobile-filter-drawer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.5rem 0.75rem;
+    background-color: var(--color-surface-elevated);
+    border-bottom: 1px solid var(--color-border);
   }
 
   .refresh-pill {
@@ -942,7 +1016,7 @@
     top: calc(100% + 0.35rem);
     right: 0.875rem;
     z-index: 30;
-    width: min(30rem, calc(100vw - 2rem));
+    width: min(30rem, calc(100vw - 1.5rem));
     padding: 0.75rem;
     box-shadow: var(--shadow-popover);
   }
@@ -989,24 +1063,51 @@
     color: var(--color-accent);
   }
 
-  .user-cell,
-  .row-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.35rem;
-  }
-
-  .pager {
+  .mc-top,
+  .mc-bottom {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0.45rem 0.875rem;
-    border-top: 1px solid var(--color-border);
-    background-color: var(--color-surface);
+    gap: 0.5rem;
   }
 
-  .pager-btns {
+  .mc-title {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .mc-name {
+    font-size: 13px;
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mc-dir {
+    font-size: 11.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mc-meta {
     display: flex;
-    gap: 0.4rem;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.3rem;
+    font-size: 12px;
+    color: var(--color-text-muted);
+    min-width: 0;
+  }
+
+  @media (max-width: 760px) {
+    .filter-bar {
+      padding: 0.42rem 0.75rem;
+    }
+
+    .filter-spacer {
+      display: none;
+    }
   }
 </style>

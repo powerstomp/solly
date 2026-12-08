@@ -1,9 +1,7 @@
 <script lang="ts">
+  import { ScrollState } from 'runed';
   import {
-    ChevronDown,
-    ChevronRight,
     Download,
-    Folder,
     FolderDown,
     FolderSearch,
     RotateCcw,
@@ -11,22 +9,18 @@
   } from '@lucide/svelte';
   import EmptyState from '$lib/components/EmptyState.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
+  import FolderGroupBlock from '$lib/components/FolderGroupBlock.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
+  import UserGroupCard from '$lib/components/UserGroupCard.svelte';
   import type {
     SearchFolderGroupDto,
     SearchHitDto,
     SearchSessionDto,
     SearchUserGroupDto,
   } from '$lib/api/generated/types.gen';
+  import { layout } from '$lib/stores/layout.svelte';
   import { router } from '$lib/stores/router.svelte';
-  import { userInfoModal } from '$lib/stores/userInfo.svelte';
-  import {
-    folderParts,
-    formatAudioQuality,
-    formatBytes,
-    formatDuration,
-    formatSpeed,
-  } from '$lib/utils/format';
+  import { formatAudioQuality, formatBytes, formatDuration, formatSpeed } from '$lib/utils/format';
 
   interface Props {
     activeSession: SearchSessionDto;
@@ -61,6 +55,16 @@
     onPointerHoverChange,
     onScrollTopChange,
   }: Props = $props();
+
+  let wrapEl = $state<HTMLDivElement | null>(null);
+
+  const scroll = new ScrollState({
+    element: () => wrapEl,
+    offset: { top: 4 },
+    onScroll: () => {
+      onScrollTopChange(scroll.arrived.top);
+    },
+  });
 </script>
 
 <section
@@ -72,7 +76,7 @@
   {#if loading && userGroups.length > 0}
     <div class="loading-bar" aria-hidden="true"></div>
   {/if}
-  <div class="grouped-wrap" onscroll={(e) => onScrollTopChange(e.currentTarget.scrollTop <= 4)}>
+  <div class="grouped-wrap" bind:this={wrapEl}>
     {#if userGroups.length === 0}
       {#if loading}
         <LoadingState
@@ -106,30 +110,12 @@
     {:else}
       {#each userGroups as ug (ug.username)}
         {@const userCollapsed = isUserCollapsed(ug.username)}
-        <section class="group-card">
-          <div class="user-header group-user-header">
-            <button
-              type="button"
-              class="group-toggle-btn"
-              aria-expanded={!userCollapsed}
-              aria-label={userCollapsed ? `Expand ${ug.username}` : `Collapse ${ug.username}`}
-              onclick={() => onToggleUser(ug.username)}
-            >
-              {#if userCollapsed}
-                <ChevronRight size={14} />
-              {:else}
-                <ChevronDown size={14} />
-              {/if}
-            </button>
-
-            <button
-              type="button"
-              class="user-link user-title"
-              onclick={() => void userInfoModal.open(ug.username)}
-            >
-              {ug.username}
-            </button>
-
+        <UserGroupCard
+          username={ug.username}
+          collapsed={userCollapsed}
+          onToggle={() => onToggleUser(ug.username)}
+        >
+          {#snippet badges()}
             {#if ug.is_buddy}
               <span class="badge badge-accent">Buddy</span>
             {/if}
@@ -138,166 +124,164 @@
             {:else}
               <span class="badge badge-warn tabular-nums">Q:{ug.queue_len}</span>
             {/if}
+          {/snippet}
 
-            <button
-              type="button"
-              class="group-summary-trigger"
-              aria-expanded={!userCollapsed}
-              onclick={() => onToggleUser(ug.username)}
-            >
+          {#snippet summary()}
+            <span class="muted tabular-nums">
+              {ug.country ? `${ug.country} · ` : ''}{formatSpeed(ug.upload_speed)}
+            </span>
+            {#if userCollapsed}
+              <span class="muted tabular-nums">· {formatAudioQuality(ug)}</span>
+            {/if}
+            <span class="summary-spacer"></span>
+            {#if ug.folder_count > 1 || userCollapsed}
               <span class="muted tabular-nums">
-                {ug.country ? `${ug.country} · ` : ''}{formatSpeed(ug.upload_speed)}
+                {ug.folder_count} folder{ug.folder_count === 1 ? '' : 's'} · {ug.file_count}
+                file{ug.file_count === 1 ? '' : 's'} · {formatBytes(ug.total_size)}
               </span>
-              {#if userCollapsed}
-                <span class="muted tabular-nums">· {formatAudioQuality(ug)}</span>
-              {/if}
-              <span class="summary-spacer"></span>
-              {#if ug.folder_count > 1 || userCollapsed}
-                <span class="muted tabular-nums">
-                  {ug.folder_count} folder{ug.folder_count === 1 ? '' : 's'} · {ug.file_count}
-                  file{ug.file_count === 1 ? '' : 's'} · {formatBytes(ug.total_size)}
-                </span>
-              {/if}
-            </button>
+            {/if}
+          {/snippet}
 
+          {#snippet extra()}
             <button
               type="button"
               class="btn btn-sm btn-ghost"
+              class:btn-icon={layout.isMobile}
               title="Browse user shares"
+              aria-label="Browse shares for {ug.username}"
               onclick={() => router.navigate('browse', { user: ug.username })}
             >
-              <FolderSearch size={12} />
-              Browse
+              <FolderSearch size={13} />
+              {#if !layout.isMobile}
+                Browse
+              {/if}
             </button>
-          </div>
+          {/snippet}
 
-          {#if !userCollapsed}
-            <div class="group-folders-list">
-              {#each ug.folders ?? [] as fg (fg.dir)}
-                {@const fKey = folderGroupKey(ug.username, fg.dir)}
-                {@const folderCollapsed = isFolderCollapsed(ug, fKey)}
-                {@const parts = folderParts(fg.dir)}
-                {@const folderQual = formatAudioQuality(fg)}
-                <div class="group-folder-block">
-                  <div class="folder-header group-folder-header">
-                    <button
-                      type="button"
-                      class="group-summary-trigger folder-trigger"
-                      aria-expanded={!folderCollapsed}
-                      onclick={() => onToggleFolder(ug, fKey)}
-                    >
-                      <span class="group-toggle-btn" aria-hidden="true">
-                        {#if folderCollapsed}
-                          <ChevronRight size={13} />
-                        {:else}
-                          <ChevronDown size={13} />
-                        {/if}
-                      </span>
-                      <span class="group-folder-icon" aria-hidden="true">
-                        <Folder size={13} />
-                      </span>
-                      <span class="group-folder-label" title={fg.dir || '(root)'}>
-                        <strong class="group-folder-name">{parts.name}</strong>
-                        {#if parts.parent}
-                          <span class="group-folder-parent folder-parent-mono">{parts.parent}</span>
-                        {/if}
-                      </span>
+          {#each ug.folders ?? [] as fg (fg.dir)}
+            {@const fKey = folderGroupKey(ug.username, fg.dir)}
+            {@const folderCollapsed = isFolderCollapsed(ug, fKey)}
+            {@const folderQual = formatAudioQuality(fg)}
+            <FolderGroupBlock
+              dir={fg.dir}
+              collapsed={folderCollapsed}
+              triggerClass="group-summary-trigger folder-trigger"
+              onToggle={() => onToggleFolder(ug, fKey)}
+            >
+              {#snippet meta()}
+                {#if folderQual}
+                  <span class="folder-qual">{folderQual}</span>
+                  <span class="group-meta-sep" aria-hidden="true">·</span>
+                {/if}
+                {#if fg.has_log}
+                  <span class="badge badge-ok" title="Folder contains a .log file">.log</span>
+                  <span class="group-meta-sep" aria-hidden="true">·</span>
+                {/if}
+                {#if fg.has_mixed_formats}
+                  <span
+                    class="badge badge-warn"
+                    title="Folder contains multiple audio formats (e.g. FLAC + MP3)"
+                  >
+                    Mixed
+                  </span>
+                  <span class="group-meta-sep" aria-hidden="true">·</span>
+                {/if}
+                <span class="muted">
+                  {fg.file_count} file{fg.file_count === 1 ? '' : 's'} · {formatBytes(
+                    fg.total_size,
+                  )}
+                </span>
+              {/snippet}
 
-                      <span class="group-folder-meta tabular-nums">
-                        {#if folderQual}
-                          <span class="folder-qual">{folderQual}</span>
-                          <span class="group-meta-sep" aria-hidden="true">·</span>
-                        {/if}
-                        {#if fg.has_log}
-                          <span class="badge badge-ok" title="Folder contains a .log file"
-                            >.log</span
-                          >
-                          <span class="group-meta-sep" aria-hidden="true">·</span>
-                        {/if}
-                        {#if fg.has_mixed_formats}
-                          <span
-                            class="badge badge-warn"
-                            title="Folder contains multiple audio formats (e.g. FLAC + MP3)"
-                            >Mixed</span
-                          >
-                          <span class="group-meta-sep" aria-hidden="true">·</span>
-                        {/if}
-                        <span class="muted">
-                          {fg.file_count} file{fg.file_count === 1 ? '' : 's'} ·{' '}
-                          {formatBytes(fg.total_size)}
+              {#snippet extra()}
+                <span class="row-actions">
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-accent-soft"
+                    title="Inspect folder contents and pick files to download"
+                    onclick={() => onOpenFolderModal(ug.username, fg)}
+                  >
+                    <FolderDown size={13} />
+                    {layout.isMobile ? 'Folder' : 'Download Folder'}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost btn-icon"
+                    title="Browse folder"
+                    aria-label="Browse folder"
+                    onclick={() => router.navigate('browse', { user: ug.username, path: fg.dir })}
+                  >
+                    <FolderSearch size={13} />
+                  </button>
+                </span>
+              {/snippet}
+
+              {#if layout.isMobile}
+                <div class="mobile-file-list">
+                  {#each fg.files ?? [] as hit, idx (`${hit.virt_path}\0${idx}`)}
+                    <div class="mobile-file-row">
+                      <div class="mobile-file-info">
+                        <span class="search-file-cell">
+                          <FileTypeIcon ext={hit.ext} name={hit.filename} />
+                          <span class="mobile-file-name">{hit.filename}</span>
                         </span>
-                      </span>
-                    </button>
-
-                    <span class="row-actions">
+                        <span class="muted tabular-nums">
+                          {formatAudioQuality(hit)} · {formatBytes(hit.size)} · {formatDuration(
+                            hit.duration,
+                          )}
+                        </span>
+                      </div>
                       <button
                         type="button"
-                        class="btn btn-sm btn-accent-soft"
-                        title="Inspect folder contents and pick files to download"
-                        onclick={() => onOpenFolderModal(ug.username, fg)}
+                        class="btn btn-sm btn-accent-soft btn-icon"
+                        title="Download file"
+                        aria-label="Download {hit.filename}"
+                        onclick={() => onDownloadHit(hit)}
                       >
-                        <FolderDown size={12} />
-                        Download Folder
+                        <Download size={14} />
                       </button>
-                      <button
-                        type="button"
-                        class="btn btn-sm btn-ghost btn-icon"
-                        title="Browse folder"
-                        aria-label="Browse folder"
-                        onclick={() =>
-                          router.navigate('browse', { user: ug.username, path: fg.dir })}
-                      >
-                        <FolderSearch size={13} />
-                      </button>
-                    </span>
-                  </div>
-
-                  {#if !folderCollapsed}
-                    <table class="nested-table">
-                      <tbody>
-                        {#each fg.files ?? [] as hit, idx (`${hit.virt_path}\0${idx}`)}
-                          <tr ondblclick={() => onDownloadHit(hit)}>
-                            <td class="col-file" title={hit.virt_path}>
-                              <span class="search-file-cell">
-                                <FileTypeIcon ext={hit.ext} name={hit.filename} />
-                                <span class="search-file-name">{hit.filename}</span>
-                              </span>
-                            </td>
-                            <td class="col-qual tabular-nums">{formatAudioQuality(hit)}</td>
-                            <td class="col-size tabular-nums">{formatBytes(hit.size)}</td>
-                            <td class="col-dur tabular-nums">{formatDuration(hit.duration)}</td>
-                            <td class="col-act">
-                              <button
-                                type="button"
-                                class="btn btn-sm btn-ghost btn-icon row-dl-btn"
-                                title="Download file"
-                                aria-label="Download {hit.filename}"
-                                onclick={() => onDownloadHit(hit)}
-                              >
-                                <Download size={13} />
-                              </button>
-                            </td>
-                          </tr>
-                        {/each}
-                      </tbody>
-                    </table>
-                  {/if}
+                    </div>
+                  {/each}
                 </div>
-              {/each}
-            </div>
-          {/if}
-        </section>
+              {:else}
+                <table class="nested-table">
+                  <tbody>
+                    {#each fg.files ?? [] as hit, idx (`${hit.virt_path}\0${idx}`)}
+                      <tr ondblclick={() => onDownloadHit(hit)}>
+                        <td class="col-file" title={hit.virt_path}>
+                          <span class="search-file-cell">
+                            <FileTypeIcon ext={hit.ext} name={hit.filename} />
+                            <span class="search-file-name">{hit.filename}</span>
+                          </span>
+                        </td>
+                        <td class="col-qual tabular-nums">{formatAudioQuality(hit)}</td>
+                        <td class="col-size tabular-nums">{formatBytes(hit.size)}</td>
+                        <td class="col-dur tabular-nums">{formatDuration(hit.duration)}</td>
+                        <td class="col-act">
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-ghost btn-icon row-dl-btn"
+                            title="Download file"
+                            aria-label="Download {hit.filename}"
+                            onclick={() => onDownloadHit(hit)}
+                          >
+                            <Download size={13} />
+                          </button>
+                        </td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {/if}
+            </FolderGroupBlock>
+          {/each}
+        </UserGroupCard>
       {/each}
     {/if}
   </div>
 </section>
 
 <style>
-  .muted {
-    color: var(--color-text-muted);
-    font-size: 12px;
-  }
-
   .results-stage {
     position: relative;
     flex: 1;
@@ -316,23 +300,7 @@
     gap: 0.625rem;
   }
 
-  .user-header {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.45rem;
-    padding: 0.45rem 0.625rem;
-  }
-
-  .folder-header {
-    display: flex;
-    flex-wrap: nowrap;
-    align-items: center;
-    gap: 0.5rem;
-    padding: 0.45rem 0.625rem 0.45rem 1.35rem;
-  }
-
-  .folder-trigger {
+  :global(.folder-trigger) {
     flex-wrap: wrap;
   }
 
@@ -340,19 +308,10 @@
     flex: 1;
   }
 
-  .user-title {
-    font-weight: 600;
-  }
-
   .folder-qual {
     font-family: var(--font-mono);
     font-size: 11.5px;
     color: var(--color-text-muted);
-  }
-
-  .folder-parent-mono {
-    max-width: 18rem;
-    font-family: var(--font-mono);
   }
 
   .search-file-cell {
@@ -367,13 +326,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  .row-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.35rem;
-    flex-shrink: 0;
   }
 
   .row-dl-btn {
@@ -435,10 +387,37 @@
     text-align: right;
   }
 
-  @media (max-width: 820px) {
-    .folder-header {
-      flex-wrap: wrap;
-      padding-left: 0.75rem;
-    }
+  .mobile-file-list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .mobile-file-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    padding: 0.55rem 0.75rem;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .mobile-file-row:last-child {
+    border-bottom: none;
+  }
+
+  .mobile-file-info {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .mobile-file-name {
+    font-size: 13px;
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 </style>

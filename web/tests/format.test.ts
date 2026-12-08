@@ -6,8 +6,11 @@ import {
   folderParts,
   formatAudioQuality,
   formatBytes,
+  formatDateTime,
+  formatDayLabel,
   formatDuration,
   formatPercent,
+  formatRelativeTime,
   formatSpeed,
 } from '../src/lib/utils/format.ts';
 
@@ -45,6 +48,24 @@ describe('format utilities', () => {
     expect(formatPercent(0, 0)).toBe(0);
     expect(formatPercent(50, 200)).toBe(25);
     expect(formatPercent(300, 200)).toBe(100);
+  });
+
+  test('date and relative time helpers include calendar context', () => {
+    const now = new Date(2026, 11, 8, 15, 30, 0);
+    const sameDay = new Date(2026, 11, 8, 15, 10, 0);
+    const yesterday = new Date(2026, 11, 7, 11, 5, 0);
+    const lastYear = new Date(2025, 4, 2, 9, 0, 0);
+
+    expect(formatDayLabel(sameDay.getTime(), now)).toBe('Today');
+    expect(formatDayLabel(yesterday.getTime(), now)).toBe('Yesterday');
+    expect(formatDayLabel(lastYear.getTime(), now)).toContain('2025');
+    expect(formatDateTime(sameDay.getTime(), now)).toStartWith('Today, ');
+    expect(formatDateTime(yesterday.getTime(), now)).toStartWith('Yesterday, ');
+    expect(formatRelativeTime(undefined)).toBe('Never');
+    expect(formatRelativeTime(new Date(2026, 11, 8, 15, 29, 40).getTime(), 'Never', now)).toBe(
+      'Just now',
+    );
+    expect(formatRelativeTime(sameDay.getTime(), 'Never', now)).toBe('20m ago');
   });
 
   test('virt path helpers handle backslash and slash', () => {

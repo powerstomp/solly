@@ -1,11 +1,13 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
+  import { IsDocumentVisible, PressedKeys, useEventListener, watch } from 'runed';
   import { initApiClient } from '$lib/api/client';
   import AuthModal from '$lib/components/AuthModal.svelte';
   import Sidebar from '$lib/components/Sidebar.svelte';
   import StatusBar from '$lib/components/StatusBar.svelte';
   import ToastHost from '$lib/components/ToastHost.svelte';
   import UserInfoModal from '$lib/components/UserInfoModal.svelte';
+  import { layout } from '$lib/stores/layout.svelte';
   import { router } from '$lib/stores/router.svelte';
   import { uiPrefs } from '$lib/stores/preferences.svelte';
   import { resolveTheme } from '$lib/stores/rankHelpers';
@@ -28,10 +30,47 @@
   chatNotify.bindSse();
 
   let authOpen = $state(false);
-  let systemPrefersLight = $state(
-    typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: light)').matches,
-  );
+  const schemeMq =
+    typeof window !== 'undefined' ? window.matchMedia('(prefers-color-scheme: light)') : null;
+  let systemPrefersLight = $state(schemeMq?.matches ?? false);
   let activeTheme = $derived(resolveTheme(uiPrefs.theme, systemPrefersLight));
+
+  if (schemeMq) {
+    useEventListener(
+      () => schemeMq,
+      'change',
+      (e) => {
+        systemPrefersLight = e.matches;
+      },
+    );
+  }
+
+  const docVisible = new IsDocumentVisible();
+  watch(
+    () => docVisible.current,
+    (visible) => {
+      if (!visible) return;
+      void daemonStatus.refresh().catch(() => {});
+      void transfersStore.refresh().catch(() => {});
+      if (sse.state !== 'connected') {
+        sse.restart();
+      }
+    },
+    { lazy: true },
+  );
+
+  const keys = new PressedKeys();
+  keys.onKeys(['/'], () => {
+    if (layout.isTyping || authOpen) return;
+    if (document.querySelector('dialog[open]')) return;
+    if (router.current.id !== 'search') {
+      router.navigate('search');
+    }
+    void tick().then(() => {
+      const input = document.querySelector<HTMLInputElement>('[data-global-search-input]');
+      input?.focus();
+    });
+  });
 
   $effect(() => {
     if (typeof document === 'undefined') return;
@@ -40,15 +79,9 @@
   });
 
   onMount(() => {
-    const mq = window.matchMedia('(prefers-color-scheme: light)');
-    const onSchemeChange = (e: MediaQueryListEvent) => {
-      systemPrefersLight = e.matches;
-    };
-    mq.addEventListener('change', onSchemeChange);
     void daemonStatus.refresh().catch(() => {});
     sse.start();
     return () => {
-      mq.removeEventListener('change', onSchemeChange);
       sse.stop();
     };
   });
@@ -90,8 +123,8 @@
 <style>
   .shell {
     display: flex;
-    height: 100vh;
-    width: 100vw;
+    height: 100dvh;
+    width: 100%;
     overflow: hidden;
   }
 
@@ -109,11 +142,5 @@
     overflow: hidden;
     display: flex;
     flex-direction: column;
-  }
-
-  @media (max-width: 760px) {
-    .shell {
-      flex-direction: column;
-    }
   }
 </style>

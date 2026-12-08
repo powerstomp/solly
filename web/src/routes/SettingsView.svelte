@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { resource, watch } from 'runed';
-  import { LoaderCircle, Plus, Save, Trash2 } from '@lucide/svelte';
+  import { resource, TextareaAutosize, watch } from 'runed';
+  import { HardDrive, LoaderCircle, RotateCcw, Save } from '@lucide/svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
   import RankingEditor from '$lib/components/RankingEditor.svelte';
@@ -8,15 +8,10 @@
   import { getConfig, patchConfig } from '$lib/api/generated/sdk.gen';
   import type { ConfigPatchRequest, ConfigView, ShareDir } from '$lib/api/generated/types.gen';
   import { uiPrefs } from '$lib/stores/preferences.svelte';
+  import { router } from '$lib/stores/router.svelte';
   import { daemonStatus } from '$lib/stores/status.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
 
-  let draft = $state<ConfigView | null>(null);
-  let passwordDraft = $state('');
-  let clearPassword = $state(false);
-  let autoJoinText = $state('');
-  let filtersText = $state('');
-  let originsText = $state('');
   const DOWNLOAD_PRESETS = [
     ['Folder per download', '{{if .Folder}}{{.Folder}}/{{end}}{{.File}}'],
     ['Peer / Folder', '{{.User}}/{{if .Folder}}{{.Folder}}/{{end}}{{.File}}'],
@@ -26,14 +21,25 @@
     ['Flat', '{{.File}}'],
   ] as const;
 
+  let draft = $state<ConfigView | null>(null);
+  let passwordDraft = $state('');
+  let clearPassword = $state(false);
+  let autoJoinText = $state('');
+  let originsText = $state('');
+  let descEl = $state<HTMLTextAreaElement | undefined>();
   let saving = $state(false);
+
+  new TextareaAutosize({
+    element: () => descEl,
+    input: () => draft?.user_info_description ?? '',
+    maxHeight: 220,
+  });
 
   function hydrate(cfg: ConfigView): void {
     draft = structuredClone(cfg);
     passwordDraft = '';
     clearPassword = false;
     autoJoinText = (cfg.auto_join_rooms ?? []).join(', ');
-    filtersText = (cfg.share_filters ?? []).join(', ');
     originsText = (cfg.allowed_origins ?? []).join(', ');
   }
 
@@ -61,19 +67,6 @@
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
-  }
-
-  function addShareRow(): void {
-    if (!draft) return;
-    draft.shares = [
-      ...(draft.shares ?? []),
-      { virtual_name: 'music', path: '', buddy_only: false },
-    ];
-  }
-
-  function removeShareRow(index: number): void {
-    if (!draft) return;
-    draft.shares = (draft.shares ?? []).filter((_, i) => i !== index);
   }
 
   async function handleSave(event: SubmitEvent): Promise<void> {
@@ -115,7 +108,7 @@
         auto_join_rooms: splitCommaList(autoJoinText),
         user_info_description: draft.user_info_description ?? '',
         user_info_picture: draft.user_info_picture ?? '',
-        share_filters: splitCommaList(filtersText),
+        share_filters: draft.share_filters ?? [],
         shares: (draft.shares ?? []).map((s): ShareDir => ({
           virtual_name: s.virtual_name.trim(),
           path: s.path.trim(),
@@ -142,11 +135,109 @@
   }
 </script>
 
+{#snippet displayFieldset()}
+  <fieldset class="panel sec">
+    <legend>
+      Display & Ranking
+      <span class="badge">Saved in browser</span>
+    </legend>
+
+    <div class="grid-3">
+      <div class="fg">
+        <span>Theme</span>
+        <div class="seg-group" role="group" aria-label="Color theme">
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={uiPrefs.theme === 'dark'}
+            onclick={() => uiPrefs.setTheme('dark')}
+          >
+            Dark
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={uiPrefs.theme === 'light'}
+            onclick={() => uiPrefs.setTheme('light')}
+          >
+            Light
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={uiPrefs.theme === 'system'}
+            onclick={() => uiPrefs.setTheme('system')}
+          >
+            System
+          </button>
+        </div>
+      </div>
+
+      <div class="fg">
+        <span>Search Results Layout</span>
+        <div class="seg-group" role="group" aria-label="Search results display layout">
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={uiPrefs.searchLayout === 'grouped'}
+            onclick={() => uiPrefs.setSearchLayout('grouped')}
+          >
+            Grouped
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={uiPrefs.searchLayout === 'flat'}
+            onclick={() => uiPrefs.setSearchLayout('flat')}
+          >
+            Flat
+          </button>
+        </div>
+      </div>
+
+      <div class="fg">
+        <span>Transfers Layout</span>
+        <div class="seg-group" role="group" aria-label="Transfers display layout">
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={uiPrefs.transfersLayout === 'grouped'}
+            onclick={() => uiPrefs.setTransfersLayout('grouped')}
+          >
+            Grouped
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={uiPrefs.transfersLayout === 'flat'}
+            onclick={() => uiPrefs.setTransfersLayout('flat')}
+          >
+            Flat
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div class="fg">
+      <span>Default Search Ranking</span>
+      <RankingEditor />
+    </div>
+  </fieldset>
+{/snippet}
+
 <PageFrame label="Settings">
   {#snippet toolbar()}
-    <strong>Daemon Configuration</strong>
-    <span class="hint">Display preferences save in browser automatically</span>
+    <strong>Settings</strong>
     <div class="spacer"></div>
+    <button
+      type="button"
+      class="btn btn-ghost"
+      onclick={() => router.navigate('shares')}
+      title="Manage shared folders and ignore filters"
+    >
+      <HardDrive size={13} />
+      Shares
+    </button>
     <button
       type="button"
       class="btn btn-ghost"
@@ -155,6 +246,7 @@
         if (configRes.current) hydrate(configRes.current);
       }}
     >
+      <RotateCcw size={13} />
       Reset
     </button>
     <button
@@ -174,155 +266,14 @@
   {/snippet}
 
   <div class="settings-scroll">
-    <div class="sections">
-      <fieldset class="panel sec">
-        <legend>
-          Interface & Display Preferences
-          <span class="badge">Saved in browser</span>
-        </legend>
-
-        <div class="grid-2">
-          <div class="fg">
-            <span>Theme</span>
-            <div class="seg-group" role="group" aria-label="Color theme">
-              <button
-                type="button"
-                class="seg-btn"
-                class:active={uiPrefs.theme === 'dark'}
-                onclick={() => uiPrefs.setTheme('dark')}
-              >
-                Dark
-              </button>
-              <button
-                type="button"
-                class="seg-btn"
-                class:active={uiPrefs.theme === 'light'}
-                onclick={() => uiPrefs.setTheme('light')}
-              >
-                Light
-              </button>
-              <button
-                type="button"
-                class="seg-btn"
-                class:active={uiPrefs.theme === 'system'}
-                onclick={() => uiPrefs.setTheme('system')}
-              >
-                System
-              </button>
-            </div>
-          </div>
-
-          <div class="fg">
-            <span>Search Results Display</span>
-            <div class="seg-group" role="group" aria-label="Search results display layout">
-              <button
-                type="button"
-                class="seg-btn"
-                class:active={uiPrefs.searchLayout === 'grouped'}
-                onclick={() => uiPrefs.setSearchLayout('grouped')}
-              >
-                Grouped
-              </button>
-              <button
-                type="button"
-                class="seg-btn"
-                class:active={uiPrefs.searchLayout === 'flat'}
-                onclick={() => uiPrefs.setSearchLayout('flat')}
-              >
-                Flat
-              </button>
-            </div>
-          </div>
-
-          <div class="fg">
-            <span>Transfers Display (Downloads & Uploads)</span>
-            <div class="seg-group" role="group" aria-label="Transfers display layout">
-              <button
-                type="button"
-                class="seg-btn"
-                class:active={uiPrefs.transfersLayout === 'grouped'}
-                onclick={() => uiPrefs.setTransfersLayout('grouped')}
-              >
-                Grouped
-              </button>
-              <button
-                type="button"
-                class="seg-btn"
-                class:active={uiPrefs.transfersLayout === 'flat'}
-                onclick={() => uiPrefs.setTransfersLayout('flat')}
-              >
-                Flat
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div class="fg">
-          <span>Default Search Ranking</span>
-          <RankingEditor />
-        </div>
-      </fieldset>
-
-      {#if draft}
-        <form id="daemon-config-form" class="daemon-sections" onsubmit={handleSave}>
-          <fieldset class="panel sec">
-            <legend>Soulseek Account & Network</legend>
-            <div class="grid-2">
-              <label class="fg">
-                <span>Username</span>
-                <input class="field" type="text" bind:value={draft.username} />
-              </label>
-              <label class="fg">
-                <span>
-                  Password
-                  {#if draft.password_set}
-                    <em class="hint">(configured)</em>
-                  {/if}
-                </span>
-                <input
-                  class="field"
-                  type="password"
-                  bind:value={passwordDraft}
-                  disabled={clearPassword}
-                  placeholder={draft.password_set
-                    ? 'Leave blank to keep existing'
-                    : 'Enter password'}
-                />
-              </label>
-              <label class="fg">
-                <span>Server Address</span>
-                <input class="field" type="text" bind:value={draft.server_addr} />
-              </label>
-              <label class="fg">
-                <span>Peer Listen Port</span>
-                <input
-                  class="field"
-                  type="number"
-                  min="1"
-                  max="65535"
-                  bind:value={draft.listen_port}
-                />
-              </label>
-            </div>
-            <div class="checks">
-              <label class="chk">
-                <input type="checkbox" bind:checked={draft.auto_connect} />
-                Auto-connect on startup
-              </label>
-              <label class="chk">
-                <input type="checkbox" bind:checked={clearPassword} />
-                Clear stored password
-              </label>
-            </div>
-            <label class="fg">
-              <span>Auto-join Rooms (comma-separated)</span>
-              <input class="field" type="text" bind:value={autoJoinText} />
-            </label>
-          </fieldset>
+    {#if draft}
+      <form id="daemon-config-form" class="settings-grid" onsubmit={handleSave}>
+        <div class="settings-col">
+          {@render displayFieldset()}
 
           <fieldset class="panel sec">
-            <legend>Directories</legend>
-            <div class="grid-2">
+            <legend>Downloads & Paths</legend>
+            <div class="grid-3">
               <label class="fg">
                 <span>Download Directory</span>
                 <input class="field" type="text" bind:value={draft.download_dir} />
@@ -335,15 +286,11 @@
                 <span>Data Directory (SQLite)</span>
                 <input class="field" type="text" bind:value={draft.data_dir} />
               </label>
-              <label class="fg">
-                <span>Share Ignore Filters (comma-separated)</span>
-                <input class="field" type="text" bind:value={filtersText} />
-              </label>
             </div>
             <div class="fg">
               <span>Download Path Template (Go <code>text/template</code>)</span>
               <input
-                class="field"
+                class="field mono"
                 type="text"
                 bind:value={draft.download_path_template}
                 aria-label="Download path template"
@@ -387,57 +334,63 @@
                 />
               </label>
             </div>
-            <div class="checks">
-              <label class="chk">
-                <input type="checkbox" bind:checked={draft.rescan_on_startup} />
-                Rescan shares on startup
+          </fieldset>
+        </div>
+
+        <div class="settings-col">
+          <fieldset class="panel sec">
+            <legend>Soulseek Account & Network</legend>
+            <div class="grid-2">
+              <label class="fg">
+                <span>Username</span>
+                <input class="field" type="text" bind:value={draft.username} />
+              </label>
+              <label class="fg">
+                <span>
+                  Password
+                  {#if draft.password_set}
+                    <em class="hint">(configured)</em>
+                  {/if}
+                </span>
+                <input
+                  class="field"
+                  type="password"
+                  bind:value={passwordDraft}
+                  disabled={clearPassword}
+                  placeholder={draft.password_set
+                    ? 'Leave blank to keep existing'
+                    : 'Enter password'}
+                />
+              </label>
+              <label class="fg">
+                <span>Server Address</span>
+                <input class="field" type="text" bind:value={draft.server_addr} />
+              </label>
+              <label class="fg">
+                <span>Peer Listen Port</span>
+                <input
+                  class="field"
+                  type="number"
+                  min="1"
+                  max="65535"
+                  bind:value={draft.listen_port}
+                />
               </label>
             </div>
-          </fieldset>
-
-          <fieldset class="panel sec">
-            <legend>
-              Shared Directories
-              <button type="button" class="btn btn-sm" onclick={addShareRow}>
-                <Plus size={12} />
-                Add Share
-              </button>
-            </legend>
-            {#if (draft.shares ?? []).length === 0}
-              <p class="hint">No shared directories configured.</p>
-            {:else}
-              <div class="shares-list">
-                {#each draft.shares ?? [] as share, idx (idx)}
-                  <div class="share-row">
-                    <input
-                      class="field"
-                      type="text"
-                      bind:value={share.virtual_name}
-                      placeholder="Virtual name"
-                      aria-label="Virtual share name"
-                    />
-                    <input
-                      class="field grow"
-                      type="text"
-                      bind:value={share.path}
-                      placeholder="Filesystem path"
-                      aria-label="Share disk path"
-                    />
-                    <label class="chk">
-                      <input type="checkbox" bind:checked={share.buddy_only} />
-                      Buddy only
-                    </label>
-                    <button
-                      type="button"
-                      class="btn btn-sm btn-danger"
-                      onclick={() => removeShareRow(idx)}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                {/each}
-              </div>
-            {/if}
+            <label class="fg">
+              <span>Auto-join Rooms (comma-separated)</span>
+              <input class="field" type="text" bind:value={autoJoinText} />
+            </label>
+            <div class="checks">
+              <label class="chk">
+                <input type="checkbox" bind:checked={draft.auto_connect} />
+                Auto-connect on startup
+              </label>
+              <label class="chk">
+                <input type="checkbox" bind:checked={clearPassword} />
+                Clear stored password
+              </label>
+            </div>
           </fieldset>
 
           <fieldset class="panel sec">
@@ -502,14 +455,6 @@
             </div>
             <div class="checks">
               <label class="chk">
-                <input type="checkbox" bind:checked={draft.search_enabled} />
-                Respond to inbound searches
-              </label>
-              <label class="chk">
-                <input type="checkbox" bind:checked={draft.reveal_buddy_shares} />
-                Reveal buddy shares as locked to public
-              </label>
-              <label class="chk">
                 <input type="checkbox" bind:checked={draft.prefer_buddies} />
                 Prioritize buddies in upload queue
               </label>
@@ -538,14 +483,25 @@
             </label>
             <label class="fg">
               <span>User Info Description</span>
-              <textarea class="field" rows="3" bind:value={draft.user_info_description}></textarea>
+              <textarea
+                bind:this={descEl}
+                class="field"
+                rows={3}
+                bind:value={draft.user_info_description}></textarea>
             </label>
           </fieldset>
-        </form>
-      {:else}
-        <LoadingState title="Loading daemon configuration..." />
-      {/if}
-    </div>
+        </div>
+      </form>
+    {:else}
+      <div class="settings-grid">
+        <div class="settings-col">
+          {@render displayFieldset()}
+        </div>
+        <div class="settings-col">
+          <LoadingState title="Loading daemon configuration..." />
+        </div>
+      </div>
+    {/if}
   </div>
 </PageFrame>
 
@@ -554,24 +510,29 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+    overflow-x: hidden;
   }
 
-  .sections,
-  .daemon-sections {
+  .settings-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.875rem;
+    align-items: start;
+    padding: 0.875rem;
+    min-width: 0;
+  }
+
+  .settings-col {
     display: flex;
     flex-direction: column;
     gap: 0.875rem;
-  }
-
-  .sections {
-    padding: 0.875rem;
-    max-width: 64rem;
+    min-width: 0;
   }
 
   .sec {
     margin: 0;
     min-width: 0;
-    padding: 0.875rem;
+    padding: 0.9rem;
     display: flex;
     flex-direction: column;
     gap: 0.75rem;
@@ -590,20 +551,14 @@
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 0.75rem;
+    min-width: 0;
   }
 
   .grid-3 {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 0.75rem;
-  }
-
-  .fg {
-    display: flex;
-    flex-direction: column;
-    gap: 0.3rem;
-    font-size: 12px;
-    color: var(--color-text-muted);
+    min-width: 0;
   }
 
   .checks {
@@ -626,29 +581,24 @@
     font-size: 12.5px;
   }
 
-  .shares-list {
-    display: flex;
-    flex-direction: column;
-    gap: 0.45rem;
-  }
-
-  .share-row {
-    display: flex;
-    align-items: center;
-    gap: 0.45rem;
-  }
-
-  .grow {
-    flex: 1;
-  }
-
   .hint {
     color: var(--color-text-dim);
     font-size: 12px;
     margin: 0;
   }
 
+  @media (max-width: 1080px) {
+    .settings-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
   @media (max-width: 760px) {
+    .settings-grid {
+      padding: 0.75rem;
+      gap: 0.75rem;
+    }
+
     .grid-2,
     .grid-3 {
       grid-template-columns: 1fr;

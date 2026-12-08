@@ -8,7 +8,7 @@
   import { deletePeer, listPeers, requestPeerInfo, updatePeer } from '$lib/api/generated/sdk.gen';
   import type { PeerDto } from '$lib/api/generated/types.gen';
   import { router } from '$lib/stores/router.svelte';
-  import { sse } from '$lib/stores/sse.svelte';
+  import { useSseEvent } from '$lib/stores/sseHooks';
   import { toasts } from '$lib/stores/toast.svelte';
   import { userInfoModal } from '$lib/stores/userInfo.svelte';
   import { formatSpeed } from '$lib/utils/format';
@@ -23,10 +23,10 @@
 
   const peersRes = resource(
     () => filter,
-    async (activeFilter, _prev, { signal }) => {
+    async (f, _prev, { signal }) => {
       const res = await unwrap(
         listPeers({
-          ...(activeFilter ? { query: { filter: activeFilter } } : {}),
+          query: f ? { filter: f } : undefined,
           signal,
         }),
       );
@@ -44,17 +44,15 @@
     },
   );
 
-  $effect(() => {
-    return sse.on('peer.updated', (updated) => {
-      const idx = peersRes.current.findIndex((p) => p.username === updated.username);
-      if (idx >= 0) {
-        const next = peersRes.current.slice();
-        next[idx] = updated;
-        peersRes.mutate(next);
-      } else {
-        void peersRes.refetch();
-      }
-    });
+  useSseEvent('peer.updated', (updated) => {
+    const idx = peersRes.current.findIndex((p) => p.username === updated.username);
+    if (idx >= 0) {
+      const next = peersRes.current.slice();
+      next[idx] = updated;
+      peersRes.mutate(next);
+    } else {
+      void peersRes.refetch();
+    }
   });
 
   async function addBuddy(event: SubmitEvent): Promise<void> {
@@ -140,6 +138,7 @@
       type="button"
       class="btn btn-sm"
       class:btn-primary={p.is_buddy}
+      aria-pressed={p.is_buddy}
       onclick={() => toggleFlag(p, 'is_buddy')}
     >
       Buddy
@@ -148,6 +147,7 @@
       type="button"
       class="btn btn-sm"
       class:btn-danger={p.is_banned}
+      aria-pressed={p.is_banned}
       onclick={() => toggleFlag(p, 'is_banned')}
     >
       Ban
@@ -156,6 +156,7 @@
       type="button"
       class="btn btn-sm"
       class:badge-warn={p.is_ignored}
+      aria-pressed={p.is_ignored}
       onclick={() => toggleFlag(p, 'is_ignored')}
     >
       Ignore
@@ -186,13 +187,19 @@
         void saveNote(p.username);
       }}
     >
-      <input class="field field-sm note-input" type="text" bind:value={noteDraft} />
+      <input
+        class="field field-sm note-input"
+        type="text"
+        bind:value={noteDraft}
+        aria-label="Note for {p.username}"
+      />
       <button type="submit" class="btn btn-sm btn-primary">Save</button>
     </form>
   {:else}
     <button
       type="button"
       class="note-btn"
+      aria-label="Edit note for {p.username}"
       onclick={() => {
         editingNoteUser = p.username;
         noteDraft = p.note;
@@ -207,24 +214,27 @@
   <div class="row-actions">
     <button
       type="button"
-      class="btn btn-sm"
+      class="btn btn-sm btn-icon"
       title="Browse shares"
+      aria-label="Browse shares for {p.username}"
       onclick={() => router.navigate('browse', { user: p.username })}
     >
       <FolderOpen size={12} />
     </button>
     <button
       type="button"
-      class="btn btn-sm"
+      class="btn btn-sm btn-icon"
       title="Private message"
+      aria-label="Message {p.username}"
       onclick={() => router.navigate('chat', { pm: p.username })}
     >
       <MessageSquare size={12} />
     </button>
     <button
       type="button"
-      class="btn btn-sm"
+      class="btn btn-sm btn-icon"
       title="Request peer info"
+      aria-label="Refresh info for {p.username}"
       disabled={fetchingInfoUser === p.username}
       onclick={() => fetchInfo(p.username)}
     >
@@ -236,12 +246,25 @@
     </button>
     <button
       type="button"
-      class="btn btn-sm btn-danger"
+      class="btn btn-sm btn-danger btn-icon"
       title="Remove peer"
+      aria-label="Remove {p.username}"
       onclick={() => removePeer(p.username)}
     >
       <Trash2 size={12} />
     </button>
+  </div>
+{/snippet}
+
+{#snippet peerMobileCard(p: PeerDto)}
+  <div class="mc-top">
+    {@render userCell(p)}
+    {@render statsCell(p)}
+  </div>
+  <div class="mc-note">{@render noteCell(p)}</div>
+  <div class="mc-bottom">
+    {@render flagsCell(p)}
+    {@render actionsCell(p)}
   </div>
 {/snippet}
 
@@ -266,7 +289,7 @@
 
     <form class="add-form" onsubmit={addBuddy}>
       <input
-        class="field"
+        class="field grow"
         type="text"
         bind:value={usernameInput}
         placeholder="Add buddy username..."
@@ -284,6 +307,7 @@
     rowKey={(p) => p.username}
     loading={peersRes.loading}
     loadingText="Loading peers..."
+    mobileCard={peerMobileCard}
     columns={[
       { key: 'user', label: 'Peer', width: '20%', cell: userCell },
       { key: 'flags', label: 'Relationship', width: '24%', cell: flagsCell },
@@ -298,18 +322,12 @@
 <style>
   .add-form,
   .flag-btns,
-  .row-actions,
-  .user-cell,
   .note-form,
   .peer-stats {
     display: inline-flex;
     align-items: center;
     gap: 0.35rem;
-  }
-
-  .muted {
-    color: var(--color-text-dim);
-    font-size: 12px;
+    flex-wrap: wrap;
   }
 
   .note-input {
@@ -326,5 +344,18 @@
 
   .note-btn:hover {
     color: var(--color-text);
+  }
+
+  .mc-top,
+  .mc-bottom {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+  }
+
+  .mc-note {
+    font-size: 12.5px;
   }
 </style>
