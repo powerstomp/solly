@@ -20,6 +20,18 @@ Default web UI is hosted at `http://127.0.0.1:12235`.
 > [!IMPORTANT]
 > You need to set `http_auth_token` and `allowed_origins` if you want to bind to non-loopback addresses.
 
+## Updating
+
+Automatic update checks are out of scope, but you can check and self-update:
+
+```sh
+solly version
+solly update -check # dry run
+solly update # do the actual update (remember to restart!)
+solly update -version vx.y.z -force # downgrade
+solly update -channel unstable
+```
+
 ## Running in `systemd`
 
 A hardened `systemd` unit is at [`contrib/systemd/solly.service`](contrib/systemd/solly.service):

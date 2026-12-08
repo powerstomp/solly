@@ -1,7 +1,6 @@
 {
   "name": "web",
   "private": true,
-  "version": "0.3.3",
   "type": "module",
   "scripts": {
     "dev": "bun --bun vite dev",

@@ -14,11 +14,14 @@ import (
 	"time"
 
 	"github.com/powerstomp/solly/internal/api"
+	"github.com/powerstomp/solly/internal/buildinfo"
 	"github.com/powerstomp/solly/internal/config"
 	"github.com/powerstomp/solly/internal/daemon"
+	"github.com/powerstomp/solly/internal/selfupdate"
 )
 
 func main() {
+	selfupdate.CleanupStaleExecutable()
 	if err := run(os.Args[1:], os.Stderr); err != nil {
 		if !errors.Is(err, flag.ErrHelp) {
 			slog.Error("solly exited with error", "err", err)
@@ -37,6 +40,11 @@ func run(args []string, out io.Writer) error {
 	switch args[0] {
 	case "serve":
 		return runServe(args[1:])
+	case "update":
+		return runUpdate(args[1:], out)
+	case "version", "-v", "--version":
+		_, err := fmt.Fprintln(out, buildinfo.Get().String())
+		return err
 	case "help", "-h", "--help":
 		printUsage(out)
 		return nil
@@ -54,9 +62,11 @@ Usage:
 
 Commands:
   serve    Start the Soulseek daemon and HTTP/Web UI server
+  update   Manually check for or install a new release
+  version  Print build version information
   help     Show this help message
 
-Run "solly serve -h" for server flags.
+Run "solly serve -h" for server flags, or "solly update -h" for update flags.
 `)
 }
 

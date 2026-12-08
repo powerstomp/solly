@@ -7,6 +7,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
+	"github.com/powerstomp/solly/internal/buildinfo"
 
 	"github.com/powerstomp/solly/internal/transfers"
 )
@@ -67,7 +68,7 @@ func NewAPI(opts ...Option) (http.Handler, huma.API) {
 	}
 
 	mux := http.NewServeMux()
-	humaCfg := huma.DefaultConfig("solly", "0.3.3")
+	humaCfg := huma.DefaultConfig("solly", buildinfo.Current())
 	humaCfg.Info.Description = "Headless Soulseek daemon control plane and SSE stream"
 	if cfg.security.AuthToken != "" {
 		humaCfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{

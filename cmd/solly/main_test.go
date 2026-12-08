@@ -25,6 +25,14 @@ func TestRunSubcommandDispatch(t *testing.T) {
 	}
 
 	out.Reset()
+	if err := run([]string{"version"}, &out); err != nil {
+		t.Fatalf("version subcommand failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "solly ") {
+		t.Fatalf("expected version output, got %q", out.String())
+	}
+
+	out.Reset()
 	if err := run([]string{"unknown"}, &out); err == nil {
 		t.Fatal("expected error for unknown subcommand")
 	}
