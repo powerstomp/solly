@@ -102,6 +102,11 @@ func (w *indirectWaiter) cancelCantConnect() {
 // SendPeer sends a Peer ("P") message to username, reusing an active pooled "P"
 // connection or establishing one via direct dial + indirect ConnectToPeer/PierceFireWall.
 func (m *NetManager) SendPeer(ctx context.Context, username string, msg PeerMessage) error {
+	pc, err := m.getOrDialPeer(ctx, username)
+	if err != nil {
+		return err
+	}
+
 	payload, err := msg.Pack()
 	if err != nil {
 		return err
@@ -118,10 +123,6 @@ func (m *NetManager) SendPeer(ctx context.Context, username string, msg PeerMess
 		m.ExpectFolderContentsToken(username, v.Token, v.FolderPath)
 	}
 
-	pc, err := m.getOrDialPeer(ctx, username)
-	if err != nil {
-		return err
-	}
 	if !pc.enqueue(frame) {
 		// Pooled socket closed just before enqueue; retry once with a fresh dial.
 		pc, err = m.getOrDialPeer(ctx, username)

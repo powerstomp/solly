@@ -989,3 +989,74 @@ func TestDaemonPersistsAndRestoresWishlistResults(t *testing.T) {
 		t.Fatalf("expected persisted results cleared by StopSearch, got (%d, %v)", len(left), err)
 	}
 }
+
+func TestSearchEvalDecoupledFromSendQueue(t *testing.T) {
+	tmp := t.TempDir()
+	musicDir := filepath.Join(tmp, "music")
+	if err := os.MkdirAll(musicDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(musicDir, "aphex twin track.flac"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DownloadDir = filepath.Join(tmp, "dl")
+	cfg.IncompleteDir = filepath.Join(tmp, "inc")
+	cfg.Shares = []config.ShareDir{{VirtualName: "music", Path: musicDir}}
+
+	ctx := t.Context()
+	d, err := New(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = d.Shutdown(context.Background()) }()
+
+	if err := d.rescanShares(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start only the eval worker so searchSendCh stays undrained, proving
+	// evaluation finishes without network dialing and drops stale replies cleanly.
+	evalCtx := d.bg.Start()
+	d.spawnBackground(func(ctx context.Context) { d.runSearchEvalWorker(ctx) })
+
+	nm := slsk.NewNetManager(slsk.Config{}, slsk.Handlers{})
+	d.searchEvalCh <- searchEvalTask{nm: nm, source: slsk.MsgTypeDistributed, username: "alice", token: 42, query: "no-such-match"}
+	d.searchEvalCh <- searchEvalTask{nm: nm, source: slsk.MsgTypeDistributed, username: "bob", token: 43, query: "aphex"}
+
+	select {
+	case task := <-d.searchSendCh:
+		if task.username != "bob" || task.token != 43 || len(task.resp.PublicFiles) != 1 {
+			t.Fatalf("unexpected queued reply task: %+v", task)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for evaluated search hit")
+	}
+
+	// Verify runSearchSendWorker drops stale tasks without calling SendPeer.
+	sendCtx, cancelSend := context.WithCancel(evalCtx)
+	d.searchSendCh <- searchSendTask{
+		nm:         nm,
+		source:     slsk.MsgTypeDistributed,
+		username:   "carol",
+		token:      44,
+		query:      "aphex",
+		resp:       &slsk.FileSearchResponse{Token: 44},
+		enqueuedAt: time.Now().Add(-searchReplyTimeout - time.Second),
+	}
+	sendDone := make(chan struct{})
+	go func() {
+		defer close(sendDone)
+		d.runSearchSendWorker(sendCtx)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(d.searchSendCh) > 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancelSend()
+	<-sendDone
+	if len(d.searchSendCh) != 0 {
+		t.Fatalf("expected stale task drained, remaining=%d", len(d.searchSendCh))
+	}
+}

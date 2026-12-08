@@ -1201,3 +1201,26 @@ func TestNetManagerBrowseStreamErrorAndNormalizedFolder(t *testing.T) {
 		t.Fatal("timed out waiting for normalized FolderContentsResponse")
 	}
 }
+
+type packCountingMsg struct {
+	PeerMessage
+	packs *int
+}
+
+func (m *packCountingMsg) Code() uint32 { return CodeQueueUpload }
+func (m *packCountingMsg) Pack() ([]byte, error) {
+	*m.packs++
+	return (&QueueUpload{FilePath: "a.mp3"}).Pack()
+}
+
+func TestSendPeerSkipsPackWhenDialFails(t *testing.T) {
+	nm := NewNetManager(Config{}, Handlers{})
+	packs := 0
+	err := nm.SendPeer(t.Context(), "nobody", &packCountingMsg{packs: &packs})
+	if !errors.Is(err, ErrShuttingDown) {
+		t.Fatalf("expected ErrShuttingDown, got %v", err)
+	}
+	if packs != 0 {
+		t.Fatalf("expected Pack not called when dial fails, got %d", packs)
+	}
+}

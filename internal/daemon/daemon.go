@@ -28,20 +28,32 @@ import (
 )
 
 const (
-	searchReplyWorkers       = 8
-	searchReplyQueueSize     = 512
-	searchReplyTimeout       = 10 * time.Second
+	searchEvalWorkers        = 4
+	searchEvalQueueSize      = 1024
+	searchSendWorkers        = 64
+	searchSendQueueSize      = 1024
+	searchReplyTimeout       = 5 * time.Second
 	maxUserInfoPictureBytes  = 8 << 20
 	wishlistSessionPrefix    = "wishlist-"
 	maxPersistedWishlistHits = 2500
 )
 
-type searchReplyTask struct {
+type searchEvalTask struct {
 	nm       *slsk.NetManager
 	source   slsk.MessageType
 	username string
 	token    uint32
 	query    string
+}
+
+type searchSendTask struct {
+	nm         *slsk.NetManager
+	source     slsk.MessageType
+	username   string
+	token      uint32
+	query      string
+	resp       *slsk.FileSearchResponse
+	enqueuedAt time.Time
 }
 
 type searchEvalConfig struct {
@@ -83,7 +95,8 @@ type Daemon struct {
 	bg       bgGroup
 
 	excludedPhrases atomic.Pointer[[]string]
-	searchReplyCh   chan searchReplyTask
+	searchEvalCh    chan searchEvalTask
+	searchSendCh    chan searchSendTask
 	autoBuddyMu     sync.Mutex
 }
 
@@ -134,20 +147,21 @@ func New(ctx context.Context, logger *slog.Logger, cfgPath string, cfg config.Co
 	})
 
 	d := &Daemon{
-		log:           logger,
-		cfgPath:       cfgPath,
-		cfg:           cfg.Clone(),
-		db:            db,
-		cacheDB:       cacheDB,
-		broker:        broker,
-		sharesStore:   sharesStore,
-		scanner:       scanner,
-		browseMgr:     browseMgr,
-		policy:        policy,
-		net:           &netController{},
-		rooms:         newRoomState(),
-		peers:         newPeerCache(),
-		searchReplyCh: make(chan searchReplyTask, searchReplyQueueSize),
+		log:          logger,
+		cfgPath:      cfgPath,
+		cfg:          cfg.Clone(),
+		db:           db,
+		cacheDB:      cacheDB,
+		broker:       broker,
+		sharesStore:  sharesStore,
+		scanner:      scanner,
+		browseMgr:    browseMgr,
+		policy:       policy,
+		net:          &netController{},
+		rooms:        newRoomState(),
+		peers:        newPeerCache(),
+		searchEvalCh: make(chan searchEvalTask, searchEvalQueueSize),
+		searchSendCh: make(chan searchSendTask, searchSendQueueSize),
 	}
 	d.searchMgr = search.NewManagerWithOptions(search.ManagerOptions{
 		Publisher: searchEventAdapter{d: d},
@@ -202,9 +216,14 @@ func (d *Daemon) Start(ctx context.Context, noConnect, noScan bool) {
 	d.spawnBackground(func(ctx context.Context) {
 		d.runBrowsePruneLoop(ctx)
 	})
-	for range searchReplyWorkers {
+	for range searchEvalWorkers {
 		d.spawnBackground(func(ctx context.Context) {
-			d.runSearchReplyWorker(ctx)
+			d.runSearchEvalWorker(ctx)
+		})
+	}
+	for range searchSendWorkers {
+		d.spawnBackground(func(ctx context.Context) {
+			d.runSearchSendWorker(ctx)
 		})
 	}
 
@@ -414,81 +433,118 @@ func (d *Daemon) readSearchEvalConfig() searchEvalConfig {
 	}
 }
 
-func (d *Daemon) runSearchReplyWorker(ctx context.Context) {
+func (d *Daemon) runSearchEvalWorker(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case task := <-d.searchReplyCh:
+		case task := <-d.searchEvalCh:
 			if d.bg.Closing() || task.nm == nil {
 				continue
 			}
-			debugEnabled := d.log.Enabled(ctx, slog.LevelDebug)
-			var evalStart time.Time
-			if debugEnabled {
-				evalStart = time.Now()
-			}
-			cfg := d.readSearchEvalConfig()
-			if !cfg.enabled {
-				if debugEnabled {
-					d.log.Debug("inbound search query", "src", task.source, "user", task.username, "token", task.token, "query", task.query, "skipped", "disabled")
-				}
+			resp, ok := d.evaluateSearchTask(ctx, task)
+			if !ok {
 				continue
 			}
-			tier := d.policy.TierFor(task.username)
-			if tier == shares.PermBanned {
-				if debugEnabled {
-					d.log.Debug("inbound search query", "src", task.source, "user", task.username, "token", task.token, "query", task.query, "skipped", "banned")
-				}
-				continue
+			select {
+			case d.searchSendCh <- searchSendTask{
+				nm:         task.nm,
+				source:     task.source,
+				username:   task.username,
+				token:      task.token,
+				query:      task.query,
+				resp:       resp,
+				enqueuedAt: time.Now(),
+			}:
+			default:
+				d.log.Debug("outbound search reply dropped", "src", task.source, "user", task.username, "token", task.token, "reason", "send_queue_full")
 			}
-			cat := d.sharesStore.Current()
-			var res search.EvalResult
-			if cat != nil {
-				var excl []string
-				if ep := d.excludedPhrases.Load(); ep != nil {
-					excl = *ep
-				}
-				res = search.EvaluateInbound(cat, task.query, search.EvalOptions{
-					Tier:              tier,
-					RevealBuddyShares: cfg.revealBuddyShares,
-					MaxResults:        cfg.maxResults,
-					MinSearchChars:    cfg.minSearchChars,
-					ExcludedPhrases:   excl,
-				})
-			}
-			if debugEnabled {
-				d.log.Debug("inbound search query",
-					"src", task.source,
-					"user", task.username,
-					"token", task.token,
-					"query", task.query,
-					"hits", res.Total(),
-					"shared", cat != nil,
-					"eval_us", time.Since(evalStart).Microseconds(),
-				)
-			}
-			if res.Total() == 0 {
-				continue
-			}
+		}
+	}
+}
 
-			_, queued, slotAvail := d.transferMgr.UploadQueueStats()
-			resp := &slsk.FileSearchResponse{
-				SearchUsername:   cfg.username,
-				Token:            task.token,
-				PublicFiles:      entriesToSharedFiles(res.Public),
-				SlotAvailable:    slotAvail,
-				UploadSpeed:      d.peers.UploadSpeed(cfg.username),
-				NumQueuedUploads: queued,
-				PrivateFiles:     entriesToSharedFiles(res.Private),
+func (d *Daemon) evaluateSearchTask(ctx context.Context, task searchEvalTask) (*slsk.FileSearchResponse, bool) {
+	debugEnabled := d.log.Enabled(ctx, slog.LevelDebug)
+	var evalStart time.Time
+	if debugEnabled {
+		evalStart = time.Now()
+	}
+	cfg := d.readSearchEvalConfig()
+	if !cfg.enabled {
+		if debugEnabled {
+			d.log.Debug("inbound search query", "src", task.source, "user", task.username, "token", task.token, "query", task.query, "skipped", "disabled")
+		}
+		return nil, false
+	}
+	tier := d.policy.TierFor(task.username)
+	if tier == shares.PermBanned {
+		if debugEnabled {
+			d.log.Debug("inbound search query", "src", task.source, "user", task.username, "token", task.token, "query", task.query, "skipped", "banned")
+		}
+		return nil, false
+	}
+	cat := d.sharesStore.Current()
+	var res search.EvalResult
+	if cat != nil {
+		var excl []string
+		if ep := d.excludedPhrases.Load(); ep != nil {
+			excl = *ep
+		}
+		res = search.EvaluateInbound(cat, task.query, search.EvalOptions{
+			Tier:              tier,
+			RevealBuddyShares: cfg.revealBuddyShares,
+			MaxResults:        cfg.maxResults,
+			MinSearchChars:    cfg.minSearchChars,
+			ExcludedPhrases:   excl,
+		})
+	}
+	if debugEnabled {
+		d.log.Debug("inbound search query",
+			"src", task.source,
+			"user", task.username,
+			"token", task.token,
+			"query", task.query,
+			"hits", res.Total(),
+			"shared", cat != nil,
+			"eval_us", time.Since(evalStart).Microseconds(),
+		)
+	}
+	if res.Total() == 0 {
+		return nil, false
+	}
+
+	_, queued, slotAvail := d.transferMgr.UploadQueueStats()
+	return &slsk.FileSearchResponse{
+		SearchUsername:   cfg.username,
+		Token:            task.token,
+		PublicFiles:      entriesToSharedFiles(res.Public),
+		SlotAvailable:    slotAvail,
+		UploadSpeed:      d.peers.UploadSpeed(cfg.username),
+		NumQueuedUploads: queued,
+		PrivateFiles:     entriesToSharedFiles(res.Private),
+	}, true
+}
+
+func (d *Daemon) runSearchSendWorker(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case task := <-d.searchSendCh:
+			if d.bg.Closing() || task.nm == nil || task.resp == nil {
+				continue
+			}
+			if time.Since(task.enqueuedAt) > searchReplyTimeout {
+				d.log.Debug("outbound search reply dropped", "src", task.source, "user", task.username, "token", task.token, "reason", "stale")
+				continue
 			}
 			sendCtx, cancel := context.WithTimeout(ctx, searchReplyTimeout)
-			sendErr := task.nm.SendPeer(sendCtx, task.username, resp)
+			sendErr := task.nm.SendPeer(sendCtx, task.username, task.resp)
 			cancel()
 			if sendErr != nil {
-				d.log.Debug("failed to send inbound search reply", "user", task.username, "hits", res.Total(), "err", sendErr)
+				d.log.Debug("failed to send inbound search reply", "user", task.username, "hits", len(task.resp.PublicFiles)+len(task.resp.PrivateFiles), "err", sendErr)
 			} else {
-				d.log.Debug("sent inbound search reply", "src", task.source, "user", task.username, "query", task.query, "public", len(res.Public), "private", len(res.Private))
+				d.log.Debug("sent inbound search reply", "src", task.source, "user", task.username, "query", task.query, "public", len(task.resp.PublicFiles), "private", len(task.resp.PrivateFiles))
 			}
 		}
 	}
@@ -641,9 +697,9 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 				return
 			}
 			select {
-			case d.searchReplyCh <- searchReplyTask{nm: nm, source: source, username: username, token: token, query: query}:
+			case d.searchEvalCh <- searchEvalTask{nm: nm, source: source, username: username, token: token, query: query}:
 			default:
-				d.log.Debug("inbound search query dropped", "src", source, "user", username, "token", token, "query", query, "reason", "queue_full")
+				d.log.Debug("inbound search query dropped", "src", source, "user", username, "token", token, "query", query, "reason", "eval_queue_full")
 			}
 		},
 
