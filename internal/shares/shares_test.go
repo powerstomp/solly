@@ -3,6 +3,7 @@ package shares_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -727,5 +728,148 @@ func TestStatAndOpenUploadRooted(t *testing.T) {
 			_ = f.Close()
 		}
 		t.Fatalf("deleted file OpenUpload error = %v, want ErrFileReadError", err)
+	}
+}
+
+func TestMultiRootOverlapsAndDeduplication(t *testing.T) {
+	tmp := t.TempDir()
+	pubDir := filepath.Join(tmp, "music")
+	privDir := filepath.Join(pubDir, "vip")
+	privDeepDir := filepath.Join(privDir, "deep")
+	hiddenDir := filepath.Join(pubDir, ".hidden")
+
+	pubFile := filepath.Join(pubDir, "public.flac")
+	deepFile := filepath.Join(privDeepDir, "deep.flac")
+	hiddenFile := filepath.Join(hiddenDir, "explicit.flac")
+	writeTestFile(t, pubFile, []byte("pub"))
+	writeTestFile(t, deepFile, []byte("vip"))
+	writeTestFile(t, hiddenFile, []byte("hid"))
+
+	scanner := shares.NewScanner(nil, nil)
+	cat, err := scanner.Scan(context.Background(), shares.ScanOptions{
+		Roots: []shares.ShareRoot{
+			{VirtualName: "Music", RealPath: pubDir, Tier: shares.PermPublic},
+			{VirtualName: "MusicDup", RealPath: pubDir, Tier: shares.PermPublic},
+			{VirtualName: "VIP", RealPath: privDir, Tier: shares.PermBuddy},
+			{VirtualName: "LeakDeep", RealPath: privDeepDir, Tier: shares.PermPublic},
+			{VirtualName: "HiddenShare", RealPath: hiddenDir, Tier: shares.PermPublic},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, ok := cat.ResolveUpload(`Music\public.flac`, shares.PermPublic); !ok {
+		t.Fatal("expected public track under Music")
+	}
+	if _, _, ok := cat.ResolveUpload(`MusicDup\public.flac`, shares.PermPublic); ok {
+		t.Fatal("duplicate root MusicDup should have been skipped")
+	}
+	if rp, _, ok := cat.ResolveUpload(`VIP\deep\deep.flac`, shares.PermBuddy); !ok || rp != deepFile {
+		t.Fatalf("expected VIP deep track for buddy: ok=%v rp=%q", ok, rp)
+	}
+	if _, _, ok := cat.ResolveUpload(`VIP\deep\deep.flac`, shares.PermPublic); ok {
+		t.Fatal("buddy deep track exposed to public tier")
+	}
+	for _, leaked := range []string{`Music\vip\deep\deep.flac`, `LeakDeep\deep.flac`} {
+		if _, _, ok := cat.ResolveUpload(leaked, shares.PermBuddy); ok {
+			t.Fatalf("overlapping root %q should not duplicate VIP subtree", leaked)
+		}
+	}
+	if rp, _, ok := cat.ResolveUpload(`HiddenShare\explicit.flac`, shares.PermPublic); !ok || rp != hiddenFile {
+		t.Fatalf("explicit root inside excluded dir should scan cleanly: ok=%v rp=%q", ok, rp)
+	}
+	if _, _, ok := cat.ResolveUpload(`Music\.hidden\explicit.flac`, shares.PermPublic); ok {
+		t.Fatal("expected .hidden inside Music to remain excluded")
+	}
+	if _, files := cat.Stats(true); files != 3 {
+		t.Fatalf("total unique files = %d, want 3", files)
+	}
+}
+
+type checkpointTrackingCache struct {
+	*batchPruneMemCache
+	putBatches []int
+}
+
+func (c *checkpointTrackingCache) PutMetadataBatch(ctx context.Context, items []shares.CachedMetadata) error {
+	c.mu.Lock()
+	c.putBatches = append(c.putBatches, len(items))
+	c.mu.Unlock()
+	return c.batchPruneMemCache.PutMetadataBatch(ctx, items)
+}
+
+type cancelAfterCallsParser struct {
+	*mockParser
+	cancelAt int
+	cancel   context.CancelFunc
+}
+
+func (p *cancelAfterCallsParser) ParseAudio(path string) (shares.AudioMeta, error) {
+	meta, err := p.mockParser.ParseAudio(path)
+	if p.cancel != nil && p.totalCalls() >= p.cancelAt {
+		p.cancel()
+	}
+	return meta, err
+}
+
+func TestChunkedMetadataCheckpointingAcrossCancel(t *testing.T) {
+	tmp := t.TempDir()
+	pubDir := filepath.Join(tmp, "music")
+	artistDir := filepath.Join(pubDir, "Artist")
+	if err := os.MkdirAll(artistDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const totalFiles = 2600
+	baseParser := newMockParser()
+	for i := range totalFiles {
+		p := filepath.Join(artistDir, fmt.Sprintf("%04d.flac", i))
+		writeTestFile(t, p, []byte("x"))
+		baseParser.meta[p] = shares.AudioMeta{Bitrate: 1000, Flags: shares.FlagLossless}
+	}
+
+	cache := &checkpointTrackingCache{
+		batchPruneMemCache: &batchPruneMemCache{memCache: newMemCache(false)},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Cancel during the second chunk after the first 2500-file batch has been parsed and checkpointed.
+	cancelParser := &cancelAfterCallsParser{
+		mockParser: baseParser,
+		cancelAt:   2520,
+		cancel:     cancel,
+	}
+	opts := shares.ScanOptions{
+		Roots:   []shares.ShareRoot{{VirtualName: "Music", RealPath: pubDir, Tier: shares.PermPublic}},
+		Filters: []string{},
+	}
+
+	_, err := shares.NewScanner(cache, cancelParser).Scan(ctx, opts)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted scan error = %v, want context.Canceled", err)
+	}
+	if len(cache.putBatches) != 1 || cache.putBatches[0] != 2500 {
+		t.Fatalf("checkpoint batches before cancel = %v, want [2500]", cache.putBatches)
+	}
+
+	// Resume scan: the 2500 checkpointed files must hit cache and never be re-parsed.
+	resumeParser := newMockParser()
+	resumeParser.meta = baseParser.meta
+	cache.putBatches = nil
+
+	cat, err := shares.NewScanner(cache, resumeParser).Scan(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("resumed scan failed: %v", err)
+	}
+	if cat.NumFiles() != totalFiles {
+		t.Fatalf("resumed NumFiles = %d, want %d", cat.NumFiles(), totalFiles)
+	}
+	if got := resumeParser.totalCalls(); got != 100 {
+		t.Fatalf("resumed parser calls = %d, want 100 (2500 checkpointed hits)", got)
+	}
+	if len(cache.putBatches) != 1 || cache.putBatches[0] != 100 {
+		t.Fatalf("resumed putBatches = %v, want [100]", cache.putBatches)
 	}
 }

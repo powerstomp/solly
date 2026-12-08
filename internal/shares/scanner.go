@@ -55,7 +55,10 @@ type MetadataPruner interface {
 	DeleteMetadataBatch(ctx context.Context, realPaths []string) error
 }
 
-const cacheLookupBatchSize = 1000
+const (
+	cacheLookupBatchSize        = 1000
+	metadataCheckpointBatchSize = 2500
+)
 
 // MetadataParser extracts Soulseek audio metadata from a local file path.
 type MetadataParser interface {
@@ -150,63 +153,18 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 
 	cat := emptyCatalog()
 
-	type pendingMeta struct {
-		fileID   uint32
-		realPath string
-		mtimeNs  int64
-		size     uint64
-	}
-	type cacheCheckRef struct {
-		fileID   uint32
-		realPath string
-		mtimeNs  int64
-		size     uint64
-	}
-	var pendingParse []pendingMeta
-	var dirtyCache []CachedMetadata
-	var checkBatch []cacheCheckRef
-	var batchPaths []string
-	flushCacheBatch := func() error {
-		if len(checkBatch) == 0 {
-			return nil
-		}
-		found, err := batchLookup.GetMetadataBatch(ctx, batchPaths)
-		if err != nil {
-			return err
-		}
-		for _, ref := range checkBatch {
-			if item, ok := found[ref.realPath]; ok && item.MtimeNs == ref.mtimeNs && item.Size == ref.size {
-				e := &cat.files[ref.fileID]
-				e.duration = item.Duration
-				e.bitrate = item.Bitrate
-				e.sampleRate = item.SampleRate
-				e.bitDepth = item.BitDepth
-				e.flags = item.Flags
-				continue
-			}
-			if s.parser != nil && ref.size > 0 {
-				pendingParse = append(pendingParse, pendingMeta(ref))
-			} else {
-				dirtyCache = append(dirtyCache, CachedMetadata{
-					RealPath: ref.realPath,
-					MtimeNs:  ref.mtimeNs,
-					Size:     ref.size,
-				})
-			}
-		}
-		checkBatch = checkBatch[:0]
-		batchPaths = batchPaths[:0]
-		return nil
+	metaBatcher := scanMetadataBatcher{
+		ctx:         ctx,
+		cat:         cat,
+		scanner:     s,
+		batchLookup: batchLookup,
+		preloaded:   preloaded,
 	}
 
 	seenNames := make(map[string]struct{})
-	priorDirs := make(map[string]struct{})
-	var priorFiles map[string]struct{}
+	claimedRoots := make(map[string]struct{}, len(opts.Roots))
 
 	orderedRoots := orderRoots(opts.Roots)
-	if len(orderedRoots) > 1 {
-		priorFiles = make(map[string]struct{})
-	}
 	allEnabledRootsScanned := true
 
 	walkWorkers := min(max(1, runtime.GOMAXPROCS(0)), 8)
@@ -224,7 +182,7 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 			allEnabledRootsScanned = false
 			continue
 		}
-		if _, dupDir := priorDirs[cleanReal]; dupDir {
+		if _, dupDir := claimedRoots[cleanReal]; dupDir {
 			continue
 		}
 
@@ -247,26 +205,24 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 		}
 		cat.Roots = append(cat.Roots, normalizedRoot)
 
-		trackVisited := rootIdx+1 < len(orderedRoots)
-		scannedFolders, visitedDirs, err := walkRootParallel(
+		futureRoots := collectFutureRoots(orderedRoots[rootIdx+1:], claimedRoots)
+		scannedFolders, visitedFuture, err := walkRootParallel(
 			ctx,
 			cleanReal,
 			vName,
 			opts.IncludeHidden,
 			fileRe,
 			folderRe,
-			priorDirs,
-			priorFiles,
+			claimedRoots,
+			futureRoots,
 			walkWorkers,
-			trackVisited,
 		)
 		if err != nil {
 			return nil, err
 		}
-		if trackVisited {
-			for d := range visitedDirs {
-				priorDirs[d] = struct{}{}
-			}
+		claimedRoots[cleanReal] = struct{}{}
+		for d := range visitedFuture {
+			claimedRoots[d] = struct{}{}
 		}
 
 		for _, sf := range scannedFolders {
@@ -281,40 +237,8 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				if trackVisited {
-					priorFiles[pf.realPath] = struct{}{}
-				}
 
-				var meta AudioMeta
 				fileID := uint32(len(cat.files))
-				if useBatchLookup {
-					checkBatch = append(checkBatch, cacheCheckRef{
-						fileID:   fileID,
-						realPath: pf.realPath,
-						mtimeNs:  pf.mtimeNs,
-						size:     pf.size,
-					})
-					batchPaths = append(batchPaths, pf.realPath)
-				} else {
-					var hit bool
-					meta, hit = s.lookupCache(ctx, preloaded, pf.realPath, pf.mtimeNs, pf.size)
-					if !hit {
-						if s.parser != nil && pf.size > 0 {
-							pendingParse = append(pendingParse, pendingMeta{
-								fileID:   fileID,
-								realPath: pf.realPath,
-								mtimeNs:  pf.mtimeNs,
-								size:     pf.size,
-							})
-						} else if s.cache != nil {
-							dirtyCache = append(dirtyCache, CachedMetadata{
-								RealPath: pf.realPath,
-								MtimeNs:  pf.mtimeNs,
-								Size:     pf.size,
-							})
-						}
-					}
-				}
 				base := pf.escapedName
 				if len(base) > 0xffff {
 					base = base[:0xffff]
@@ -322,20 +246,13 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 				nameOff := uint32(len(cat.nameArena))
 				cat.nameArena = append(cat.nameArena, base...)
 				cat.files = append(cat.files, fileRecord{
-					size:       pf.size,
-					folderID:   folderID,
-					nameOff:    nameOff,
-					duration:   meta.Duration,
-					bitrate:    meta.Bitrate,
-					sampleRate: meta.SampleRate,
-					nameLen:    uint16(len(base)),
-					bitDepth:   meta.BitDepth,
-					flags:      meta.Flags,
+					size:     pf.size,
+					folderID: folderID,
+					nameOff:  nameOff,
+					nameLen:  uint16(len(base)),
 				})
-				if useBatchLookup && len(checkBatch) >= cacheLookupBatchSize {
-					if err := flushCacheBatch(); err != nil {
-						return nil, err
-					}
+				if err := metaBatcher.enqueueFile(fileID, pf); err != nil {
+					return nil, err
 				}
 			}
 
@@ -357,66 +274,18 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 		}
 	}
 
-	if err := flushCacheBatch(); err != nil {
+	if err := metaBatcher.flushLookupBatch(); err != nil {
 		return nil, err
 	}
-	// Clear preloaded metadata entries before building bitmaps to lower peak heap.
+	// Clear preloaded metadata entries before parsing/building bitmaps to lower peak heap.
 	clear(preloaded)
+	metaBatcher.preloaded = nil
 
-	if len(pendingParse) > 0 && s.parser != nil {
-		parsedMetas := make([]AudioMeta, len(pendingParse))
-		workers := min(max(1, runtime.GOMAXPROCS(0)), len(pendingParse), 8)
-		if workers == 1 {
-			for i, p := range pendingParse {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				if meta, err := s.parser.ParseAudio(p.realPath); err == nil {
-					parsedMetas[i] = meta
-				}
-			}
-		} else {
-			var nextIdx atomic.Int64
-			var wg sync.WaitGroup
-			for range workers {
-				wg.Go(func() {
-					for {
-						if ctx.Err() != nil {
-							return
-						}
-						idx := int(nextIdx.Add(1) - 1)
-						if idx >= len(pendingParse) {
-							return
-						}
-						if meta, err := s.parser.ParseAudio(pendingParse[idx].realPath); err == nil {
-							parsedMetas[idx] = meta
-						}
-					}
-				})
-			}
-			wg.Wait()
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-
-		for i, p := range pendingParse {
-			meta := parsedMetas[i]
-			e := &cat.files[p.fileID]
-			e.duration = meta.Duration
-			e.bitrate = meta.Bitrate
-			e.sampleRate = meta.SampleRate
-			e.bitDepth = meta.BitDepth
-			e.flags = meta.Flags
-			if s.cache != nil {
-				dirtyCache = append(dirtyCache, CachedMetadata{
-					RealPath:  p.realPath,
-					MtimeNs:   p.mtimeNs,
-					Size:      p.size,
-					AudioMeta: meta,
-				})
-			}
-		}
+	if err := metaBatcher.flushPendingParse(); err != nil {
+		return nil, err
+	}
+	if err := metaBatcher.flushDirtyCache(); err != nil {
+		return nil, err
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -427,11 +296,6 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 		cat.BuddyMask.RunOptimize()
 	}
 
-	if len(dirtyCache) > 0 && s.cache != nil {
-		if err := s.cache.PutMetadataBatch(ctx, dirtyCache); err != nil {
-			return nil, err
-		}
-	}
 	if allEnabledRootsScanned && len(cat.Roots) > 0 {
 		if pruner, ok := s.cache.(MetadataPruner); ok {
 			if err := pruneStaleMetadata(ctx, cat, pruner); err != nil {
@@ -446,6 +310,204 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 	cat.nameArena = slices.Clip(cat.nameArena)
 
 	return cat, nil
+}
+
+type fileMetaRef struct {
+	fileID   uint32
+	realPath string
+	mtimeNs  int64
+	size     uint64
+}
+
+// scanMetadataBatcher bounds cache lookups, parallel audio parsing, and SQLite
+// metadata checkpointing to fixed-size batches across arbitrarily large scans.
+type scanMetadataBatcher struct {
+	ctx          context.Context
+	cat          *ShareCatalog
+	scanner      *Scanner
+	batchLookup  MetadataBatchLookup
+	preloaded    map[string]CachedMetadata
+	checkBatch   []fileMetaRef
+	batchPaths   []string
+	pendingParse []fileMetaRef
+	parsedMetas  []AudioMeta
+	dirtyCache   []CachedMetadata
+}
+
+func setFileAudioMeta(dst *fileRecord, meta AudioMeta) {
+	dst.duration = meta.Duration
+	dst.bitrate = meta.Bitrate
+	dst.sampleRate = meta.SampleRate
+	dst.bitDepth = meta.BitDepth
+	dst.flags = meta.Flags
+}
+
+func (b *scanMetadataBatcher) enqueueFile(fileID uint32, pf scannedFile) error {
+	if b.batchLookup != nil {
+		b.checkBatch = append(b.checkBatch, fileMetaRef{
+			fileID:   fileID,
+			realPath: pf.realPath,
+			mtimeNs:  pf.mtimeNs,
+			size:     pf.size,
+		})
+		b.batchPaths = append(b.batchPaths, pf.realPath)
+		if len(b.checkBatch) >= cacheLookupBatchSize {
+			return b.flushLookupBatch()
+		}
+		return nil
+	}
+
+	meta, hit := b.scanner.lookupCache(b.ctx, b.preloaded, pf.realPath, pf.mtimeNs, pf.size)
+	if hit {
+		setFileAudioMeta(&b.cat.files[fileID], meta)
+		return nil
+	}
+	return b.handleCacheMiss(fileID, pf.realPath, pf.mtimeNs, pf.size)
+}
+
+func (b *scanMetadataBatcher) handleCacheMiss(fileID uint32, realPath string, mtimeNs int64, size uint64) error {
+	if b.scanner.parser != nil && size > 0 {
+		b.pendingParse = append(b.pendingParse, fileMetaRef{
+			fileID:   fileID,
+			realPath: realPath,
+			mtimeNs:  mtimeNs,
+			size:     size,
+		})
+		if len(b.pendingParse) >= metadataCheckpointBatchSize {
+			return b.flushPendingParse()
+		}
+		return nil
+	}
+	if b.scanner.cache != nil {
+		b.dirtyCache = append(b.dirtyCache, CachedMetadata{
+			RealPath: realPath,
+			MtimeNs:  mtimeNs,
+			Size:     size,
+		})
+		if len(b.dirtyCache) >= metadataCheckpointBatchSize {
+			return b.flushDirtyCache()
+		}
+	}
+	return nil
+}
+
+func (b *scanMetadataBatcher) flushLookupBatch() error {
+	if len(b.checkBatch) == 0 {
+		return nil
+	}
+	found, err := b.batchLookup.GetMetadataBatch(b.ctx, b.batchPaths)
+	if err != nil {
+		return err
+	}
+	for _, ref := range b.checkBatch {
+		if item, ok := found[ref.realPath]; ok && item.MtimeNs == ref.mtimeNs && item.Size == ref.size {
+			setFileAudioMeta(&b.cat.files[ref.fileID], item.AudioMeta)
+			continue
+		}
+		if err := b.handleCacheMiss(ref.fileID, ref.realPath, ref.mtimeNs, ref.size); err != nil {
+			return err
+		}
+	}
+	clear(b.checkBatch)
+	clear(b.batchPaths)
+	b.checkBatch = b.checkBatch[:0]
+	b.batchPaths = b.batchPaths[:0]
+	return nil
+}
+
+func (b *scanMetadataBatcher) flushPendingParse() error {
+	if len(b.pendingParse) == 0 || b.scanner.parser == nil {
+		return nil
+	}
+	if cap(b.parsedMetas) < len(b.pendingParse) {
+		b.parsedMetas = make([]AudioMeta, len(b.pendingParse))
+	} else {
+		b.parsedMetas = b.parsedMetas[:len(b.pendingParse)]
+		clear(b.parsedMetas)
+	}
+
+	workers := min(max(1, runtime.GOMAXPROCS(0)), len(b.pendingParse), 8)
+	if workers == 1 {
+		for i, p := range b.pendingParse {
+			if err := b.ctx.Err(); err != nil {
+				return err
+			}
+			if meta, err := b.scanner.parser.ParseAudio(p.realPath); err == nil {
+				b.parsedMetas[i] = meta
+			}
+		}
+	} else {
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				for {
+					if b.ctx.Err() != nil {
+						return
+					}
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(b.pendingParse) {
+						return
+					}
+					if meta, err := b.scanner.parser.ParseAudio(b.pendingParse[idx].realPath); err == nil {
+						b.parsedMetas[idx] = meta
+					}
+				}
+			})
+		}
+		wg.Wait()
+		if err := b.ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	for i, p := range b.pendingParse {
+		meta := b.parsedMetas[i]
+		setFileAudioMeta(&b.cat.files[p.fileID], meta)
+		if b.scanner.cache != nil {
+			b.dirtyCache = append(b.dirtyCache, CachedMetadata{
+				RealPath:  p.realPath,
+				MtimeNs:   p.mtimeNs,
+				Size:      p.size,
+				AudioMeta: meta,
+			})
+			if len(b.dirtyCache) >= metadataCheckpointBatchSize {
+				if err := b.flushDirtyCache(); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	clear(b.pendingParse)
+	b.pendingParse = b.pendingParse[:0]
+	return nil
+}
+
+func (b *scanMetadataBatcher) flushDirtyCache() error {
+	if len(b.dirtyCache) == 0 || b.scanner.cache == nil {
+		return nil
+	}
+	if err := b.scanner.cache.PutMetadataBatch(b.ctx, b.dirtyCache); err != nil {
+		return err
+	}
+	clear(b.dirtyCache)
+	b.dirtyCache = b.dirtyCache[:0]
+	return nil
+}
+
+func collectFutureRoots(remaining []ShareRoot, claimedRoots map[string]struct{}) []string {
+	var future []string
+	for _, r := range remaining {
+		if r.Tier == PermBanned || r.RealPath == "" {
+			continue
+		}
+		cleanReal := filepath.Clean(r.RealPath)
+		if _, claimed := claimedRoots[cleanReal]; claimed {
+			continue
+		}
+		future = append(future, cleanReal)
+	}
+	return future
 }
 
 type scannedFile struct {
@@ -537,10 +599,14 @@ func newShardedDirSet() *shardedDirSet {
 	return s
 }
 
-func (s *shardedDirSet) markVisited(path string) bool {
+func (s *shardedDirSet) shard(path string) int {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(path))
-	sh := &s.shards[h.Sum32()&15]
+	return int(h.Sum32() & 15)
+}
+
+func (s *shardedDirSet) markVisited(path string) bool {
+	sh := &s.shards[s.shard(path)]
 	sh.mu.Lock()
 	_, dup := sh.m[path]
 	if !dup {
@@ -550,14 +616,22 @@ func (s *shardedDirSet) markVisited(path string) bool {
 	return !dup
 }
 
+func (s *shardedDirSet) contains(path string) bool {
+	sh := &s.shards[s.shard(path)]
+	sh.mu.Lock()
+	_, ok := sh.m[path]
+	sh.mu.Unlock()
+	return ok
+}
+
 func walkRootParallel(
 	ctx context.Context,
 	rootReal, rootVirt string,
 	includeHidden bool,
 	fileRe, folderRe *regexp.Regexp,
-	priorDirs, priorFiles map[string]struct{},
+	claimedRoots map[string]struct{},
+	futureRoots []string,
 	workers int,
-	trackVisited bool,
 ) ([]scannedFolder, map[string]struct{}, error) {
 	if workers < 1 {
 		workers = 1
@@ -579,8 +653,9 @@ func walkRootParallel(
 					break
 				}
 				var subdirs []dirWork
-				if _, seenPrior := priorDirs[cur.realPath]; !seenPrior && visited.markVisited(cur.realPath) {
-					sf, subs := scanSingleDir(cur, includeHidden, fileRe, folderRe, priorDirs, priorFiles)
+				_, seenClaimed := claimedRoots[cur.realPath]
+				if !seenClaimed && visited.markVisited(cur.realPath) {
+					sf, subs := scanSingleDir(cur, includeHidden, fileRe, folderRe, claimedRoots)
 					subdirs = subs
 					local = append(local, sf)
 				}
@@ -607,16 +682,16 @@ func walkRootParallel(
 		return strings.Compare(a.virtPath, b.virtPath)
 	})
 
-	var visitedOut map[string]struct{}
-	if trackVisited {
-		visitedOut = make(map[string]struct{}, total)
-		for i := range visited.shards {
-			for k := range visited.shards[i].m {
-				visitedOut[k] = struct{}{}
+	var visitedFuture map[string]struct{}
+	for _, fr := range futureRoots {
+		if visited.contains(fr) {
+			if visitedFuture == nil {
+				visitedFuture = make(map[string]struct{})
 			}
+			visitedFuture[fr] = struct{}{}
 		}
 	}
-	return all, visitedOut, nil
+	return all, visitedFuture, nil
 }
 
 func pruneStaleMetadata(ctx context.Context, cat *ShareCatalog, pruner MetadataPruner) error {
@@ -701,7 +776,7 @@ func scanSingleDir(
 	cur dirWork,
 	includeHidden bool,
 	fileRe, folderRe *regexp.Regexp,
-	priorDirs, priorFiles map[string]struct{},
+	claimedRoots map[string]struct{},
 ) (scannedFolder, []dirWork) {
 	sf := scannedFolder{virtPath: cur.virtPath}
 	entries, err := os.ReadDir(cur.realPath)
@@ -738,7 +813,7 @@ func scanSingleDir(
 				continue
 			}
 			childReal := filepath.Join(cur.realPath, name)
-			if _, seen := priorDirs[childReal]; seen {
+			if _, claimed := claimedRoots[childReal]; claimed {
 				continue
 			}
 			subdirs = append(subdirs, dirWork{realPath: childReal, virtPath: virtChild})
@@ -763,7 +838,7 @@ func scanSingleDir(
 				continue
 			}
 			childReal := filepath.Join(cur.realPath, name)
-			if _, seen := priorDirs[childReal]; seen {
+			if _, claimed := claimedRoots[childReal]; claimed {
 				continue
 			}
 			subdirs = append(subdirs, dirWork{realPath: childReal, virtPath: virtChild})
@@ -777,11 +852,6 @@ func scanSingleDir(
 		}
 
 		fullPath := filepath.Join(cur.realPath, name)
-		if len(priorFiles) > 0 {
-			if _, dup := priorFiles[fullPath]; dup {
-				continue
-			}
-		}
 		files = append(files, scannedFile{
 			realPath:    fullPath,
 			escapedName: escapedName,
