@@ -403,7 +403,7 @@ func (a transferPolicyAdapter) IsBanned(username string) bool {
 }
 
 func (a transferPolicyAdapter) IsOnline(username string) bool {
-	return a.d.isPeerOnline(username)
+	return a.d.peers.IsOnline(username)
 }
 
 // transferNetAdapter routes PeerSender + FileConnector calls to the active slsk.NetManager.

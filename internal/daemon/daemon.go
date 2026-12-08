@@ -52,21 +52,6 @@ type searchEvalConfig struct {
 	username          string
 }
 
-type browseResult struct {
-	tree *browse.Tree
-	err  error
-}
-
-type browseWaiter struct {
-	ch         chan browseResult
-	progressCh chan struct{}
-}
-
-type folderTokenKey struct {
-	username string
-	token    uint32
-}
-
 type Daemon struct {
 	log         *slog.Logger
 	cfgPath     string
@@ -102,14 +87,7 @@ type Daemon struct {
 	joinedRooms    map[string]struct{}
 	availableRooms []api.RoomInfo
 
-	userMetaMu         sync.RWMutex
-	userStats          map[string]slsk.UserStats
-	userInfo           map[string]*slsk.UserInfoResponse
-	userInfoWaiters    map[string][]chan *slsk.UserInfoResponse
-	browseWaiters      map[string][]*browseWaiter
-	folderWaiters      map[string][]chan *slsk.FolderContentsResponse
-	folderTokenWaiters map[folderTokenKey][]chan *slsk.FolderContentsResponse
-	folderTokenSeq     atomic.Uint32
+	peers *peerCache
 
 	shuttingDown         atomic.Bool
 	searchReplyCh        chan searchReplyTask
@@ -185,12 +163,7 @@ func New(ctx context.Context, logger *slog.Logger, cfgPath string, cfg config.Co
 		browseMgr:            browseMgr,
 		policy:               policy,
 		joinedRooms:          make(map[string]struct{}),
-		userStats:            make(map[string]slsk.UserStats),
-		userInfo:             make(map[string]*slsk.UserInfoResponse),
-		userInfoWaiters:      make(map[string][]chan *slsk.UserInfoResponse),
-		browseWaiters:        make(map[string][]*browseWaiter),
-		folderWaiters:        make(map[string][]chan *slsk.FolderContentsResponse),
-		folderTokenWaiters:   make(map[folderTokenKey][]chan *slsk.FolderContentsResponse),
+		peers:                newPeerCache(),
 		searchReplyCh:        make(chan searchReplyTask, searchReplyQueueSize),
 		wishlistPersistedRev: make(map[string]uint64),
 	}
@@ -492,27 +465,6 @@ func (d *Daemon) readSearchEvalConfig() searchEvalConfig {
 	}
 }
 
-func (d *Daemon) isPeerOnline(username string) bool {
-	d.userMetaMu.RLock()
-	st, ok := d.userStats[username]
-	d.userMetaMu.RUnlock()
-	if !ok || !st.HasStatus {
-		return true
-	}
-	return st.Status != slsk.StatusOffline
-}
-
-func (d *Daemon) selfUploadSpeed() uint32 {
-	username := d.snapshotConfig().Username
-	if username == "" {
-		return 0
-	}
-	d.userMetaMu.RLock()
-	speed := d.userStats[username].UploadSpeed
-	d.userMetaMu.RUnlock()
-	return speed
-}
-
 func (d *Daemon) runSearchReplyWorker(ctx context.Context) {
 	for {
 		select {
@@ -577,7 +529,7 @@ func (d *Daemon) runSearchReplyWorker(ctx context.Context) {
 				Token:            task.token,
 				PublicFiles:      entriesToSharedFiles(res.Public),
 				SlotAvailable:    slotAvail,
-				UploadSpeed:      d.selfUploadSpeed(),
+				UploadSpeed:      d.peers.UploadSpeed(cfg.username),
 				NumQueuedUploads: queued,
 				PrivateFiles:     entriesToSharedFiles(res.Private),
 			}
@@ -1122,11 +1074,11 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 		OnSharedFileListStream: func(username string) (slsk.BrowseStreamSink, func(int64), func(error)) {
 			b := browse.NewBuilder(username, 0)
 			onProgress := func(_ int64) {
-				d.notifyBrowseProgress(username)
+				d.peers.NotifyBrowseProgress(username)
 			}
 			complete := func(err error) {
 				if err != nil {
-					d.failBrowseWaiters(username, err)
+					d.peers.FailBrowseWaiters(username, err)
 					return
 				}
 				tree := b.Build()
@@ -1152,37 +1104,11 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 		},
 
 		OnSharedFileListError: func(username string, err error) {
-			d.failBrowseWaiters(username, err)
+			d.peers.FailBrowseWaiters(username, err)
 		},
 
 		OnFolderContentsResponse: func(username string, msg *slsk.FolderContentsResponse) {
-			if msg == nil {
-				return
-			}
-			key := folderWaiterKey(username, msg.FolderPath)
-			tokKey := folderTokenKey{username: username, token: msg.Token}
-			d.userMetaMu.Lock()
-			var pathWaiters, tokWaiters []chan *slsk.FolderContentsResponse
-			if msg.FolderPath != "" {
-				pathWaiters = d.folderWaiters[key]
-				delete(d.folderWaiters, key)
-			}
-			if msg.Token != 0 {
-				tokWaiters = d.folderTokenWaiters[tokKey]
-				delete(d.folderTokenWaiters, tokKey)
-			}
-			d.userMetaMu.Unlock()
-			sent := make(map[chan *slsk.FolderContentsResponse]struct{}, len(pathWaiters)+len(tokWaiters))
-			for _, ch := range pathWaiters {
-				sent[ch] = struct{}{}
-				ch <- msg
-			}
-			for _, ch := range tokWaiters {
-				if _, ok := sent[ch]; ok {
-					continue
-				}
-				ch <- msg
-			}
+			d.peers.ResolveFolderContents(username, msg)
 		},
 
 		OnFolderContentsRequest: func(_ context.Context, username string, _ netip.AddrPort, msg *slsk.FolderContentsRequest) (*slsk.FolderContentsResponse, error) {
@@ -1291,14 +1217,7 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 		},
 
 		OnUserInfoResponse: func(username string, msg *slsk.UserInfoResponse) {
-			d.userMetaMu.Lock()
-			d.userInfo[username] = msg
-			waiters := d.userInfoWaiters[username]
-			delete(d.userInfoWaiters, username)
-			d.userMetaMu.Unlock()
-			for _, ch := range waiters {
-				ch <- msg
-			}
+			d.peers.SetUserInfo(username, msg)
 		},
 
 		OnSayChatroom: func(msg *slsk.SayChatroom) {
@@ -1389,32 +1308,17 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 
 		OnUserStatus: func(msg *slsk.GetUserStatus) {
 			online := msg.Status != slsk.StatusOffline
-			d.userMetaMu.Lock()
-			st := d.userStats[msg.Username]
-			st.HasStatus = true
-			st.Status = msg.Status
-			d.userStats[msg.Username] = st
-			d.userMetaMu.Unlock()
+			d.peers.UpdateStatus(msg.Username, msg.Status)
 			d.transferMgr.HandleUserStatus(context.Background(), msg.Username, online)
 		},
 
 		OnUserStats: func(msg *slsk.GetUserStats) {
-			d.userMetaMu.Lock()
-			prev := d.userStats[msg.Username]
-			next := msg.Stats
-			if !next.HasStatus && prev.HasStatus {
-				next.HasStatus = true
-				next.Status = prev.Status
-			}
-			d.userStats[msg.Username] = next
-			d.userMetaMu.Unlock()
+			d.peers.MergeStats(msg.Username, msg.Stats)
 		},
 
 		OnWatchUser: func(msg *slsk.WatchUser) {
 			if msg.Exists && msg.Stats != nil {
-				d.userMetaMu.Lock()
-				d.userStats[msg.Username] = *msg.Stats
-				d.userMetaMu.Unlock()
+				d.peers.SetStats(msg.Username, *msg.Stats)
 			}
 		},
 
@@ -1437,50 +1341,14 @@ func (d *Daemon) runBrowsePruneLoop(ctx context.Context) {
 	}
 }
 
-func (d *Daemon) notifyBrowseProgress(username string) {
-	d.userMetaMu.RLock()
-	waiters := d.browseWaiters[username]
-	for _, w := range waiters {
-		select {
-		case w.progressCh <- struct{}{}:
-		default:
-		}
-	}
-	d.userMetaMu.RUnlock()
-}
-
 func (d *Daemon) publishBrowseTree(username string, tree *browse.Tree) {
 	d.browseMgr.Set(tree)
-
-	d.userMetaMu.Lock()
-	waiters := d.browseWaiters[username]
-	delete(d.browseWaiters, username)
-	d.userMetaMu.Unlock()
-	for _, w := range waiters {
-		w.ch <- browseResult{tree: tree}
-	}
+	d.peers.ResolveBrowseTree(username, tree)
 
 	d.broker.Publish(events.TypeBrowseUpdated, api.BrowseUpdatedEvent{
 		Username:    username,
 		FolderCount: tree.FolderCount(),
 	})
-}
-
-func (d *Daemon) failBrowseWaiters(username string, err error) {
-	if err == nil {
-		return
-	}
-	d.userMetaMu.Lock()
-	waiters := d.browseWaiters[username]
-	delete(d.browseWaiters, username)
-	d.userMetaMu.Unlock()
-	for _, w := range waiters {
-		w.ch <- browseResult{err: err}
-	}
-}
-
-func folderWaiterKey(username, folderPath string) string {
-	return username + "\x00" + slsk.NormalizeFolderKey(folderPath)
 }
 
 func (d *Daemon) handleDownloadLifecycle(ctx context.Context, stage, username, virtPath string) {

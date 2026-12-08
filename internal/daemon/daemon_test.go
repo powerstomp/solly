@@ -745,11 +745,8 @@ func TestBrowseDownloadFolderCachedAndOfflineError(t *testing.T) {
 	}
 
 	// Verify OnFolderContentsResponse wakes waiting folder fetches with normalized slashes.
-	ch := make(chan *slsk.FolderContentsResponse, 1)
-	wKey := folderWaiterKey("peer1", `Music\SA-002`)
-	d.userMetaMu.Lock()
-	d.folderWaiters[wKey] = append(d.folderWaiters[wKey], ch)
-	d.userMetaMu.Unlock()
+	_, ch, cancelWait := d.peers.WaitFolderContents("peer1", `Music\SA-002`)
+	defer cancelWait()
 	d.slskHandlers().OnFolderContentsResponse("peer1", &slsk.FolderContentsResponse{
 		Token:      42,
 		FolderPath: `music/sa-002/`,
@@ -809,9 +806,7 @@ func TestAutoBuddyOnDownloadAndPeerPicture(t *testing.T) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
 	pngHeader := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 1}
-	d.userMetaMu.Lock()
-	d.userInfo["milesfan"] = &slsk.UserInfoResponse{Picture: pngHeader}
-	d.userMetaMu.Unlock()
+	d.peers.SetUserInfo("milesfan", &slsk.UserInfoResponse{Picture: pngHeader})
 	pic, ct, err := svc.GetPeerPicture(ctx, "milesfan")
 	if err != nil || ct != "image/png" || len(pic) != len(pngHeader) {
 		t.Fatalf("unexpected GetPeerPicture result: ct=%q len=%d err=%v", ct, len(pic), err)

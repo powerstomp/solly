@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -692,14 +691,8 @@ func (s browseService) ensureTree(ctx context.Context, username string, refresh 
 				return nil, fmt.Errorf("%w: not connected", api.ErrUnavailable)
 			}
 		} else {
-			waiter := &browseWaiter{
-				ch:         make(chan browseResult, 1),
-				progressCh: make(chan struct{}, 1),
-			}
-			s.d.userMetaMu.Lock()
-			s.d.browseWaiters[username] = append(s.d.browseWaiters[username], waiter)
-			s.d.userMetaMu.Unlock()
-			defer removeWaiter(&s.d.userMetaMu, s.d.browseWaiters, username, waiter)
+			waiter, cancelWait := s.d.peers.WaitBrowse(username)
+			defer cancelWait()
 
 			if err := nm.SendPeer(ctx, username, &slsk.SharedFileListRequest{}); err != nil {
 				if !ok {
@@ -826,16 +819,8 @@ func (s browseService) fetchFolderContents(ctx context.Context, username, folder
 		return nil, fmt.Errorf("%w: not connected", api.ErrUnavailable)
 	}
 
-	tok := s.d.folderTokenSeq.Add(1)
-	key := folderWaiterKey(username, folderPath)
-	tokKey := folderTokenKey{username: username, token: tok}
-	ch := make(chan *slsk.FolderContentsResponse, 1)
-	s.d.userMetaMu.Lock()
-	s.d.folderWaiters[key] = append(s.d.folderWaiters[key], ch)
-	s.d.folderTokenWaiters[tokKey] = append(s.d.folderTokenWaiters[tokKey], ch)
-	s.d.userMetaMu.Unlock()
-	defer removeWaiter(&s.d.userMetaMu, s.d.folderWaiters, key, ch)
-	defer removeWaiter(&s.d.userMetaMu, s.d.folderTokenWaiters, tokKey, ch)
+	tok, ch, cancelWait := s.d.peers.WaitFolderContents(username, folderPath)
+	defer cancelWait()
 
 	if err := nm.SendPeer(ctx, username, &slsk.FolderContentsRequest{
 		Token:      tok,
@@ -1253,23 +1238,6 @@ func (s chatService) SearchMessages(ctx context.Context, query, kind, channel st
 	return toChatDTOs(rows), nil
 }
 
-func removeWaiter[K comparable, T comparable](mu *sync.RWMutex, waiters map[K][]T, key K, ch T) {
-	mu.Lock()
-	defer mu.Unlock()
-	list := waiters[key]
-	for i, item := range list {
-		if item == ch {
-			list = append(list[:i], list[i+1:]...)
-			break
-		}
-	}
-	if len(list) == 0 {
-		delete(waiters, key)
-	} else {
-		waiters[key] = list
-	}
-}
-
 func toChatDTOs(rows []store.ChatMessage) []api.ChatMessageDTO {
 	out := make([]api.ChatMessageDTO, len(rows))
 	for i, r := range rows {
@@ -1392,11 +1360,8 @@ func (s peerService) RequestUserInfo(ctx context.Context, username string) (api.
 		return api.PeerDTO{}, fmt.Errorf("%w: not connected", api.ErrUnavailable)
 	}
 
-	ch := make(chan *slsk.UserInfoResponse, 1)
-	s.d.userMetaMu.Lock()
-	s.d.userInfoWaiters[username] = append(s.d.userInfoWaiters[username], ch)
-	s.d.userMetaMu.Unlock()
-	defer removeWaiter(&s.d.userMetaMu, s.d.userInfoWaiters, username, ch)
+	ch, cancelWait := s.d.peers.WaitUserInfo(username)
+	defer cancelWait()
 
 	_ = nm.SendServer(ctx, &slsk.GetUserStats{Username: username})
 	if err := nm.SendPeer(ctx, username, &slsk.UserInfoRequest{}); err != nil {
@@ -1414,13 +1379,7 @@ func (s peerService) RequestUserInfo(ctx context.Context, username string) (api.
 }
 
 func (s peerService) GetPeerPicture(_ context.Context, username string) ([]byte, string, error) {
-	s.d.userMetaMu.RLock()
-	info := s.d.userInfo[username]
-	var pic []byte
-	if info != nil && len(info.Picture) > 0 {
-		pic = slices.Clone(info.Picture)
-	}
-	s.d.userMetaMu.RUnlock()
+	pic := s.d.peers.Picture(username)
 
 	if len(pic) == 0 {
 		return nil, "", api.ErrNotFound
@@ -1441,12 +1400,12 @@ func (s peerService) enrichPeer(rec store.PeerRecord) api.PeerDTO {
 		IsBanned:  rec.IsBanned,
 		IsIgnored: rec.IsIgnored,
 		Note:      rec.Note,
-		Online:    s.d.isPeerOnline(rec.Username),
+		Online:    s.d.peers.IsOnline(rec.Username),
 		UpdatedAt: rec.UpdatedAt,
 	}
 
-	s.d.userMetaMu.RLock()
-	if st, ok := s.d.userStats[rec.Username]; ok {
+	st, ok, info := s.d.peers.Snapshot(rec.Username)
+	if ok {
 		dto.UploadSpeed = st.UploadSpeed
 		dto.FilesCount = st.NumFiles
 		dto.DirsCount = st.NumFolders
@@ -1462,10 +1421,9 @@ func (s peerService) enrichPeer(rec store.PeerRecord) api.PeerDTO {
 			}
 		}
 	}
-	if info, ok := s.d.userInfo[rec.Username]; ok && info != nil {
+	if info != nil {
 		dto.Description = info.Description
 		dto.HasPicture = len(info.Picture) > 0
 	}
-	s.d.userMetaMu.RUnlock()
 	return dto
 }
