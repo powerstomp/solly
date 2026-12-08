@@ -76,11 +76,11 @@ type Daemon struct {
 	browseMu       sync.Mutex
 	browseCache    atomic.Pointer[browseCache]
 
-	net       *netController
-	rooms     *roomState
-	peers     *peerCache
-	wishlist  *wishlistRunner
-	bg        bgGroup
+	net      *netController
+	rooms    *roomState
+	peers    *peerCache
+	wishlist *wishlistRunner
+	bg       bgGroup
 
 	excludedPhrases atomic.Pointer[[]string]
 	searchReplyCh   chan searchReplyTask
