@@ -105,29 +105,60 @@ func ReadUint32Frame(r io.Reader, maxSize uint32) (code uint32, payload []byte, 
 	return code, payload, nil
 }
 
+func parseUint8FrameHeader(hdr []byte, maxSize uint32) (code uint8, payloadLen int, err error) {
+	msgLen := binary.LittleEndian.Uint32(hdr[0:4])
+	code = hdr[4]
+	if msgLen < 1 {
+		return 0, 0, ErrFrameTooSmall
+	}
+	if maxSize > 0 && msgLen > maxSize {
+		return 0, 0, ErrFrameTooLarge
+	}
+	return code, int(msgLen - 1), nil
+}
+
 // ReadUint8Frame reads a complete PeerInit or Distributed frame subject to maxSize.
 func ReadUint8Frame(r io.Reader, maxSize uint32) (code uint8, payload []byte, err error) {
 	var hdr [5]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return 0, nil, err
 	}
-	msgLen := binary.LittleEndian.Uint32(hdr[0:4])
-	code = hdr[4]
-	if msgLen < 1 {
-		return 0, nil, ErrFrameTooSmall
-	}
-	if maxSize > 0 && msgLen > maxSize {
-		return 0, nil, ErrFrameTooLarge
-	}
-	payloadLen := msgLen - 1
-	if payloadLen == 0 {
-		return code, nil, nil
+	code, payloadLen, err := parseUint8FrameHeader(hdr[:], maxSize)
+	if err != nil || payloadLen == 0 {
+		return code, nil, err
 	}
 	payload = make([]byte, payloadLen)
 	if _, err := io.ReadFull(r, payload); err != nil {
 		return 0, nil, err
 	}
 	return code, payload, nil
+}
+
+// ReadUint8FrameInto reads a complete PeerInit or Distributed frame into buf
+// (reusing its backing array when large enough) and returns the message code,
+// payload slice backed by nextBuf, and updated buffer for subsequent calls.
+// Callers must finish using payload before the next ReadUint8FrameInto call.
+func ReadUint8FrameInto(r io.Reader, maxSize uint32, buf []byte) (code uint8, payload, nextBuf []byte, err error) {
+	if cap(buf) < 5 {
+		buf = make([]byte, 256)
+	}
+	hdr := buf[:5]
+	if _, err := io.ReadFull(r, hdr); err != nil {
+		return 0, nil, buf, err
+	}
+	code, payloadLen, err := parseUint8FrameHeader(hdr, maxSize)
+	if err != nil || payloadLen == 0 {
+		return code, nil, buf, err
+	}
+	if cap(buf) < payloadLen {
+		buf = make([]byte, payloadLen)
+	} else {
+		buf = buf[:payloadLen]
+	}
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return 0, nil, buf, err
+	}
+	return code, buf, buf, nil
 }
 
 // BufferedConn wraps a net.Conn with a bufio.Reader so bytes buffered during

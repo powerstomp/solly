@@ -219,18 +219,48 @@ func (m *NetManager) runDistribLoops(ctx context.Context, dc *distribConn) {
 		}
 	})
 
+	var frameBuf []byte
 	for {
-		code, payload, err := ReadUint8Frame(dc.conn.Reader(), MaxMsgSize16K)
+		var code uint8
+		var payload []byte
+		var err error
+		code, payload, frameBuf, err = ReadUint8FrameInto(dc.conn.Reader(), MaxMsgSize16K, frameBuf)
 		if err != nil {
 			dc.close()
 			writeWG.Wait()
 			return
 		}
-		msg, err := UnpackDistribMessage(code, payload)
-		if err != nil {
+		switch code {
+		case CodeDistribSearch:
+			ds, err := unpackDistribSearch(payload)
+			if err != nil {
+				continue
+			}
+			if ds.Identifier == DistribSearchIdentifier && !m.processDistribSearch(ctx, dc, &ds, payload) {
+				dc.close()
+				writeWG.Wait()
+				return
+			}
+			continue
+		case CodeDistribEmbeddedMessage:
+			ec, innerPayload, err := unpackDistribEmbeddedHeader(payload)
+			if err != nil || ec != CodeDistribSearch {
+				continue
+			}
+			ds, err := unpackDistribSearch(innerPayload)
+			if err != nil {
+				continue
+			}
+			if ds.Identifier == DistribSearchIdentifier && !m.processDistribSearch(ctx, dc, &ds, innerPayload) {
+				dc.close()
+				writeWG.Wait()
+				return
+			}
 			continue
 		}
-		if msg == nil {
+
+		msg, err := UnpackDistribMessage(code, payload)
+		if err != nil || msg == nil {
 			continue
 		}
 		if !m.handleDistribMessage(ctx, dc, msg, payload) {
@@ -420,12 +450,8 @@ func (m *NetManager) handleServerEmbeddedMessage(ctx context.Context, msg *Embed
 	if msg.DistribCode != CodeDistribSearch {
 		return
 	}
-	inner, err := UnpackDistribMessage(CodeDistribSearch, msg.DistribMessage)
-	if err != nil {
-		return
-	}
-	ds, ok := inner.(*DistribSearch)
-	if !ok || ds.Identifier != DistribSearchIdentifier {
+	ds, err := unpackDistribSearch(msg.DistribMessage)
+	if err != nil || ds.Identifier != DistribSearchIdentifier {
 		return
 	}
 
@@ -451,9 +477,11 @@ func (m *NetManager) handleServerEmbeddedMessage(ctx context.Context, msg *Embed
 		m.log.Debug("slsk: promoted to distrib server parent", "accept_children", acceptMore)
 	}
 
-	frame := EncodeUint8Frame(CodeDistribSearch, msg.DistribMessage)
-	for _, ch := range children {
-		ch.enqueue(frame)
+	if len(children) > 0 {
+		frame := EncodeUint8Frame(CodeDistribSearch, msg.DistribMessage)
+		for _, ch := range children {
+			ch.enqueue(frame)
+		}
 	}
 	if m.handlers.OnFileSearchRequest != nil {
 		m.handlers.OnFileSearchRequest(ctx, MsgTypeDistributed, ds.SearchUsername, ds.Token, ds.SearchTerm)
@@ -532,6 +560,9 @@ func (m *NetManager) closeAllDistrib() {
 }
 
 func (m *NetManager) snapshotChildrenLocked() []*distribConn {
+	if len(m.distribChildren) == 0 {
+		return nil
+	}
 	out := make([]*distribConn, 0, len(m.distribChildren))
 	for _, ch := range m.distribChildren {
 		out = append(out, ch)

@@ -112,31 +112,11 @@ func UnpackDistribMessage(code uint8, payload []byte) (DistribMessage, error) {
 	case CodeDistribPing:
 		return &DistribPing{}, nil
 	case CodeDistribSearch:
-		id, err := r.ReadUint32()
+		ds, err := unpackDistribSearch(payload)
 		if err != nil {
 			return nil, err
 		}
-		user, err := r.ReadString()
-		if err != nil {
-			return nil, err
-		}
-		tok, err := r.ReadUint32()
-		if err != nil {
-			return nil, err
-		}
-		term, err := r.ReadString()
-		if err != nil {
-			return nil, err
-		}
-		raw := make([]byte, len(payload))
-		copy(raw, payload)
-		return &DistribSearch{
-			Identifier:     id,
-			SearchUsername: user,
-			Token:          tok,
-			SearchTerm:     term,
-			RawPayload:     raw,
-		}, nil
+		return &ds, nil
 	case CodeDistribBranchLevel:
 		lvl, err := r.ReadInt32()
 		return &DistribBranchLevel{Level: lvl}, err
@@ -173,6 +153,48 @@ func UnpackDistribMessage(code uint8, payload []byte) (DistribMessage, error) {
 	default:
 		return nil, nil
 	}
+}
+
+func unpackDistribSearch(payload []byte) (DistribSearch, error) {
+	r := NewReader(payload)
+	id, err := r.ReadUint32()
+	if err != nil {
+		return DistribSearch{}, err
+	}
+	user, err := r.ReadString()
+	if err != nil {
+		return DistribSearch{}, err
+	}
+	tok, err := r.ReadUint32()
+	if err != nil {
+		return DistribSearch{}, err
+	}
+	term, err := r.ReadString()
+	if err != nil {
+		return DistribSearch{}, err
+	}
+	return DistribSearch{
+		Identifier:     id,
+		SearchUsername: user,
+		Token:          tok,
+		SearchTerm:     term,
+	}, nil
+}
+
+func unpackDistribEmbeddedHeader(payload []byte) (embeddedCode uint8, inner []byte, err error) {
+	r := NewReader(payload)
+	// Older SoulseekQt versions sent embedded code as uint32 (3 leading zero bytes)
+	// instead of uint8. Skip the 3 zero bytes if present.
+	if len(payload) >= 4 && payload[0] == 0 && payload[1] == 0 && payload[2] == 0 {
+		if err := r.SetOffset(3); err != nil {
+			return 0, nil, err
+		}
+	}
+	ec, err := r.ReadUint8()
+	if err != nil {
+		return 0, nil, err
+	}
+	return ec, r.RemainingBytes(), nil
 }
 
 func isValidPeerUsername(u string, rawByteLen int) bool {

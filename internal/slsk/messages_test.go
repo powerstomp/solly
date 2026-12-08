@@ -768,3 +768,38 @@ func (o *oneByteReader) Read(p []byte) (int, error) {
 	}
 	return o.r.Read(p[:1])
 }
+
+func TestReadUint8FrameIntoReusesBuffer(t *testing.T) {
+	var stream bytes.Buffer
+	stream.Write(EncodeUint8Frame(CodeDistribPing, nil))
+	small := bytes.Repeat([]byte("a"), 32)
+	stream.Write(EncodeUint8Frame(CodeDistribSearch, small))
+	large := bytes.Repeat([]byte("b"), 512)
+	stream.Write(EncodeUint8Frame(CodeDistribSearch, large))
+	again := bytes.Repeat([]byte("c"), 64)
+	stream.Write(EncodeUint8Frame(CodeDistribSearch, again))
+
+	r := bytes.NewReader(stream.Bytes())
+	var buf []byte
+
+	code, payload, buf, err := ReadUint8FrameInto(r, MaxMsgSize16K, buf)
+	if err != nil || code != CodeDistribPing || len(payload) != 0 {
+		t.Fatalf("empty frame = (%d, %d, %v)", code, len(payload), err)
+	}
+	code, payload, buf, err = ReadUint8FrameInto(r, MaxMsgSize16K, buf)
+	if err != nil || code != CodeDistribSearch || !bytes.Equal(payload, small) {
+		t.Fatalf("small frame mismatch: %v", err)
+	}
+	code, payload, buf, err = ReadUint8FrameInto(r, MaxMsgSize16K, buf)
+	if err != nil || code != CodeDistribSearch || !bytes.Equal(payload, large) {
+		t.Fatalf("large frame mismatch: %v", err)
+	}
+	grownCap := cap(buf)
+	code, payload, buf, err = ReadUint8FrameInto(r, MaxMsgSize16K, buf)
+	if err != nil || code != CodeDistribSearch || !bytes.Equal(payload, again) {
+		t.Fatalf("second small frame mismatch: %v", err)
+	}
+	if cap(buf) != grownCap {
+		t.Fatalf("expected buffer cap %d to be reused, got %d", grownCap, cap(buf))
+	}
+}

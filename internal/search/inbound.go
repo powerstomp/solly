@@ -36,13 +36,17 @@ type ParsedQuery struct {
 // ParseInboundQuery parses an inbound search string using nicotine-plus tokenization
 // rules, extracting -excluded words, *suffix partial tokens, and included tokens.
 func ParseInboundQuery(query string) ParsedQuery {
+	return parseInboundQueryInto(query, nil)
+}
+
+func parseInboundQueryInto(query string, incBuf []string) ParsedQuery {
 	lower := strings.ToLower(query)
 	if lower == "" {
 		return ParsedQuery{}
 	}
 
 	if !strings.ContainsAny(lower, "-*") {
-		included := dedupSortedTokens(shares.Tokenize(lower))
+		included := dedupSortedTokens(shares.AppendTokens(incBuf, lower))
 		return ParsedQuery{Included: included}
 	}
 
@@ -65,7 +69,7 @@ func ParseInboundQuery(query string) ParsedQuery {
 	excluded = dedupSortedTokens(excluded)
 	partial = dedupSortedTokens(partial)
 
-	tokens := shares.Tokenize(lower)
+	tokens := shares.AppendTokens(incBuf, lower)
 	included := tokens[:0]
 	for _, tok := range tokens {
 		if slices.Contains(excluded, tok) || slices.Contains(partial, tok) {
@@ -245,7 +249,8 @@ func EvaluateInbound(cat *shares.ShareCatalog, query string, opts EvalOptions) E
 		return EvalResult{}
 	}
 
-	pq := ParseInboundQuery(trimmed)
+	var tokScratch [MaxInboundTokens * 2]string
+	pq := parseInboundQueryInto(trimmed, tokScratch[:0])
 	if len(pq.Included) == 0 ||
 		len(pq.Included) > MaxInboundTokens ||
 		len(pq.Excluded) > MaxInboundTokens ||
@@ -254,7 +259,8 @@ func EvaluateInbound(cat *shares.ShareCatalog, query string, opts EvalOptions) E
 	}
 
 	// Look up all included bitmaps, sort smallest-first, and intersect via FastAnd.
-	incBitmaps := make([]*roaring.Bitmap, 0, len(pq.Included))
+	var bmScratch [MaxInboundTokens]*roaring.Bitmap
+	incBitmaps := bmScratch[:0]
 	for _, tok := range pq.Included {
 		bm := cat.Postings[tok]
 		if bm == nil || bm.IsEmpty() {
@@ -262,11 +268,16 @@ func EvaluateInbound(cat *shares.ShareCatalog, query string, opts EvalOptions) E
 		}
 		incBitmaps = append(incBitmaps, bm)
 	}
-	slices.SortFunc(incBitmaps, func(a, b *roaring.Bitmap) int {
-		return cmp.Compare(a.GetCardinality(), b.GetCardinality())
-	})
 
-	res := roaring.FastAnd(incBitmaps...)
+	var res *roaring.Bitmap
+	if len(incBitmaps) == 1 {
+		res = incBitmaps[0].Clone()
+	} else {
+		slices.SortFunc(incBitmaps, func(a, b *roaring.Bitmap) int {
+			return cmp.Compare(a.GetCardinality(), b.GetCardinality())
+		})
+		res = roaring.FastAnd(incBitmaps...)
+	}
 	if res.IsEmpty() {
 		return EvalResult{}
 	}
