@@ -759,19 +759,9 @@ func (m *Manager) clearByDirFiltered(ctx context.Context, dir Direction, userQue
 	m.mu.Unlock()
 
 	var firstErr error
-	if hs, ok := store.(TransferHistoryStore); ok {
+	if store != nil {
 		m.persistMu.Lock()
-		if err := hs.DeleteTransfersFiltered(ctx, dir, states, userQuery); err != nil {
-			firstErr = err
-		}
-		m.persistMu.Unlock()
-	} else if store != nil {
-		m.persistMu.Lock()
-		for _, tr := range removed {
-			if err := store.DeleteTransfer(ctx, tr.ID); err != nil && firstErr == nil {
-				firstErr = err
-			}
-		}
+		firstErr = store.DeleteTransfersFiltered(ctx, dir, states, userQuery)
 		m.persistMu.Unlock()
 	}
 	if dir == DirUpload && len(removed) > 0 {

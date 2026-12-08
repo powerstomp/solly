@@ -9,8 +9,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -192,67 +190,10 @@ func (p *fakePolicy) IsOnline(u string) bool {
 	return !p.offline[u]
 }
 
-type memStore struct {
-	mu              sync.Mutex
-	recs            map[string]PersistenceRecord
-	checkpointCalls int
-}
+type memStore = MemoryStore
 
-func newMemStore() *memStore {
-	return &memStore{recs: make(map[string]PersistenceRecord)}
-}
-
-func (s *memStore) UpsertTransfer(_ context.Context, rec PersistenceRecord) error {
-	s.mu.Lock()
-	s.recs[rec.ID] = rec
-	s.mu.Unlock()
-	return nil
-}
-
-func (s *memStore) UpdateTransferProgress(_ context.Context, id string, state State, bytesDone uint64, errMsg string, updatedAt time.Time) error {
-	s.mu.Lock()
-	if rec, ok := s.recs[id]; ok {
-		rec.State = state
-		rec.BytesDone = bytesDone
-		rec.Err = errMsg
-		rec.UpdatedAt = updatedAt
-		s.recs[id] = rec
-	}
-	s.mu.Unlock()
-	return nil
-}
-
-func (s *memStore) UpdateTransferCheckpoints(_ context.Context, cps []PersistenceRecord) error {
-	s.mu.Lock()
-	s.checkpointCalls++
-	for _, cp := range cps {
-		if rec, ok := s.recs[cp.ID]; ok {
-			rec.State = cp.State
-			rec.BytesDone = cp.BytesDone
-			rec.Err = cp.Err
-			rec.UpdatedAt = cp.UpdatedAt
-			s.recs[cp.ID] = rec
-		}
-	}
-	s.mu.Unlock()
-	return nil
-}
-
-func (s *memStore) DeleteTransfer(_ context.Context, id string) error {
-	s.mu.Lock()
-	delete(s.recs, id)
-	s.mu.Unlock()
-	return nil
-}
-
-func (s *memStore) ListTransfers(_ context.Context) ([]PersistenceRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]PersistenceRecord, 0, len(s.recs))
-	for _, r := range s.recs {
-		out = append(out, r)
-	}
-	return out, nil
+func newMemStore() *MemoryStore {
+	return NewMemoryStore()
 }
 
 func newTestManager(t *testing.T, tmp string, mutate func(*Config), deps Dependencies) *Manager {
@@ -1182,100 +1123,9 @@ func TestBanUserNonBlockingAndHandleUserStatusResumesUploads(t *testing.T) {
 	})
 }
 
-type fakeHistoryStore struct {
-	*memStore
-}
-
-func (f *fakeHistoryStore) ListActiveTransfers(ctx context.Context) ([]PersistenceRecord, error) {
-	all, err := f.ListTransfers(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var out []PersistenceRecord
-	for _, r := range all {
-		if r.State != StateCompleted {
-			out = append(out, r)
-		}
-	}
-	return out, nil
-}
-
-func (f *fakeHistoryStore) QueryTransfersPage(_ context.Context, dir Direction, q HistoryQuery) ([]PersistenceRecord, int, int, TransferStateCounts, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	needle := strings.ToLower(strings.TrimSpace(q.UserQuery))
-	var counts TransferStateCounts
-	var filtered []PersistenceRecord
-	for _, r := range f.recs {
-		if r.Dir != dir {
-			continue
-		}
-		if needle != "" && !strings.Contains(strings.ToLower(r.Username), needle) {
-			continue
-		}
-		counts.All++
-		switch r.State {
-		case StateQueued:
-			counts.Queued++
-		case StateTransferring:
-			counts.Transferring++
-		case StatePaused:
-			counts.Paused++
-		case StateCompleted:
-			counts.Completed++
-		case StateErrored:
-			counts.Errored++
-		}
-		if q.State != nil && r.State != *q.State {
-			continue
-		}
-		filtered = append(filtered, r)
-	}
-	if q.Limit <= 0 {
-		q.Limit = 100
-	}
-	end := min(q.Offset+q.Limit, len(filtered))
-	if q.Offset >= len(filtered) {
-		return nil, len(filtered), 0, counts, nil
-	}
-	return slices.Clone(filtered[q.Offset:end]), len(filtered), 0, counts, nil
-}
-
-func (f *fakeHistoryStore) DeleteTransferByDir(_ context.Context, dir Direction, id string) (bool, error) {
-	f.mu.Lock()
-	rec, ok := f.recs[id]
-	if ok && rec.Dir == dir {
-		delete(f.recs, id)
-		f.mu.Unlock()
-		return true, nil
-	}
-	f.mu.Unlock()
-	return false, nil
-}
-
-func (f *fakeHistoryStore) DeleteTransfersFiltered(_ context.Context, dir Direction, states []State, userQuery string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	needle := strings.ToLower(strings.TrimSpace(userQuery))
-	for id, r := range f.recs {
-		if r.Dir != dir {
-			continue
-		}
-		if len(states) > 0 && !slices.Contains(states, r.State) {
-			continue
-		}
-		if needle != "" && !strings.Contains(strings.ToLower(r.Username), needle) {
-			continue
-		}
-		delete(f.recs, id)
-	}
-	return nil
-}
-
 func TestColdHistoryRestoreEvictionAndStats(t *testing.T) {
 	ctx := context.Background()
-	st := &fakeHistoryStore{memStore: newMemStore()}
+	st := NewMemoryStore()
 	now := time.Now().UTC()
 
 	_ = st.UpsertTransfer(ctx, PersistenceRecord{

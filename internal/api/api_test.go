@@ -547,6 +547,7 @@ func newTestServer(t *testing.T, sec SecurityConfig) (*httptest.Server, *events.
 	tmCfg.IncompleteDir = dlDir
 	tm := transfers.NewManager(transfers.WithConfig(tmCfg), transfers.WithDependencies(transfers.Dependencies{
 		Broker: broker,
+		Store:  transfers.NewMemoryStore(),
 	}))
 
 	cfg := config.Default()

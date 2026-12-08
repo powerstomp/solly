@@ -2,7 +2,6 @@
 package transfers
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -270,13 +269,16 @@ type PersistenceRecord struct {
 	UpdatedAt time.Time
 }
 
-// TransferStore persists transfer state and checkpoints to durable storage.
+// TransferStore persists transfer state, checkpoints, and cold history queries.
 type TransferStore interface {
 	UpsertTransfer(ctx context.Context, rec PersistenceRecord) error
 	UpdateTransferProgress(ctx context.Context, id string, state State, bytesDone uint64, errMsg string, updatedAt time.Time) error
 	UpdateTransferCheckpoints(ctx context.Context, cps []PersistenceRecord) error
 	DeleteTransfer(ctx context.Context, id string) error
-	ListTransfers(ctx context.Context) ([]PersistenceRecord, error)
+	DeleteTransferByDir(ctx context.Context, dir Direction, id string) (bool, error)
+	DeleteTransfersFiltered(ctx context.Context, dir Direction, states []State, userQuery string) error
+	ListActiveTransfers(ctx context.Context) ([]PersistenceRecord, error)
+	QueryTransfersPage(ctx context.Context, dir Direction, q HistoryQuery) ([]PersistenceRecord, int, int, TransferStateCounts, error)
 }
 
 // HistoryQuery configures filtered/paginated transfer history reads.
@@ -312,15 +314,6 @@ type TransferStats struct {
 	ActiveUploads   int
 	DownloadBps     uint64
 	UploadBps       uint64
-}
-
-// TransferHistoryStore extends TransferStore with cold SQLite querying and targeted deletes.
-type TransferHistoryStore interface {
-	TransferStore
-	ListActiveTransfers(ctx context.Context) ([]PersistenceRecord, error)
-	QueryTransfersPage(ctx context.Context, dir Direction, q HistoryQuery) ([]PersistenceRecord, int, int, TransferStateCounts, error)
-	DeleteTransferByDir(ctx context.Context, dir Direction, id string) (bool, error)
-	DeleteTransfersFiltered(ctx context.Context, dir Direction, states []State, userQuery string) error
 }
 
 // Config configures the Transfer Manager.
@@ -667,21 +660,13 @@ func (m *Manager) Close(ctx context.Context) error {
 	return m.checkpointAll(ctx)
 }
 
-// Restore loads persisted active/recoverable transfers from TransferStore on startup.
-// Completed history remains cold on disk when TransferHistoryStore is available.
+// Restore loads persisted active/recoverable transfers from TransferStore on startup,
+// leaving completed history cold in the store.
 func (m *Manager) Restore(ctx context.Context) error {
 	if m.deps.Store == nil {
 		return nil
 	}
-	var (
-		records []PersistenceRecord
-		err     error
-	)
-	if hs, ok := m.deps.Store.(TransferHistoryStore); ok {
-		records, err = hs.ListActiveTransfers(ctx)
-	} else {
-		records, err = m.deps.Store.ListTransfers(ctx)
-	}
+	records, err := m.deps.Store.ListActiveTransfers(ctx)
 	if err != nil {
 		return err
 	}
@@ -871,8 +856,10 @@ func (m *Manager) removeByDir(ctx context.Context, dir Direction, id string, del
 	if !ok {
 		store := m.deps.Store
 		m.mu.Unlock()
-		if hs, hasHist := store.(TransferHistoryStore); hasHist {
-			deleted, err := hs.DeleteTransferByDir(ctx, dir, id)
+		if store != nil {
+			m.persistMu.Lock()
+			deleted, err := store.DeleteTransferByDir(ctx, dir, id)
+			m.persistMu.Unlock()
 			if err != nil {
 				return err
 			}
@@ -971,152 +958,50 @@ func (m *Manager) queryByDir(ctx context.Context, dir Direction, q HistoryQuery)
 	}
 	q.Offset = max(0, q.Offset)
 
-	if hs, ok := m.deps.Store.(TransferHistoryStore); ok {
-		recs, total, totalUsers, counts, err := hs.QueryTransfersPage(ctx, dir, q)
+	var (
+		recs       []PersistenceRecord
+		total      int
+		totalUsers int
+		counts     TransferStateCounts
+		err        error
+	)
+	if m.deps.Store != nil {
+		recs, total, totalUsers, counts, err = m.deps.Store.QueryTransfersPage(ctx, dir, q)
 		if err != nil {
 			return HistoryPage{}, err
 		}
-		items := make([]Snapshot, len(recs))
-		m.mu.RLock()
-		for i, r := range recs {
-			if tr, exists := m.byID[r.ID]; exists {
-				items[i] = m.snapshotLocked(tr)
-			} else {
-				items[i] = snapshotFromRecord(r)
-			}
-		}
-		m.mu.RUnlock()
-		return HistoryPage{
-			Items:      items,
-			Total:      total,
-			TotalUsers: totalUsers,
-			Counts:     counts,
-		}, nil
+	} else {
+		recs, total, totalUsers, counts = queryPersistenceRecords(m.snapshotRecordsByDir(dir), q)
 	}
 
-	return m.queryMemoryByDir(dir, q), nil
-}
-
-func (m *Manager) queryMemoryByDir(dir Direction, q HistoryQuery) HistoryPage {
-	userNeedle := strings.ToLower(strings.TrimSpace(q.UserQuery))
-	all := m.listByDir(dir)
-
-	var counts TransferStateCounts
-	var filtered []Snapshot
-	for _, s := range all {
-		if userNeedle != "" && !strings.Contains(strings.ToLower(s.Username), userNeedle) {
-			continue
-		}
-		counts.All++
-		switch s.State {
-		case StateQueued:
-			counts.Queued++
-		case StateTransferring:
-			counts.Transferring++
-		case StatePaused:
-			counts.Paused++
-		case StateCompleted:
-			counts.Completed++
-		case StateErrored:
-			counts.Errored++
-		}
-		if q.State != nil && s.State != *q.State {
-			continue
-		}
-		filtered = append(filtered, s)
-	}
-
-	slices.SortFunc(filtered, func(a, b Snapshot) int {
-		if pa, pb := transferStatePriority(a.State), transferStatePriority(b.State); pa != pb {
-			return cmp.Compare(pb, pa)
-		}
-		if !a.UpdatedAt.Equal(b.UpdatedAt) {
-			if a.UpdatedAt.After(b.UpdatedAt) {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a.ID, b.ID)
-	})
-
-	total := len(filtered)
-	if !q.Grouped {
-		if q.Offset >= total {
-			return HistoryPage{Items: []Snapshot{}, Total: total, Counts: counts}
-		}
-		end := min(q.Offset+q.Limit, total)
-		return HistoryPage{
-			Items:  slices.Clone(filtered[q.Offset:end]),
-			Total:  total,
-			Counts: counts,
+	items := make([]Snapshot, len(recs))
+	m.mu.RLock()
+	for i, r := range recs {
+		if tr, exists := m.byID[r.ID]; exists {
+			items[i] = m.snapshotLocked(tr)
+		} else {
+			items[i] = snapshotFromRecord(r)
 		}
 	}
-
-	type userBucket struct {
-		username   string
-		maxPrio    int
-		maxUpdated time.Time
-		items      []Snapshot
-	}
-	byUser := make(map[string]*userBucket)
-	var buckets []*userBucket
-	for _, s := range filtered {
-		ub, ok := byUser[s.Username]
-		if !ok {
-			ub = &userBucket{username: s.Username, maxUpdated: s.UpdatedAt}
-			byUser[s.Username] = ub
-			buckets = append(buckets, ub)
-		}
-		if p := transferStatePriority(s.State); p > ub.maxPrio {
-			ub.maxPrio = p
-		}
-		if s.UpdatedAt.After(ub.maxUpdated) {
-			ub.maxUpdated = s.UpdatedAt
-		}
-		ub.items = append(ub.items, s)
-	}
-
-	slices.SortFunc(buckets, func(a, b *userBucket) int {
-		if a.maxPrio != b.maxPrio {
-			return cmp.Compare(b.maxPrio, a.maxPrio)
-		}
-		if !a.maxUpdated.Equal(b.maxUpdated) {
-			if a.maxUpdated.After(b.maxUpdated) {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a.username, b.username)
-	})
-
-	totalUsers := len(buckets)
-	if q.Offset >= totalUsers {
-		return HistoryPage{Items: []Snapshot{}, Total: total, TotalUsers: totalUsers, Counts: counts}
-	}
-	end := min(q.Offset+q.Limit, totalUsers)
-	items := make([]Snapshot, 0)
-	for _, ub := range buckets[q.Offset:end] {
-		items = append(items, ub.items...)
-	}
+	m.mu.RUnlock()
 	return HistoryPage{
 		Items:      items,
 		Total:      total,
 		TotalUsers: totalUsers,
 		Counts:     counts,
-	}
+	}, nil
 }
 
-func transferStatePriority(st State) int {
-	switch st {
-	case StateTransferring:
-		return 3
-	case StateQueued:
-		return 2
-	case StatePaused, StateErrored:
-		return 1
-	default:
-		return 0
+func (m *Manager) snapshotRecordsByDir(dir Direction) []PersistenceRecord {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]PersistenceRecord, 0, len(m.byID))
+	for _, tr := range m.byID {
+		if tr.Dir == dir {
+			out = append(out, tr.persistenceRecord())
+		}
 	}
+	return out
 }
 
 func snapshotFromRecord(r PersistenceRecord) Snapshot {
@@ -1138,7 +1023,7 @@ func snapshotFromRecord(r PersistenceRecord) Snapshot {
 }
 
 func (m *Manager) recordCompletedLocked(tr *Transfer) {
-	if _, ok := m.deps.Store.(TransferHistoryStore); !ok || m.maxSessionCompleted <= 0 {
+	if m.deps.Store == nil || m.maxSessionCompleted <= 0 {
 		return
 	}
 	m.completedOrder = append(m.completedOrder, tr.ID)

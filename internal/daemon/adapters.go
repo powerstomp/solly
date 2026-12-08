@@ -166,14 +166,6 @@ func (a transferStoreAdapter) DeleteTransfer(ctx context.Context, id string) err
 	return err
 }
 
-func (a transferStoreAdapter) ListTransfers(ctx context.Context) ([]transfers.PersistenceRecord, error) {
-	rows, err := a.db.ListTransfers(ctx, nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	return persistenceRecordsFromStore(rows), nil
-}
-
 func (a transferStoreAdapter) ListActiveTransfers(ctx context.Context) ([]transfers.PersistenceRecord, error) {
 	rows, err := a.db.ListActiveTransfers(ctx, uint8(transfers.StateCompleted))
 	if err != nil {
