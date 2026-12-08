@@ -12,7 +12,6 @@ import (
 // A limit of 0 disables throttling.
 type RateLimiter struct {
 	mu        sync.Mutex
-	bps       uint64
 	bpsAtomic atomic.Uint64
 	maxBurst  float64
 	burstDur  time.Duration
@@ -31,7 +30,6 @@ func (r *RateLimiter) SetLimit(bps uint64) {
 	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.bps = bps
 	r.bpsAtomic.Store(bps)
 	if bps == 0 {
 		r.maxBurst = 0
@@ -67,8 +65,8 @@ func (r *RateLimiter) Return(unused int) {
 	}
 	now := time.Now()
 	r.mu.Lock()
-	if r.bps > 0 {
-		r.refundLocked(now, durationForBytes(int64(unused), r.bps))
+	if bps := r.bpsAtomic.Load(); bps > 0 {
+		r.refundLocked(now, durationForBytes(int64(unused), bps), bps)
 	}
 	r.mu.Unlock()
 }
@@ -87,7 +85,7 @@ func (r *RateLimiter) Wait(ctx context.Context, n int) (int, error) {
 	}
 
 	r.mu.Lock()
-	bps := r.bps
+	bps := r.bpsAtomic.Load()
 	if bps == 0 {
 		r.mu.Unlock()
 		return n, nil
@@ -128,8 +126,8 @@ func (r *RateLimiter) Wait(ctx context.Context, n int) (int, error) {
 		timer.Stop()
 		refundNow := time.Now()
 		r.mu.Lock()
-		if r.bps == bps {
-			r.refundLocked(refundNow, cost)
+		if cur := r.bpsAtomic.Load(); cur == bps {
+			r.refundLocked(refundNow, cost, cur)
 		}
 		r.mu.Unlock()
 		return 0, ctx.Err()
@@ -138,8 +136,8 @@ func (r *RateLimiter) Wait(ctx context.Context, n int) (int, error) {
 	}
 }
 
-func (r *RateLimiter) refundLocked(now time.Time, d time.Duration) {
-	if d <= 0 || r.bps == 0 {
+func (r *RateLimiter) refundLocked(now time.Time, d time.Duration, bps uint64) {
+	if d <= 0 || bps == 0 {
 		return
 	}
 	minFree := now.Add(-r.burstDur)
