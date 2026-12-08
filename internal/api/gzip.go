@@ -3,6 +3,7 @@ package api
 import (
 	"compress/gzip"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -102,6 +103,12 @@ func (g *gzipResponseWriter) Write(p []byte) (int, error) {
 
 	ct := g.w.Header().Get("Content-Type")
 	if ct == "" {
+		if _, hasCT := g.w.Header()["Content-Type"]; hasCT {
+			if err := g.commitPassThrough(); err != nil {
+				return 0, err
+			}
+			return len(p), nil
+		}
 		ct = http.DetectContentType(g.buf)
 		g.w.Header().Set("Content-Type", ct)
 	}
@@ -151,6 +158,11 @@ func (g *gzipResponseWriter) commitPassThrough() error {
 	if code == 0 {
 		code = http.StatusOK
 	}
+	if len(g.buf) > 0 && statusHasBody(code) {
+		if _, hasCT := g.w.Header()["Content-Type"]; !hasCT {
+			g.w.Header().Set("Content-Type", http.DetectContentType(g.buf))
+		}
+	}
 	g.w.WriteHeader(code)
 	if len(g.buf) == 0 {
 		return nil
@@ -166,6 +178,9 @@ func (g *gzipResponseWriter) commitGzip() error {
 	h := g.w.Header()
 	h.Set("Content-Encoding", "gzip")
 	h.Del("Content-Length")
+	if etag := strings.TrimSpace(h.Get("ETag")); strings.HasPrefix(etag, `"`) {
+		h.Set("ETag", "W/"+etag)
+	}
 
 	code := g.statusCode
 	if code == 0 {
@@ -217,7 +232,8 @@ func statusHasBody(code int) bool {
 func acceptsGzip(header string) bool {
 	for item := range strings.SplitSeq(header, ",") {
 		coding, params, _ := strings.Cut(strings.TrimSpace(item), ";")
-		if !strings.EqualFold(strings.TrimSpace(coding), "gzip") {
+		coding = strings.TrimSpace(coding)
+		if !strings.EqualFold(coding, "gzip") && !strings.EqualFold(coding, "x-gzip") {
 			continue
 		}
 		q := 1.0
@@ -226,9 +242,12 @@ func acceptsGzip(header string) bool {
 			if !ok || !strings.EqualFold(strings.TrimSpace(k), "q") {
 				continue
 			}
-			if parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
-				q = parsed
+			parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+			if err != nil || math.IsNaN(parsed) || parsed < 0 || parsed > 1 {
+				q = 0
+				continue
 			}
+			q = parsed
 		}
 		return q > 0
 	}

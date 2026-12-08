@@ -902,3 +902,84 @@ func TestPackCatalogBrowseZlibMatchesLegacy(t *testing.T) {
 		}
 	}
 }
+
+func TestDaemonPersistsAndRestoresWishlistResults(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DownloadDir = filepath.Join(tmp, "dl")
+	cfg.IncompleteDir = filepath.Join(tmp, "inc")
+	cfg.AutoConnect = false
+	cfg.RescanOnStartup = false
+	cfgPath := filepath.Join(tmp, "config.json")
+
+	ctx := context.Background()
+	d1, err := New(ctx, nil, cfgPath, cfg)
+	if err != nil {
+		t.Fatalf("New(d1): %v", err)
+	}
+	if err := d1.db.UpsertWishlist(ctx, store.WishlistEntry{
+		ID:         "w1",
+		Query:      "overtkill genestealer",
+		AutoSearch: true,
+		CreatedAt:  time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, _, err := d1.searchMgr.EnsureWishlistSession("wishlist-w1", "overtkill genestealer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.AddResponse(search.PeerResponse{
+		Username:      "delightful",
+		Country:       "NL",
+		UploadSpeed:   2_000_000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Music\DEL 04\A2.mp3`, Size: 7_000_000, Bitrate: 320, Duration: 253},
+		},
+	})
+	// Repeat exact response to verify deduplication before persistence.
+	sess.AddResponse(search.PeerResponse{
+		Username:      "delightful",
+		Country:       "NL",
+		UploadSpeed:   2_000_000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Music\DEL 04\A2.mp3`, Size: 7_000_000, Bitrate: 320, Duration: 253},
+		},
+	})
+
+	if err := d1.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown(d1): %v", err)
+	}
+
+	// Verify cache.db was created separately in DataDir.
+	if _, err := os.Stat(filepath.Join(cfg.DataDir, "cache.db")); err != nil {
+		t.Fatalf("expected cache.db in DataDir: %v", err)
+	}
+
+	// Restart daemon: wishlist session and its hit must be restored immediately.
+	d2, err := New(ctx, nil, cfgPath, cfg)
+	if err != nil {
+		t.Fatalf("New(d2): %v", err)
+	}
+	defer func() { _ = d2.Shutdown(ctx) }()
+
+	restored, ok := d2.searchMgr.Get("wishlist-w1")
+	if !ok {
+		t.Fatal("expected wishlist-w1 session restored after restart")
+	}
+	if restored.HitCount() != 1 || restored.Query != "overtkill genestealer" {
+		t.Fatalf("unexpected restored session: count=%d query=%q", restored.HitCount(), restored.Query)
+	}
+
+	// Closing the search tab via StopSearch clears persisted results so a 3rd start stays empty.
+	if err := (searchService{d: d2}).StopSearch(ctx, "wishlist-w1"); err != nil {
+		t.Fatalf("StopSearch(wishlist-w1): %v", err)
+	}
+	if left, err := d2.db.ListWishlistResults(ctx, "w1"); err != nil || len(left) != 0 {
+		t.Fatalf("expected persisted results cleared by StopSearch, got (%d, %v)", len(left), err)
+	}
+}

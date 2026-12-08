@@ -384,7 +384,7 @@ func (s searchService) StartSearch(ctx context.Context, req api.StartSearchReque
 	return toSearchSessionDTO(sess.Summary()), nil
 }
 
-func (s searchService) StopSearch(_ context.Context, id string) error {
+func (s searchService) StopSearch(ctx context.Context, id string) error {
 	sess, ok := s.d.searchMgr.Get(id)
 	if !ok {
 		return api.ErrNotFound
@@ -393,6 +393,9 @@ func (s searchService) StopSearch(_ context.Context, id string) error {
 		nm.UnregisterSearchToken(sess.Token)
 	}
 	s.d.searchMgr.Remove(id)
+	if wID, isWish := strings.CutPrefix(id, wishlistSessionPrefix); isWish {
+		s.d.clearWishlistPersistedResults(ctx, wID)
+	}
 	return nil
 }
 
@@ -572,12 +575,15 @@ func (s searchService) UpsertWishlist(ctx context.Context, req api.CreateWishlis
 	if err := s.d.db.UpsertWishlist(ctx, entry); err != nil {
 		return api.WishlistDTO{}, err
 	}
-	sessID := "wishlist-" + entry.ID
+	sessID := wishlistSessionPrefix + entry.ID
 	if sess, ok := s.d.searchMgr.Get(sessID); ok && (!entry.AutoSearch || sess.Query != entry.Query) {
 		if nm := s.d.currentNet(); nm != nil {
 			nm.UnregisterSearchToken(sess.Token)
 		}
 		s.d.searchMgr.Remove(sessID)
+		if sess.Query != entry.Query {
+			s.d.clearWishlistPersistedResults(ctx, entry.ID)
+		}
 	}
 	dto := api.WishlistDTO{
 		ID:         entry.ID,
@@ -598,13 +604,16 @@ func (s searchService) DeleteWishlist(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	sessID := "wishlist-" + id
+	sessID := wishlistSessionPrefix + id
 	if sess, ok := s.d.searchMgr.Get(sessID); ok {
 		if nm := s.d.currentNet(); nm != nil {
 			nm.UnregisterSearchToken(sess.Token)
 		}
 		s.d.searchMgr.Remove(sessID)
 	}
+	s.d.wishlistPersistMu.Lock()
+	delete(s.d.wishlistPersistedRev, id)
+	s.d.wishlistPersistMu.Unlock()
 	return nil
 }
 

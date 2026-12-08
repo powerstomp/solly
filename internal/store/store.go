@@ -17,11 +17,12 @@ import (
 )
 
 const (
-	writeQueueSize   = 256
-	maxWriteBatch    = 64
-	sqliteBindChunk  = 500
-	defaultChatLimit = 50
-	maxChatLimit     = 500
+	writeQueueSize     = 256
+	maxWriteBatch      = 64
+	sqliteBindChunk    = 500
+	metadataBatchChunk = 2500
+	defaultChatLimit   = 50
+	maxChatLimit       = 500
 )
 
 // ErrNotFound reports that a requested or updated row does not exist.
@@ -146,6 +147,25 @@ type WishlistEntry struct {
 	CreatedAt  time.Time
 }
 
+// WishlistResultRecord stores a deduplicated hit accumulated by a wishlist search session.
+type WishlistResultRecord struct {
+	WishlistID    string
+	Username      string
+	Country       string
+	UploadSpeed   uint32
+	QueueLen      uint32
+	SlotAvailable bool
+	VirtPath      string
+	Size          uint64
+	Duration      uint32
+	Bitrate       uint32
+	SampleRate    uint32
+	BitDepth      uint8
+	IsVBR         bool
+	IsPrivate     bool
+	SeenAt        time.Time
+}
+
 // PeerRecord stores buddy/ban/ignore flags and an optional note for a Soulseek username.
 type PeerRecord struct {
 	Username  string
@@ -180,6 +200,15 @@ type DB struct {
 // Open initializes SQLite at dsn with WAL mode (for file-backed DBs), synchronous=NORMAL,
 // busy_timeout=5000, applies the embedded schema, and starts the single-writer goroutine.
 func Open(ctx context.Context, dsn string) (*DB, error) {
+	return openDB(ctx, dsn, applyMigrations)
+}
+
+// OpenCache initializes a dedicated metadata cache SQLite DB at dsn using the WITHOUT ROWID cache schema.
+func OpenCache(ctx context.Context, dsn string) (*DB, error) {
+	return openDB(ctx, dsn, applyCacheMigrations)
+}
+
+func openDB(ctx context.Context, dsn string, migrateFn func(context.Context, *sql.DB) error) (*DB, error) {
 	if strings.TrimSpace(dsn) == "" {
 		return nil, errors.New("store: dsn must not be empty")
 	}
@@ -197,7 +226,7 @@ func Open(ctx context.Context, dsn string) (*DB, error) {
 		_ = writer.Close()
 		return nil, err
 	}
-	if err := applyMigrations(ctx, writer); err != nil {
+	if err := migrateFn(ctx, writer); err != nil {
 		_ = writer.Close()
 		return nil, err
 	}
@@ -487,6 +516,26 @@ func (d *DB) ForEachMetadata(ctx context.Context, fn func(MetadataRecord) error)
 	return d.scanMetadataQuery(ctx, q, nil, fn)
 }
 
+// ForEachMetadataPath streams every cached real_path without decoding audio metadata columns.
+func (d *DB) ForEachMetadataPath(ctx context.Context, fn func(realPath string) error) error {
+	rows, err := d.reader.QueryContext(ctx, `SELECT real_path FROM file_metadata_cache`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return err
+		}
+		if err := fn(p); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
 func (d *DB) scanMetadataRows(ctx context.Context, query string, args []any, dst map[string]MetadataRecord) error {
 	return d.scanMetadataQuery(ctx, query, args, func(rec MetadataRecord) error {
 		dst[rec.RealPath] = rec
@@ -522,66 +571,76 @@ func (d *DB) scanMetadataQuery(ctx context.Context, query string, args []any, fn
 	return rows.Err()
 }
 
-// UpsertMetadataBatch inserts or updates metadata cache records in one writer transaction.
+// UpsertMetadataBatch inserts or updates metadata cache records in bounded chunked transactions.
 func (d *DB) UpsertMetadataBatch(ctx context.Context, records []MetadataRecord) error {
 	if len(records) == 0 {
 		return nil
 	}
-	return d.submit(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		const q = `
-			INSERT INTO file_metadata_cache (real_path, mtime_ns, size, duration, bitrate, sample_rate, bit_depth, flags)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(real_path) DO UPDATE SET
-				mtime_ns    = excluded.mtime_ns,
-				size        = excluded.size,
-				duration    = excluded.duration,
-				bitrate     = excluded.bitrate,
-				sample_rate = excluded.sample_rate,
-				bit_depth   = excluded.bit_depth,
-				flags       = excluded.flags`
-		stmt, err := tx.PrepareContext(ctx, q)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = stmt.Close() }()
-
-		for _, rec := range records {
-			if _, err := stmt.ExecContext(ctx,
-				rec.RealPath,
-				rec.MtimeNs,
-				int64(rec.Size),
-				int64(rec.Duration),
-				int64(rec.Bitrate),
-				int64(rec.SampleRate),
-				int64(rec.BitDepth),
-				int64(rec.Flags),
-			); err != nil {
+	const q = `
+		INSERT INTO file_metadata_cache (real_path, mtime_ns, size, duration, bitrate, sample_rate, bit_depth, flags)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(real_path) DO UPDATE SET
+			mtime_ns    = excluded.mtime_ns,
+			size        = excluded.size,
+			duration    = excluded.duration,
+			bitrate     = excluded.bitrate,
+			sample_rate = excluded.sample_rate,
+			bit_depth   = excluded.bit_depth,
+			flags       = excluded.flags`
+	for chunk := range slices.Chunk(records, metadataBatchChunk) {
+		if err := d.submit(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			stmt, err := tx.PrepareContext(ctx, q)
+			if err != nil {
 				return err
 			}
+			defer func() { _ = stmt.Close() }()
+
+			for _, rec := range chunk {
+				if _, err := stmt.ExecContext(ctx,
+					rec.RealPath,
+					rec.MtimeNs,
+					int64(rec.Size),
+					int64(rec.Duration),
+					int64(rec.Bitrate),
+					int64(rec.SampleRate),
+					int64(rec.BitDepth),
+					int64(rec.Flags),
+				); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
-// DeleteMetadataBatch removes metadata cache rows for the specified real_path values.
+// DeleteMetadataBatch removes metadata cache rows for the specified real_path values in bounded chunks.
 func (d *DB) DeleteMetadataBatch(ctx context.Context, realPaths []string) error {
 	if len(realPaths) == 0 {
 		return nil
 	}
-	return d.submit(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		stmt, err := tx.PrepareContext(ctx, `DELETE FROM file_metadata_cache WHERE real_path = ?`)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = stmt.Close() }()
-
-		for _, p := range realPaths {
-			if _, err := stmt.ExecContext(ctx, p); err != nil {
+	for chunk := range slices.Chunk(realPaths, metadataBatchChunk) {
+		if err := d.submit(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			stmt, err := tx.PrepareContext(ctx, `DELETE FROM file_metadata_cache WHERE real_path = ?`)
+			if err != nil {
 				return err
 			}
+			defer func() { _ = stmt.Close() }()
+
+			for _, p := range chunk {
+				if _, err := stmt.ExecContext(ctx, p); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // UpsertTransfer inserts a transfer or updates an existing transfer matching (direction, username, virt_path).
@@ -1403,6 +1462,153 @@ func (d *DB) DeleteWishlist(ctx context.Context, id string) error {
 			return ErrNotFound
 		}
 		return nil
+	})
+}
+
+// UpsertWishlistResults persists deduplicated hits for a wishlist ID and keeps at most maxPerWishlist newest rows.
+func (d *DB) UpsertWishlistResults(ctx context.Context, wishlistID string, rows []WishlistResultRecord, maxPerWishlist int) error {
+	if strings.TrimSpace(wishlistID) == "" {
+		return errors.New("store: wishlist id must not be empty")
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	if maxPerWishlist > 0 && len(rows) > maxPerWishlist {
+		rows = rows[len(rows)-maxPerWishlist:]
+	}
+	const q = `
+		INSERT INTO wishlist_results (
+			wishlist_id, username, country, upload_speed, queue_len, slot_available,
+			virt_path, size, duration, bitrate, sample_rate, bit_depth, is_vbr, is_private, seen_at
+		)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(wishlist_id, username, virt_path) DO UPDATE SET
+			country        = excluded.country,
+			upload_speed   = excluded.upload_speed,
+			queue_len      = excluded.queue_len,
+			slot_available = excluded.slot_available,
+			size           = excluded.size,
+			duration       = excluded.duration,
+			bitrate        = excluded.bitrate,
+			sample_rate    = excluded.sample_rate,
+			bit_depth      = excluded.bit_depth,
+			is_vbr         = excluded.is_vbr,
+			is_private     = excluded.is_private,
+			seen_at        = excluded.seen_at`
+
+	return d.submit(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		stmt, err := tx.PrepareContext(ctx, q)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = stmt.Close() }()
+
+		nowMs := time.Now().UTC().UnixMilli()
+		for _, r := range rows {
+			seenMs := nowMs
+			if !r.SeenAt.IsZero() {
+				seenMs = r.SeenAt.UnixMilli()
+			}
+			if _, err := stmt.ExecContext(ctx,
+				wishlistID,
+				r.Username,
+				r.Country,
+				int64(r.UploadSpeed),
+				int64(r.QueueLen),
+				boolToInt(r.SlotAvailable),
+				r.VirtPath,
+				int64(r.Size),
+				int64(r.Duration),
+				int64(r.Bitrate),
+				int64(r.SampleRate),
+				int64(r.BitDepth),
+				boolToInt(r.IsVBR),
+				boolToInt(r.IsPrivate),
+				seenMs,
+			); err != nil {
+				return err
+			}
+		}
+
+		if maxPerWishlist > 0 {
+			const trimQ = `
+				DELETE FROM wishlist_results
+				WHERE wishlist_id = ?
+				  AND (username, virt_path) NOT IN (
+					SELECT username, virt_path FROM wishlist_results
+					WHERE wishlist_id = ?
+					ORDER BY seen_at DESC, username ASC, virt_path ASC
+					LIMIT ?
+				  )`
+			if _, err := tx.ExecContext(ctx, trimQ, wishlistID, wishlistID, maxPerWishlist); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// ListWishlistResults returns persisted hits for wishlistID ordered oldest-first for session restoration.
+func (d *DB) ListWishlistResults(ctx context.Context, wishlistID string) ([]WishlistResultRecord, error) {
+	const q = `
+		SELECT wishlist_id, username, country, upload_speed, queue_len, slot_available,
+		       virt_path, size, duration, bitrate, sample_rate, bit_depth, is_vbr, is_private, seen_at
+		FROM wishlist_results
+		WHERE wishlist_id = ?
+		ORDER BY seen_at ASC, username ASC, virt_path ASC`
+	rows, err := d.reader.QueryContext(ctx, q, wishlistID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []WishlistResultRecord
+	for rows.Next() {
+		var r WishlistResultRecord
+		var speed, qLen, slot, size, dur, br, sr, bd, vbr, priv, seenMs int64
+		if err := rows.Scan(
+			&r.WishlistID,
+			&r.Username,
+			&r.Country,
+			&speed,
+			&qLen,
+			&slot,
+			&r.VirtPath,
+			&size,
+			&dur,
+			&br,
+			&sr,
+			&bd,
+			&vbr,
+			&priv,
+			&seenMs,
+		); err != nil {
+			return nil, err
+		}
+		r.UploadSpeed = uint32(max(0, speed))
+		r.QueueLen = uint32(max(0, qLen))
+		r.SlotAvailable = slot != 0
+		r.Size = uint64(max(0, size))
+		r.Duration = uint32(max(0, dur))
+		r.Bitrate = uint32(max(0, br))
+		r.SampleRate = uint32(max(0, sr))
+		r.BitDepth = uint8(max(0, bd))
+		r.IsVBR = vbr != 0
+		r.IsPrivate = priv != 0
+		r.SeenAt = time.UnixMilli(seenMs).UTC()
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// DeleteWishlistResults removes all persisted hits for a wishlist ID.
+func (d *DB) DeleteWishlistResults(ctx context.Context, wishlistID string) error {
+	return d.submit(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM wishlist_results WHERE wishlist_id = ?`, wishlistID)
+		return err
 	})
 }
 

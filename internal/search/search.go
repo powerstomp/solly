@@ -154,6 +154,8 @@ type Session struct {
 	exts       []string
 	extByName  map[string]uint16
 	Hits       []Hit
+	hitHash    map[uint64]int32
+	hitNext    []int32
 }
 
 // HitCount returns the number of hits collected in the session.
@@ -181,9 +183,82 @@ func (s *Session) Summary() SessionSummary {
 	}
 }
 
-// AddResponse normalizes and appends a peer's search hits into the session without an arbitrary hit cap.
+// AddResponse normalizes and merges a peer's search hits into the session,
+// deduplicating repeated files per (folder, filename) and returning the count of newly added hits.
 func (s *Session) AddResponse(resp PeerResponse) int {
 	return s.addResponseAt(resp, time.Now().UTC())
+}
+
+// Restore populates a restored session (e.g. persisted wishlist results) without marking it dirty or active.
+func (s *Session) Restore(resps []PeerResponse, lastHitAt time.Time) {
+	ts := lastHitAt
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	for _, r := range resps {
+		s.addResponseAt(r, ts)
+	}
+	s.mu.Lock()
+	s.Idle = true
+	s.Dirty = false
+	if !lastHitAt.IsZero() {
+		s.LastHitAt = lastHitAt
+	}
+	s.mu.Unlock()
+}
+
+// ExportResponses snapshots up to maxHits newest hits grouped by peer along with the session revision and last-hit timestamp.
+func (s *Session) ExportResponses(maxHits int) (resps []PeerResponse, rev uint64, lastHitAt time.Time) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	rev = s.Revision
+	lastHitAt = s.LastHitAt
+	if len(s.Hits) == 0 {
+		return nil, rev, lastHitAt
+	}
+
+	start := 0
+	if maxHits > 0 && len(s.Hits) > maxHits {
+		start = len(s.Hits) - maxHits
+	}
+
+	byPeer := make(map[uint32]int)
+	for i := start; i < len(s.Hits); i++ {
+		h := s.Hits[i]
+		fe := s.Folders[h.FolderID]
+		peerID := fe.PeerID
+		idx, ok := byPeer[peerID]
+		if !ok {
+			p := s.Peers[peerID]
+			idx = len(resps)
+			byPeer[peerID] = idx
+			resps = append(resps, PeerResponse{
+				Username:      p.Username,
+				Country:       p.Country,
+				UploadSpeed:   p.UploadSpeed,
+				QueueLen:      p.QueueLen,
+				SlotAvailable: p.SlotAvailable,
+			})
+		}
+		dir := string(s.dirArena[fe.DirOff : fe.DirOff+fe.DirLen])
+		name := string(s.nameArena[h.NameOff : h.NameOff+uint32(h.NameLen)])
+		virtPath := name
+		if dir != "" {
+			virtPath = dir + `\` + name
+		}
+		resps[idx].Files = append(resps[idx].Files, ResponseFile{
+			VirtPath:   virtPath,
+			Size:       h.Size,
+			Duration:   h.Duration,
+			Bitrate:    h.Bitrate,
+			SampleRate: h.SampleRate,
+			BitDepth:   h.BitDepth,
+			IsVBR:      h.isVBR(),
+			IsPrivate:  h.isPrivate(),
+		})
+	}
+	return resps, rev, lastHitAt
 }
 
 func (s *Session) addResponseAt(resp PeerResponse, now time.Time) int {
@@ -198,6 +273,7 @@ func (s *Session) addResponseAt(resp PeerResponse, now time.Time) int {
 		s.PeerByUser = make(map[string]uint32)
 	}
 
+	var peerChanged bool
 	peerID, exists := s.PeerByUser[resp.Username]
 	if !exists {
 		peerID = uint32(len(s.Peers))
@@ -211,15 +287,30 @@ func (s *Session) addResponseAt(resp PeerResponse, now time.Time) int {
 		})
 	} else {
 		p := &s.Peers[peerID]
+		nextCountry := p.Country
 		if resp.Country != "" {
-			p.Country = resp.Country
+			nextCountry = resp.Country
 		}
+		if nextCountry != p.Country ||
+			p.UploadSpeed != resp.UploadSpeed ||
+			p.QueueLen != resp.QueueLen ||
+			p.SlotAvailable != resp.SlotAvailable {
+			peerChanged = true
+		}
+		p.Country = nextCountry
 		p.UploadSpeed = resp.UploadSpeed
 		p.QueueLen = resp.QueueLen
 		p.SlotAvailable = resp.SlotAvailable
 	}
 
 	added := 0
+	updated := false
+	if s.hitHash == nil && len(resp.Files) > 0 {
+		s.hitHash = make(map[uint64]int32, len(resp.Files))
+		if cap(s.hitNext) == 0 {
+			s.hitNext = make([]int32, 0, len(resp.Files))
+		}
+	}
 	var (
 		hasLastFolder bool
 		lastDir       string
@@ -237,10 +328,6 @@ func (s *Session) addResponseAt(resp PeerResponse, now time.Time) int {
 			lastFolderID = folderID
 		}
 
-		nameLen := min(len(name), math.MaxUint16)
-		nameOff := uint32(len(s.nameArena))
-		s.nameArena = append(s.nameArena, name[:nameLen]...)
-
 		var flags uint8
 		if f.IsVBR {
 			flags |= hitFlagVBR
@@ -249,24 +336,19 @@ func (s *Session) addResponseAt(resp PeerResponse, now time.Time) int {
 			flags |= hitFlagPrivate
 		}
 
-		s.Hits = append(s.Hits, Hit{
-			Size:       f.Size,
-			FolderID:   folderID,
-			NameOff:    nameOff,
-			Duration:   f.Duration,
-			Bitrate:    f.Bitrate,
-			SampleRate: f.SampleRate,
-			NameLen:    uint16(nameLen),
-			ExtID:      s.internExtLocked(ext),
-			BitDepth:   f.BitDepth,
-			Flags:      flags,
-		})
-		added++
+		isNew, changed := s.upsertHitLocked(folderID, name, ext, f, flags)
+		if isNew {
+			added++
+		} else if changed {
+			updated = true
+		}
 	}
 
 	if added > 0 {
 		s.LastHitAt = now
 		s.Idle = false
+	}
+	if added > 0 || updated || peerChanged {
 		s.Dirty = true
 		s.Revision++
 	}
@@ -305,7 +387,7 @@ func (s *Session) internFolderLocked(peerID uint32, dir string) uint32 {
 	if s.folderHash == nil {
 		s.folderHash = make(map[uint64]int32)
 	}
-	h := hashPeerDir(peerID, dir)
+	h := hashUint32String(peerID, dir)
 	head, ok := s.folderHash[h]
 	if ok {
 		for cur := head; cur >= 0; cur = s.Folders[cur].NextHash {
@@ -353,20 +435,74 @@ func (s *Session) internExtLocked(ext string) uint16 {
 	return id
 }
 
-func hashPeerDir(peerID uint32, dir string) uint64 {
+func (s *Session) upsertHitLocked(folderID uint32, name, ext string, f ResponseFile, flags uint8) (isNew, updated bool) {
+	if s.hitHash == nil {
+		s.hitHash = make(map[uint64]int32)
+	}
+	nameLen := min(len(name), math.MaxUint16)
+	keyName := name[:nameLen]
+	h := hashUint32String(folderID, keyName)
+	head, ok := s.hitHash[h]
+	if ok {
+		for cur := head; cur >= 0; cur = s.hitNext[cur] {
+			rec := &s.Hits[cur]
+			if rec.FolderID == folderID && bytesEqualString(s.nameArena[rec.NameOff:rec.NameOff+uint32(rec.NameLen)], keyName) {
+				if rec.Size != f.Size ||
+					rec.Duration != f.Duration ||
+					rec.Bitrate != f.Bitrate ||
+					rec.SampleRate != f.SampleRate ||
+					rec.BitDepth != f.BitDepth ||
+					rec.Flags != flags {
+					rec.Size = f.Size
+					rec.Duration = f.Duration
+					rec.Bitrate = f.Bitrate
+					rec.SampleRate = f.SampleRate
+					rec.BitDepth = f.BitDepth
+					rec.Flags = flags
+					return false, true
+				}
+				return false, false
+			}
+		}
+	} else {
+		head = -1
+	}
+
+	nameOff := uint32(len(s.nameArena))
+	s.nameArena = append(s.nameArena, keyName...)
+
+	idx := int32(len(s.Hits))
+	s.Hits = append(s.Hits, Hit{
+		Size:       f.Size,
+		FolderID:   folderID,
+		NameOff:    nameOff,
+		Duration:   f.Duration,
+		Bitrate:    f.Bitrate,
+		SampleRate: f.SampleRate,
+		NameLen:    uint16(nameLen),
+		ExtID:      s.internExtLocked(ext),
+		BitDepth:   f.BitDepth,
+		Flags:      flags,
+	})
+	s.hitNext = append(s.hitNext, head)
+	s.hitHash[h] = idx
+	return true, false
+}
+
+func hashUint32String(id uint32, s string) uint64 {
 	const (
 		offset64 = 14695981039346656037
 		prime64  = 1099511628211
 	)
 	h := uint64(offset64)
 	for shift := uint(0); shift < 32; shift += 8 {
-		h ^= uint64(byte(peerID >> shift))
+		h ^= uint64(byte(id >> shift))
 		h *= prime64
 	}
 	h ^= 0
 	h *= prime64
-	for i := range len(dir) {
-		h ^= uint64(dir[i])
+	for i := range len(s) {
+		h ^= uint64(s[i])
 		h *= prime64
 	}
 	return h

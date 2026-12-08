@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -22,6 +23,24 @@ func openTestDB(t *testing.T, memory bool) *DB {
 	db, err := Open(t.Context(), dsn)
 	if err != nil {
 		t.Fatalf("Open(%q) failed: %v", dsn, err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("Close() failed: %v", err)
+		}
+	})
+	return db
+}
+
+func openTestCacheDB(t *testing.T, memory bool) *DB {
+	t.Helper()
+	dsn := ":memory:"
+	if !memory {
+		dsn = filepath.Join(t.TempDir(), "cache.db")
+	}
+	db, err := OpenCache(t.Context(), dsn)
+	if err != nil {
+		t.Fatalf("OpenCache(%q) failed: %v", dsn, err)
 	}
 	t.Cleanup(func() {
 		if err := db.Close(); err != nil {
@@ -59,7 +78,7 @@ func TestOpenPragmasAndLifecycle(t *testing.T) {
 }
 
 func TestMetadataCacheLookupAndBatchUpsert(t *testing.T) {
-	db := openTestDB(t, false)
+	db := openTestCacheDB(t, false)
 	ctx := t.Context()
 
 	if _, ok, err := db.GetMetadata(ctx, "/missing.flac"); err != nil || ok {
@@ -539,6 +558,7 @@ func TestConcurrentReadsAndBatchedWrites(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			db := openTestDB(t, memory)
+			cacheDB := openTestCacheDB(t, memory)
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
 
@@ -561,7 +581,7 @@ func TestConcurrentReadsAndBatchedWrites(t *testing.T) {
 							errCh <- err
 							return
 						}
-						if err := db.UpsertMetadataBatch(ctx, []MetadataRecord{{
+						if err := cacheDB.UpsertMetadataBatch(ctx, []MetadataRecord{{
 							RealPath: fmt.Sprintf("/track/%d/%d.mp3", w, i),
 							MtimeNs:  int64(i + 1),
 							Size:     1024,
@@ -591,7 +611,7 @@ func TestConcurrentReadsAndBatchedWrites(t *testing.T) {
 								errCh <- err
 								return
 							}
-							if _, err := db.LoadAllMetadata(ctx); err != nil {
+							if _, err := cacheDB.LoadAllMetadata(ctx); err != nil {
 								errCh <- err
 								return
 							}
@@ -611,7 +631,7 @@ func TestConcurrentReadsAndBatchedWrites(t *testing.T) {
 			}
 
 			// Verify all valid writes persisted.
-			allMeta, err := db.LoadAllMetadata(ctx)
+			allMeta, err := cacheDB.LoadAllMetadata(ctx)
 			if err != nil {
 				t.Fatalf("LoadAllMetadata failed: %v", err)
 			}
@@ -695,15 +715,15 @@ func TestSchemaMigrationsAndUpgrades(t *testing.T) {
 	}
 	_ = legacy.Close()
 
-	// Opening via store.Open must upgrade user_version to 1 while preserving existing rows.
+	// Opening via store.Open must upgrade user_version to latest (2) while preserving existing rows.
 	db, err := Open(ctx, dbPath)
 	if err != nil {
 		t.Fatalf("Open legacy DB failed: %v", err)
 	}
 	ver, err := db.SchemaVersion(ctx)
-	if err != nil || ver != 1 {
+	if err != nil || ver != 2 {
 		_ = db.Close()
-		t.Fatalf("SchemaVersion = (%d, %v), want (1, nil)", ver, err)
+		t.Fatalf("SchemaVersion = (%d, %v), want (2, nil)", ver, err)
 	}
 	history, err := db.ListSearchHistory(ctx, 10)
 	if err != nil || len(history) != 1 || history[0].Query != "boards of canada" {
@@ -711,28 +731,324 @@ func TestSchemaMigrationsAndUpgrades(t *testing.T) {
 		t.Fatalf("legacy search_history lost: %+v err=%v", history, err)
 	}
 
-	// Simulate applying a v2 migration on top of v1.
-	fsys := fstest.MapFS{
-		"migrations/0001_init.sql":     {Data: initSQL},
-		"migrations/0002_add_note.sql": {Data: []byte(`ALTER TABLE search_history ADD COLUMN tag TEXT NOT NULL DEFAULT '';`)},
-	}
-	if err := applyMigrationsFromFS(ctx, db.writer, fsys, "migrations"); err != nil {
+	v2SQL, err := migrationsFS.ReadFile("migrations/0002_wishlist_results.sql")
+	if err != nil {
 		_ = db.Close()
-		t.Fatalf("applyMigrationsFromFS v2 failed: %v", err)
-	}
-	if err := applyMigrationsFromFS(ctx, db.writer, fsys, "migrations"); err != nil {
-		_ = db.Close()
-		t.Fatalf("idempotent re-apply v2 failed: %v", err)
-	}
-	ver, err = db.SchemaVersion(ctx)
-	if err != nil || ver != 2 {
-		_ = db.Close()
-		t.Fatalf("SchemaVersion after v2 = (%d, %v), want (2, nil)", ver, err)
+		t.Fatal(err)
 	}
 
-	// Opening with an older binary (only v1 known) against a v2 DB must fail safely.
+	// Simulate applying a v3 migration on top of v2.
+	fsys := fstest.MapFS{
+		"migrations/0001_init.sql":             {Data: initSQL},
+		"migrations/0002_wishlist_results.sql": {Data: v2SQL},
+		"migrations/0003_add_note.sql":         {Data: []byte(`ALTER TABLE search_history ADD COLUMN tag TEXT NOT NULL DEFAULT '';`)},
+	}
+	if err := applyMigrationsFromFS(ctx, db.writer, fsys, "migrations"); err != nil {
+		_ = db.Close()
+		t.Fatalf("applyMigrationsFromFS v3 failed: %v", err)
+	}
+	if err := applyMigrationsFromFS(ctx, db.writer, fsys, "migrations"); err != nil {
+		_ = db.Close()
+		t.Fatalf("idempotent re-apply v3 failed: %v", err)
+	}
+	ver, err = db.SchemaVersion(ctx)
+	if err != nil || ver != 3 {
+		_ = db.Close()
+		t.Fatalf("SchemaVersion after v3 = (%d, %v), want (3, nil)", ver, err)
+	}
+
+	// Opening with an older binary (only v2 known) against a v3 DB must fail safely.
 	_ = db.Close()
 	if _, err := Open(ctx, dbPath); err == nil {
 		t.Fatal("expected Open to fail when DB schema version is newer than binary")
 	}
+}
+
+func TestOpenCacheWithoutRowIDAndDropLegacy(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+	sollyDB, err := Open(ctx, filepath.Join(tmp, "solly.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sollyDB.Close() }()
+
+	// State DB migration v2 drops the legacy file_metadata_cache table cleanly.
+	var legacyTables int
+	if err := sollyDB.reader.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'file_metadata_cache'`,
+	).Scan(&legacyTables); err != nil {
+		t.Fatal(err)
+	}
+	if legacyTables != 0 {
+		t.Fatalf("expected file_metadata_cache dropped from solly.db, found %d", legacyTables)
+	}
+
+	cacheDB, err := OpenCache(ctx, filepath.Join(tmp, "cache.db"))
+	if err != nil {
+		t.Fatalf("OpenCache: %v", err)
+	}
+	defer func() { _ = cacheDB.Close() }()
+
+	// Verify WITHOUT ROWID is active on cacheDB (selecting rowid must error).
+	var dummy int64
+	if err := cacheDB.reader.QueryRowContext(ctx, `SELECT rowid FROM file_metadata_cache LIMIT 1`).Scan(&dummy); err == nil {
+		t.Fatal("expected WITHOUT ROWID table to reject SELECT rowid")
+	}
+
+	// Exceed metadataBatchChunk (2500) to verify chunked UpsertMetadataBatch and DeleteMetadataBatch.
+	const total = 2700
+	recs := make([]MetadataRecord, total)
+	paths := make([]string, total)
+	for i := range total {
+		p := fmt.Sprintf("/srv/solly/Artist-%03d/Track-%04d.flac", i/20, i)
+		paths[i] = p
+		recs[i] = MetadataRecord{
+			RealPath:   p,
+			MtimeNs:    int64(1700000000 + i),
+			Size:       uint64(20_000_000 + i),
+			Duration:   215,
+			Bitrate:    1000,
+			SampleRate: 44100,
+			BitDepth:   16,
+			Flags:      0x02,
+		}
+	}
+	if err := cacheDB.UpsertMetadataBatch(ctx, recs); err != nil {
+		t.Fatalf("cacheDB UpsertMetadataBatch: %v", err)
+	}
+
+	var count int
+	if err := cacheDB.ForEachMetadataPath(ctx, func(string) error {
+		count++
+		return nil
+	}); err != nil || count != total {
+		t.Fatalf("ForEachMetadataPath count = (%d, %v), want (%d, nil)", count, err, total)
+	}
+
+	if err := cacheDB.DeleteMetadataBatch(ctx, paths[:2600]); err != nil {
+		t.Fatalf("chunked DeleteMetadataBatch: %v", err)
+	}
+	var remaining int
+	if err := cacheDB.ForEachMetadataPath(ctx, func(string) error {
+		remaining++
+		return nil
+	}); err != nil || remaining != total-2600 {
+		t.Fatalf("remaining paths = (%d, %v), want (%d, nil)", remaining, err, total-2600)
+	}
+}
+
+func TestWishlistResultsPersistenceCapAndCascade(t *testing.T) {
+	db := openTestDB(t, false)
+	ctx := t.Context()
+
+	w1 := WishlistEntry{ID: "w1", Query: "overtkill", AutoSearch: true, CreatedAt: time.UnixMilli(1000).UTC()}
+	w2 := WishlistEntry{ID: "w2", Query: "boards", AutoSearch: true, CreatedAt: time.UnixMilli(2000).UTC()}
+	if err := db.UpsertWishlist(ctx, w1); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertWishlist(ctx, w2); err != nil {
+		t.Fatal(err)
+	}
+
+	rows := make([]WishlistResultRecord, 5)
+	for i := range rows {
+		rows[i] = WishlistResultRecord{
+			WishlistID:    "w1",
+			Username:      fmt.Sprintf("peer%d", i),
+			Country:       "NL",
+			UploadSpeed:   uint32(1000 + i),
+			QueueLen:      uint32(i),
+			SlotAvailable: i%2 == 0,
+			VirtPath:      fmt.Sprintf(`Music\DEL\%02d.mp3`, i),
+			Size:          uint64(5_000_000 + i),
+			Duration:      200,
+			Bitrate:       320,
+			SeenAt:        time.UnixMilli(int64(10_000 + i*1000)).UTC(),
+		}
+	}
+	// Cap at 3: should retain the 3 newest rows (peer2, peer3, peer4).
+	if err := db.UpsertWishlistResults(ctx, "w1", rows, 3); err != nil {
+		t.Fatalf("UpsertWishlistResults: %v", err)
+	}
+	got, err := db.ListWishlistResults(ctx, "w1")
+	if err != nil {
+		t.Fatalf("ListWishlistResults: %v", err)
+	}
+	if len(got) != 3 || got[0].Username != "peer2" || got[2].Username != "peer4" {
+		t.Fatalf("unexpected capped wishlist results: %+v", got)
+	}
+
+	// Upserting existing key updates metadata without increasing count.
+	updated := got[0]
+	updated.SlotAvailable = true
+	updated.Bitrate = 256
+	if err := db.UpsertWishlistResults(ctx, "w1", []WishlistResultRecord{updated}, 3); err != nil {
+		t.Fatalf("UpsertWishlistResults update: %v", err)
+	}
+	got2, err := db.ListWishlistResults(ctx, "w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got2) != 3 {
+		t.Fatalf("expected 3 results after update, got %d", len(got2))
+	}
+
+	// DeleteWishlistResults clears persisted hits while keeping wishlist config.
+	if err := db.DeleteWishlistResults(ctx, "w1"); err != nil {
+		t.Fatal(err)
+	}
+	if left, err := db.ListWishlistResults(ctx, "w1"); err != nil || len(left) != 0 {
+		t.Fatalf("expected 0 results after DeleteWishlistResults, got (%d, %v)", len(left), err)
+	}
+
+	// ON DELETE CASCADE cleans up wishlist_results when parent wishlist is deleted.
+	if err := db.UpsertWishlistResults(ctx, "w2", []WishlistResultRecord{{
+		WishlistID: "w2",
+		Username:   "alice",
+		VirtPath:   `Music\a.flac`,
+		Size:       100,
+		SeenAt:     time.UnixMilli(5000).UTC(),
+	}}, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.DeleteWishlist(ctx, "w2"); err != nil {
+		t.Fatal(err)
+	}
+	if left, err := db.ListWishlistResults(ctx, "w2"); err != nil || len(left) != 0 {
+		t.Fatalf("expected CASCADE delete on w2 results, got (%d, %v)", len(left), err)
+	}
+}
+
+func BenchmarkMetadataCache_LegacyRowID_vs_SplitWithoutRowID(b *testing.B) {
+	const numFiles = 10_000
+	recs := make([]MetadataRecord, numFiles)
+	paths := make([]string, numFiles)
+	for i := range numFiles {
+		p := fmt.Sprintf("/srv/solly/Electronic/Artist-%03d/Release-%03d/Track-%02d.flac", i/100, (i/10)%10, i%10)
+		paths[i] = p
+		recs[i] = MetadataRecord{
+			RealPath:   p,
+			MtimeNs:    int64(1700000000 + i),
+			Size:       uint64(25_000_000 + i),
+			Duration:   240,
+			Bitrate:    1000,
+			SampleRate: 44100,
+			BitDepth:   16,
+			Flags:      0x02,
+		}
+	}
+
+	openLegacyRowID := func(p string) *DB {
+		initSQL, err := migrationsFS.ReadFile("migrations/0001_init.sql")
+		if err != nil {
+			b.Fatal(err)
+		}
+		db, err := openDB(b.Context(), p, func(ctx context.Context, w *sql.DB) error {
+			_, execErr := w.ExecContext(ctx, string(initSQL))
+			return execErr
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		return db
+	}
+
+	b.Run("LegacyRowID_SingleTxUpsert_10k", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			b.StopTimer()
+			p := filepath.Join(b.TempDir(), "legacy.db")
+			db := openLegacyRowID(p)
+			b.StartTimer()
+			err := db.submit(b.Context(), func(ctx context.Context, tx *sql.Tx) error {
+				stmt, err := tx.PrepareContext(ctx, `
+					INSERT INTO file_metadata_cache (real_path, mtime_ns, size, duration, bitrate, sample_rate, bit_depth, flags)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(real_path) DO UPDATE SET
+						mtime_ns=excluded.mtime_ns, size=excluded.size, duration=excluded.duration,
+						bitrate=excluded.bitrate, sample_rate=excluded.sample_rate, bit_depth=excluded.bit_depth, flags=excluded.flags`)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = stmt.Close() }()
+				for _, r := range recs {
+					if _, err := stmt.ExecContext(ctx, r.RealPath, r.MtimeNs, int64(r.Size), int64(r.Duration), int64(r.Bitrate), int64(r.SampleRate), int64(r.BitDepth), int64(r.Flags)); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.StopTimer()
+			_ = db.Close()
+			if st, statErr := os.Stat(p); statErr == nil {
+				b.ReportMetric(float64(st.Size())/(1<<20), "db_MB")
+			}
+		}
+	})
+
+	b.Run("CacheDB_WithoutRowID_ChunkedUpsert_10k", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			b.StopTimer()
+			p := filepath.Join(b.TempDir(), "cache.db")
+			db, err := OpenCache(b.Context(), p)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.StartTimer()
+			if err := db.UpsertMetadataBatch(b.Context(), recs); err != nil {
+				b.Fatal(err)
+			}
+			b.StopTimer()
+			_ = db.Close()
+			if st, statErr := os.Stat(p); statErr == nil {
+				b.ReportMetric(float64(st.Size())/(1<<20), "db_MB")
+			}
+		}
+	})
+
+	legacyPath := filepath.Join(b.TempDir(), "legacy-read.db")
+	legacyDB := openLegacyRowID(legacyPath)
+	b.Cleanup(func() { _ = legacyDB.Close() })
+	if err := legacyDB.UpsertMetadataBatch(b.Context(), recs); err != nil {
+		b.Fatal(err)
+	}
+
+	cachePath := filepath.Join(b.TempDir(), "cache-read.db")
+	cacheDB, err := OpenCache(b.Context(), cachePath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = cacheDB.Close() })
+	if err := cacheDB.UpsertMetadataBatch(b.Context(), recs); err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("LegacyRowID_LoadAllMetadata_10k", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			m, err := legacyDB.LoadAllMetadata(b.Context())
+			if err != nil || len(m) != numFiles {
+				b.Fatalf("LoadAllMetadata len=%d err=%v", len(m), err)
+			}
+		}
+	})
+
+	b.Run("CacheDB_WithoutRowID_BatchedLookup_10k", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			for i := 0; i < len(paths); i += 1000 {
+				end := min(i+1000, len(paths))
+				m, err := cacheDB.GetMetadataBatch(b.Context(), paths[i:end])
+				if err != nil || len(m) != end-i {
+					b.Fatalf("GetMetadataBatch len=%d err=%v", len(m), err)
+				}
+			}
+		}
+	})
 }

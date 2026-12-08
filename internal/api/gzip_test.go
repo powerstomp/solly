@@ -169,3 +169,105 @@ func TestNewHandlerCORSAndGzipVary(t *testing.T) {
 		t.Fatalf("unmarshal gunzipped openapi.json: %v", err)
 	}
 }
+
+func TestGzipMiddlewareEdgeCases(t *testing.T) {
+	largeBody := strings.Repeat(`{"ok":true},`, 80)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/strong-etag", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `"v1-strong"`)
+		_, _ = io.WriteString(w, largeBody)
+	})
+	mux.HandleFunc("/weak-etag", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `W/"v1-weak"`)
+		_, _ = io.WriteString(w, largeBody)
+	})
+	mux.HandleFunc("/small-strong-etag", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `"small-strong"`)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	mux.HandleFunc("/small-sniff", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "<html><body>hi</body></html>")
+	})
+	mux.HandleFunc("/suppressed-ct", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header()["Content-Type"] = nil
+		_, _ = io.WriteString(w, "<html><body>"+strings.Repeat("x", 600)+"</body></html>")
+	})
+
+	h := gzipMiddleware(mux)
+
+	t.Run("weakens strong ETag on gzip and preserves weak or uncompressed ETag", func(t *testing.T) {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/strong-etag", nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
+			t.Fatalf("Content-Encoding = %q, want gzip", got)
+		}
+		if got := rec.Header().Get("ETag"); got != `W/"v1-strong"` {
+			t.Fatalf("ETag = %q, want W/\"v1-strong\"", got)
+		}
+
+		reqWeak := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/weak-etag", nil)
+		reqWeak.Header.Set("Accept-Encoding", "gzip")
+		recWeak := httptest.NewRecorder()
+		h.ServeHTTP(recWeak, reqWeak)
+		if got := recWeak.Header().Get("ETag"); got != `W/"v1-weak"` {
+			t.Fatalf("weak ETag = %q, want W/\"v1-weak\"", got)
+		}
+
+		reqSmall := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/small-strong-etag", nil)
+		reqSmall.Header.Set("Accept-Encoding", "gzip")
+		recSmall := httptest.NewRecorder()
+		h.ServeHTTP(recSmall, reqSmall)
+		if got := recSmall.Header().Get("Content-Encoding"); got != "" {
+			t.Fatalf("small Content-Encoding = %q, want empty", got)
+		}
+		if got := recSmall.Header().Get("ETag"); got != `"small-strong"` {
+			t.Fatalf("small ETag = %q, want \"small-strong\"", got)
+		}
+	})
+
+	t.Run("sniffs small uncompressed body unless Content-Type suppressed", func(t *testing.T) {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/small-sniff", nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if got := rec.Header().Get("Content-Type"); !strings.HasPrefix(got, "text/html") {
+			t.Fatalf("Content-Type = %q, want text/html*", got)
+		}
+
+		reqSup := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/suppressed-ct", nil)
+		reqSup.Header.Set("Accept-Encoding", "gzip")
+		recSup := httptest.NewRecorder()
+		h.ServeHTTP(recSup, reqSup)
+		if got := recSup.Header().Get("Content-Encoding"); got != "" {
+			t.Fatalf("suppressed Content-Encoding = %q, want empty", got)
+		}
+		if _, hasCT := recSup.Header()["Content-Type"]; hasCT && recSup.Header().Get("Content-Type") != "" {
+			t.Fatalf("expected Content-Type to stay suppressed, got %v", recSup.Header()["Content-Type"])
+		}
+	})
+
+	t.Run("accepts x-gzip and rejects invalid q-values", func(t *testing.T) {
+		reqX := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/strong-etag", nil)
+		reqX.Header.Set("Accept-Encoding", "x-gzip")
+		recX := httptest.NewRecorder()
+		h.ServeHTTP(recX, reqX)
+		if got := recX.Header().Get("Content-Encoding"); got != "gzip" {
+			t.Fatalf("x-gzip Content-Encoding = %q, want gzip", got)
+		}
+
+		for _, enc := range []string{"gzip;q=invalid", "gzip;q=1.5", "gzip;q=-0.1", "gzip;q=NaN"} {
+			reqBad := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/strong-etag", nil)
+			reqBad.Header.Set("Accept-Encoding", enc)
+			recBad := httptest.NewRecorder()
+			h.ServeHTTP(recBad, reqBad)
+			if got := recBad.Header().Get("Content-Encoding"); got != "" {
+				t.Fatalf("%q Content-Encoding = %q, want empty", enc, got)
+			}
+		}
+	})
+}

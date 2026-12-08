@@ -28,10 +28,12 @@ import (
 )
 
 const (
-	searchReplyWorkers      = 8
-	searchReplyQueueSize    = 512
-	searchReplyTimeout      = 10 * time.Second
-	maxUserInfoPictureBytes = 8 << 20
+	searchReplyWorkers       = 8
+	searchReplyQueueSize     = 512
+	searchReplyTimeout       = 10 * time.Second
+	maxUserInfoPictureBytes  = 8 << 20
+	wishlistSessionPrefix    = "wishlist-"
+	maxPersistedWishlistHits = 2500
 )
 
 type searchReplyTask struct {
@@ -74,6 +76,7 @@ type Daemon struct {
 	cfg   config.Config
 
 	db          *store.DB
+	cacheDB     *store.DB
 	broker      *events.Broker
 	sharesStore *shares.Store
 	scanner     *shares.Scanner
@@ -108,17 +111,19 @@ type Daemon struct {
 	folderTokenWaiters map[folderTokenKey][]chan *slsk.FolderContentsResponse
 	folderTokenSeq     atomic.Uint32
 
-	shuttingDown   atomic.Bool
-	searchReplyCh  chan searchReplyTask
-	autoBuddyMu    sync.Mutex
-	wishlistMu     sync.Mutex
-	wishlistCancel context.CancelFunc
-	wishlistLastID string
-	bgMu           sync.Mutex
-	bgCtx          context.Context
-	bgCancel       context.CancelFunc
-	bgClosed       bool
-	bgWG           sync.WaitGroup
+	shuttingDown         atomic.Bool
+	searchReplyCh        chan searchReplyTask
+	autoBuddyMu          sync.Mutex
+	wishlistMu           sync.Mutex
+	wishlistCancel       context.CancelFunc
+	wishlistLastID       string
+	wishlistPersistMu    sync.Mutex
+	wishlistPersistedRev map[string]uint64
+	bgMu                 sync.Mutex
+	bgCtx                context.Context
+	bgCancel             context.CancelFunc
+	bgClosed             bool
+	bgWG                 sync.WaitGroup
 }
 
 func New(ctx context.Context, logger *slog.Logger, cfgPath string, cfg config.Config) (*Daemon, error) {
@@ -141,10 +146,18 @@ func New(ctx context.Context, logger *slog.Logger, cfgPath string, cfg config.Co
 		return nil, fmt.Errorf("open store: %w", err)
 	}
 
+	cachePath := filepath.Join(cfg.DataDir, "cache.db")
+	cacheDB, err := store.OpenCache(ctx, cachePath)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open metadata cache store: %w", err)
+	}
+
 	broker := events.NewBroker()
 	policy := newPeerPolicyCache()
 	peers, err := db.ListPeers(ctx)
 	if err != nil {
+		_ = cacheDB.Close()
 		_ = db.Close()
 		broker.Close()
 		return nil, fmt.Errorf("load peers: %w", err)
@@ -152,7 +165,7 @@ func New(ctx context.Context, logger *slog.Logger, cfgPath string, cfg config.Co
 	policy.LoadFromRecords(peers)
 
 	sharesStore := shares.NewStore()
-	scanner := shares.NewScanner(metaCacheAdapter{db: db}, metaParserAdapter{})
+	scanner := shares.NewScanner(metaCacheAdapter{db: cacheDB}, metaParserAdapter{})
 	browseMgr := browse.NewManagerWithConfig(browse.ManagerConfig{
 		MaxTrees: 8,
 		MaxBytes: 256 << 20,
@@ -160,27 +173,35 @@ func New(ctx context.Context, logger *slog.Logger, cfgPath string, cfg config.Co
 	})
 
 	d := &Daemon{
-		log:                logger,
-		cfgPath:            cfgPath,
-		cfg:                cfg.Clone(),
-		db:                 db,
-		broker:             broker,
-		sharesStore:        sharesStore,
-		scanner:            scanner,
-		browseMgr:          browseMgr,
-		policy:             policy,
-		joinedRooms:        make(map[string]struct{}),
-		userStats:          make(map[string]slsk.UserStats),
-		userInfo:           make(map[string]*slsk.UserInfoResponse),
-		userInfoWaiters:    make(map[string][]chan *slsk.UserInfoResponse),
-		browseWaiters:      make(map[string][]*browseWaiter),
-		folderWaiters:      make(map[string][]chan *slsk.FolderContentsResponse),
-		folderTokenWaiters: make(map[folderTokenKey][]chan *slsk.FolderContentsResponse),
-		searchReplyCh:      make(chan searchReplyTask, searchReplyQueueSize),
+		log:                  logger,
+		cfgPath:              cfgPath,
+		cfg:                  cfg.Clone(),
+		db:                   db,
+		cacheDB:              cacheDB,
+		broker:               broker,
+		sharesStore:          sharesStore,
+		scanner:              scanner,
+		browseMgr:            browseMgr,
+		policy:               policy,
+		joinedRooms:          make(map[string]struct{}),
+		userStats:            make(map[string]slsk.UserStats),
+		userInfo:             make(map[string]*slsk.UserInfoResponse),
+		userInfoWaiters:      make(map[string][]chan *slsk.UserInfoResponse),
+		browseWaiters:        make(map[string][]*browseWaiter),
+		folderWaiters:        make(map[string][]chan *slsk.FolderContentsResponse),
+		folderTokenWaiters:   make(map[folderTokenKey][]chan *slsk.FolderContentsResponse),
+		searchReplyCh:        make(chan searchReplyTask, searchReplyQueueSize),
+		wishlistPersistedRev: make(map[string]uint64),
 	}
 	d.searchMgr = search.NewManagerWithOptions(search.ManagerOptions{
 		Publisher: searchEventAdapter{d: d},
 	})
+	if err := d.restoreWishlists(ctx); err != nil {
+		_ = cacheDB.Close()
+		_ = db.Close()
+		broker.Close()
+		return nil, fmt.Errorf("restore wishlists: %w", err)
+	}
 
 	tm := transfers.NewManager(
 		transfers.WithConfig(transfersConfigFromApp(cfg)),
@@ -198,6 +219,7 @@ func New(ctx context.Context, logger *slog.Logger, cfgPath string, cfg config.Co
 	// race network startup.
 	tm.SetOnline(ctx, false)
 	if err := tm.Restore(ctx); err != nil {
+		_ = cacheDB.Close()
 		_ = db.Close()
 		broker.Close()
 		return nil, fmt.Errorf("restore transfers: %w", err)
@@ -272,8 +294,17 @@ func (d *Daemon) Shutdown(ctx context.Context) error {
 		firstErr = err
 	}
 	d.bgWG.Wait()
+	d.persistDirtyWishlists(ctx)
 
-	// 4. Flush pending SQLite writes and close database.
+	// 4. Flush pending SQLite writes and close databases.
+	if d.cacheDB != nil {
+		if err := d.cacheDB.Flush(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if err := d.cacheDB.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	if err := d.db.Flush(ctx); err != nil && firstErr == nil {
 		firstErr = err
 	}
@@ -722,7 +753,7 @@ func (d *Daemon) runNextWishlistSearch(ctx context.Context) {
 		return
 	}
 
-	sess, prevToken, err := d.searchMgr.EnsureWishlistSession("wishlist-"+entry.ID, entry.Query)
+	sess, prevToken, err := d.searchMgr.EnsureWishlistSession(wishlistSessionPrefix+entry.ID, entry.Query)
 	if err != nil {
 		return
 	}
@@ -758,6 +789,146 @@ func pickNextAutoWishlist(entries []store.WishlistEntry, lastID string) (store.W
 		}
 	}
 	return store.WishlistEntry{}, false
+}
+
+func (d *Daemon) scheduleWishlistPersist(sessID string) {
+	d.spawnBackground(func(ctx context.Context) {
+		d.persistWishlistSession(ctx, sessID)
+	})
+}
+
+func (d *Daemon) persistDirtyWishlists(ctx context.Context) {
+	for _, sum := range d.searchMgr.List() {
+		if strings.HasPrefix(sum.ID, wishlistSessionPrefix) && sum.HitCount > 0 {
+			d.persistWishlistSession(ctx, sum.ID)
+		}
+	}
+}
+
+func (d *Daemon) persistWishlistSession(ctx context.Context, sessID string) {
+	wID, ok := strings.CutPrefix(sessID, wishlistSessionPrefix)
+	if !ok || wID == "" {
+		return
+	}
+	sess, found := d.searchMgr.Get(sessID)
+	if !found || sess.Mode != search.ModeWishlist {
+		return
+	}
+
+	resps, rev, lastHitAt := sess.ExportResponses(maxPersistedWishlistHits)
+	if len(resps) == 0 {
+		return
+	}
+
+	d.wishlistPersistMu.Lock()
+	if rev <= d.wishlistPersistedRev[wID] {
+		d.wishlistPersistMu.Unlock()
+		return
+	}
+	d.wishlistPersistMu.Unlock()
+
+	seenAt := lastHitAt
+	if seenAt.IsZero() {
+		seenAt = time.Now().UTC()
+	}
+	rows := make([]store.WishlistResultRecord, 0, len(resps)*4)
+	for _, pr := range resps {
+		for _, f := range pr.Files {
+			rows = append(rows, store.WishlistResultRecord{
+				WishlistID:    wID,
+				Username:      pr.Username,
+				Country:       pr.Country,
+				UploadSpeed:   pr.UploadSpeed,
+				QueueLen:      pr.QueueLen,
+				SlotAvailable: pr.SlotAvailable,
+				VirtPath:      f.VirtPath,
+				Size:          f.Size,
+				Duration:      f.Duration,
+				Bitrate:       f.Bitrate,
+				SampleRate:    f.SampleRate,
+				BitDepth:      f.BitDepth,
+				IsVBR:         f.IsVBR,
+				IsPrivate:     f.IsPrivate,
+				SeenAt:        seenAt,
+			})
+		}
+	}
+	if err := d.db.UpsertWishlistResults(ctx, wID, rows, maxPersistedWishlistHits); err != nil {
+		if ctx.Err() == nil {
+			d.log.Debug("persist wishlist results", "wishlist_id", wID, "err", err)
+		}
+		return
+	}
+
+	d.wishlistPersistMu.Lock()
+	if rev > d.wishlistPersistedRev[wID] {
+		d.wishlistPersistedRev[wID] = rev
+	}
+	d.wishlistPersistMu.Unlock()
+}
+
+func (d *Daemon) clearWishlistPersistedResults(ctx context.Context, wishlistID string) {
+	d.wishlistPersistMu.Lock()
+	delete(d.wishlistPersistedRev, wishlistID)
+	d.wishlistPersistMu.Unlock()
+	if err := d.db.DeleteWishlistResults(ctx, wishlistID); err != nil && ctx.Err() == nil {
+		d.log.Warn("clear wishlist persisted results", "wishlist_id", wishlistID, "err", err)
+	}
+}
+
+func (d *Daemon) restoreWishlists(ctx context.Context) error {
+	entries, err := d.db.ListWishlists(ctx)
+	if err != nil {
+		return err
+	}
+	for _, w := range entries {
+		rows, err := d.db.ListWishlistResults(ctx, w.ID)
+		if err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			continue
+		}
+		sess, _, err := d.searchMgr.EnsureWishlistSession(wishlistSessionPrefix+w.ID, w.Query)
+		if err != nil {
+			continue
+		}
+		var (
+			resps     []search.PeerResponse
+			byPeer    = make(map[string]int)
+			lastHitAt time.Time
+		)
+		for _, r := range rows {
+			idx, ok := byPeer[r.Username]
+			if !ok {
+				idx = len(resps)
+				byPeer[r.Username] = idx
+				resps = append(resps, search.PeerResponse{
+					Username:      r.Username,
+					Country:       r.Country,
+					UploadSpeed:   r.UploadSpeed,
+					QueueLen:      r.QueueLen,
+					SlotAvailable: r.SlotAvailable,
+				})
+			}
+			resps[idx].Files = append(resps[idx].Files, search.ResponseFile{
+				VirtPath:   r.VirtPath,
+				Size:       r.Size,
+				Duration:   r.Duration,
+				Bitrate:    r.Bitrate,
+				SampleRate: r.SampleRate,
+				BitDepth:   r.BitDepth,
+				IsVBR:      r.IsVBR,
+				IsPrivate:  r.IsPrivate,
+			})
+			if r.SeenAt.After(lastHitAt) {
+				lastHitAt = r.SeenAt
+			}
+		}
+		sess.Restore(resps, lastHitAt)
+		d.wishlistPersistedRev[w.ID] = sess.Summary().Revision
+	}
+	return nil
 }
 
 func (d *Daemon) beginShareScan(ctx context.Context) error {

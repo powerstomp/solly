@@ -15,6 +15,9 @@ import (
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
 
+//go:embed cache_migrations/*.sql
+var cacheMigrationsFS embed.FS
+
 type sqlMigration struct {
 	version int
 	name    string
@@ -23,6 +26,10 @@ type sqlMigration struct {
 
 func applyMigrations(ctx context.Context, writer *sql.DB) error {
 	return applyMigrationsFromFS(ctx, writer, migrationsFS, "migrations")
+}
+
+func applyCacheMigrations(ctx context.Context, writer *sql.DB) error {
+	return applyMigrationsFromFS(ctx, writer, cacheMigrationsFS, "cache_migrations")
 }
 
 func applyMigrationsFromFS(ctx context.Context, writer *sql.DB, fsys fs.FS, dir string) error {

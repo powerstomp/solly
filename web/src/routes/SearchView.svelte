@@ -798,7 +798,7 @@
       >
         <DataTable
           rows={flatRows}
-          rowKey={(h) => `${h.username}:${h.virt_path}`}
+          rowKey={(h, i) => `${h.username}:${h.virt_path}:${i}`}
           {columns}
           {sortBy}
           {sortDir}

@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,7 +20,7 @@ import (
 	"github.com/powerstomp/solly/internal/transfers"
 )
 
-// metaCacheAdapter bridges store.DB to shares.MetadataCache + shares.MetadataBulkLoader.
+// metaCacheAdapter bridges store.DB to shares.MetadataCache, shares.MetadataBatchLookup, and shares.MetadataPruner.
 type metaCacheAdapter struct {
 	db *store.DB
 }
@@ -30,6 +31,18 @@ func (a metaCacheAdapter) GetMetadata(ctx context.Context, realPath string) (sha
 		return shares.CachedMetadata{}, ok, err
 	}
 	return toCachedMeta(rec), true, nil
+}
+
+func (a metaCacheAdapter) GetMetadataBatch(ctx context.Context, realPaths []string) (map[string]shares.CachedMetadata, error) {
+	recs, err := a.db.GetMetadataBatch(ctx, realPaths)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]shares.CachedMetadata, len(recs))
+	for p, rec := range recs {
+		out[p] = toCachedMeta(rec)
+	}
+	return out, nil
 }
 
 func (a metaCacheAdapter) PutMetadataBatch(ctx context.Context, items []shares.CachedMetadata) error {
@@ -49,15 +62,12 @@ func (a metaCacheAdapter) PutMetadataBatch(ctx context.Context, items []shares.C
 	return a.db.UpsertMetadataBatch(ctx, recs)
 }
 
-func (a metaCacheAdapter) LoadAllMetadata(ctx context.Context) (map[string]shares.CachedMetadata, error) {
-	out := make(map[string]shares.CachedMetadata)
-	if err := a.db.ForEachMetadata(ctx, func(rec store.MetadataRecord) error {
-		out[rec.RealPath] = toCachedMeta(rec)
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	return out, nil
+func (a metaCacheAdapter) ForEachCachedPath(ctx context.Context, fn func(realPath string) error) error {
+	return a.db.ForEachMetadataPath(ctx, fn)
+}
+
+func (a metaCacheAdapter) DeleteMetadataBatch(ctx context.Context, realPaths []string) error {
+	return a.db.DeleteMetadataBatch(ctx, realPaths)
 }
 
 func toCachedMeta(rec store.MetadataRecord) shares.CachedMetadata {
@@ -513,6 +523,9 @@ func (a searchEventAdapter) Publish(typ events.Type, payload any) {
 				Revision:  ev.Revision,
 				Idle:      ev.Idle,
 			})
+			if ev.Idle && ev.HitCount > 0 && strings.HasPrefix(ev.SessionID, wishlistSessionPrefix) {
+				a.d.scheduleWishlistPersist(ev.SessionID)
+			}
 			return
 		}
 	}

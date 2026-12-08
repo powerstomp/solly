@@ -58,6 +58,58 @@ func (c *bulkMemCache) LoadAllMetadata(_ context.Context) (map[string]shares.Cac
 	return out, nil
 }
 
+type batchPruneMemCache struct {
+	*memCache
+	loadAllCalls int
+	batchCalls   int
+	deleted      int
+}
+
+func (c *batchPruneMemCache) LoadAllMetadata(ctx context.Context) (map[string]shares.CachedMetadata, error) {
+	c.mu.Lock()
+	c.loadAllCalls++
+	c.mu.Unlock()
+	return (&bulkMemCache{memCache: c.memCache}).LoadAllMetadata(ctx)
+}
+
+func (c *batchPruneMemCache) GetMetadataBatch(_ context.Context, realPaths []string) (map[string]shares.CachedMetadata, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.batchCalls++
+	out := make(map[string]shares.CachedMetadata, len(realPaths))
+	for _, p := range realPaths {
+		if item, ok := c.items[p]; ok {
+			out[p] = item
+		}
+	}
+	return out, nil
+}
+
+func (c *batchPruneMemCache) ForEachCachedPath(_ context.Context, fn func(realPath string) error) error {
+	c.mu.Lock()
+	paths := make([]string, 0, len(c.items))
+	for p := range c.items {
+		paths = append(paths, p)
+	}
+	c.mu.Unlock()
+	for _, p := range paths {
+		if err := fn(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *batchPruneMemCache) DeleteMetadataBatch(_ context.Context, realPaths []string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.deleted += len(realPaths)
+	for _, p := range realPaths {
+		delete(c.items, p)
+	}
+	return nil
+}
+
 type mockParser struct {
 	mu    sync.Mutex
 	calls map[string]int
@@ -562,5 +614,66 @@ func TestUnicodeAndExcludedFolderHelpers(t *testing.T) {
 	}
 	if !cat.FileTailContainsAnyPhraseFold(cleanID, len(`clean\03`), []string{`clean\03`}, &scratch) {
 		t.Fatal("expected straddling dir\\file tail match")
+	}
+}
+
+func TestBatchLookupAndStalePruning(t *testing.T) {
+	tmp := t.TempDir()
+	pubDir := filepath.Join(tmp, "music")
+	f1 := filepath.Join(pubDir, "Artist", "01.flac")
+	f2 := filepath.Join(pubDir, "Artist", "02.flac")
+	writeTestFile(t, f1, []byte("audio-1"))
+	writeTestFile(t, f2, []byte("audio-2"))
+
+	parser := newMockParser()
+	parser.meta[f1] = shares.AudioMeta{Bitrate: 900, BitDepth: 16, SampleRate: 44100, Flags: shares.FlagLossless}
+	parser.meta[f2] = shares.AudioMeta{Bitrate: 950, BitDepth: 16, SampleRate: 44100, Flags: shares.FlagLossless}
+
+	cache := &batchPruneMemCache{memCache: newMemCache(false)}
+	scanner := shares.NewScanner(cache, parser)
+	opts := shares.ScanOptions{
+		Roots:   []shares.ShareRoot{{VirtualName: "Music", RealPath: pubDir, Tier: shares.PermPublic}},
+		Filters: []string{},
+	}
+
+	if _, err := scanner.Scan(context.Background(), opts); err != nil {
+		t.Fatalf("first scan: %v", err)
+	}
+	if cache.loadAllCalls != 0 || cache.batchCalls == 0 {
+		t.Fatalf("expected MetadataBatchLookup instead of LoadAllMetadata: loadAll=%d batch=%d", cache.loadAllCalls, cache.batchCalls)
+	}
+	if parser.totalCalls() != 2 {
+		t.Fatalf("parser calls after first scan = %d, want 2", parser.totalCalls())
+	}
+
+	// Remove f2 and verify rescan hits cache for f1 and prunes f2 without invoking parser.
+	if err := os.Remove(f2); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := scanner.Scan(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("second scan: %v", err)
+	}
+	if cat.NumFiles() != 1 || parser.totalCalls() != 2 {
+		t.Fatalf("NumFiles=%d parserCalls=%d, want 1/2", cat.NumFiles(), parser.totalCalls())
+	}
+	if cache.deleted != 1 {
+		t.Fatalf("pruned stale entries = %d, want 1", cache.deleted)
+	}
+
+	// If an enabled root is missing/unmounted, pruning must be skipped to preserve its cache.
+	optsMissingRoot := shares.ScanOptions{
+		Roots: []shares.ShareRoot{
+			{VirtualName: "Music", RealPath: pubDir, Tier: shares.PermPublic},
+			{VirtualName: "Offline", RealPath: filepath.Join(tmp, "unmounted"), Tier: shares.PermPublic},
+		},
+		Filters: []string{},
+	}
+	cache.items["/unmounted/keep.flac"] = shares.CachedMetadata{RealPath: "/unmounted/keep.flac", MtimeNs: 1, Size: 100}
+	if _, err := scanner.Scan(context.Background(), optsMissingRoot); err != nil {
+		t.Fatalf("missing-root scan: %v", err)
+	}
+	if _, ok := cache.items["/unmounted/keep.flac"]; !ok {
+		t.Fatal("expected cache entry under unmounted root not to be pruned")
 	}
 }

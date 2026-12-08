@@ -255,7 +255,7 @@
                   {#if !folderCollapsed}
                     <table class="nested-table">
                       <tbody>
-                        {#each fg.files ?? [] as hit (hit.virt_path)}
+                        {#each fg.files ?? [] as hit, idx (`${hit.virt_path}\0${idx}`)}
                           <tr ondblclick={() => onDownloadHit(hit)}>
                             <td class="col-file" title={hit.virt_path}>
                               <span class="search-file-cell">

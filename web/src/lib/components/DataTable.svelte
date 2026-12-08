@@ -16,7 +16,7 @@
 
   interface Props {
     rows: T[];
-    rowKey: (row: T) => string;
+    rowKey: (row: T, index: number) => string;
     columns: Array<TableColumn<T>>;
     sortBy?: string;
     sortDir?: 'asc' | 'desc';
@@ -92,7 +92,7 @@
             </td>
           </tr>
         {:else}
-          {#each rows as row (rowKey(row))}
+          {#each rows as row, index (rowKey(row, index))}
             <tr ondblclick={() => onRowDoubleClick?.(row)}>
               {#each columns as col (col.key)}
                 <td class:align-right={col.align === 'right'}>

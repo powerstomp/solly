@@ -719,3 +719,87 @@ func BenchmarkOutboundSession_50kRankBuddy(b *testing.B) {
 		}
 	})
 }
+
+func TestSessionDeduplicatesHitsAndUpdatesInPlace(t *testing.T) {
+	mgr := search.NewManager()
+	sess, prev, err := mgr.EnsureWishlistSession("wishlist-w1", "overtkill genestealer")
+	if err != nil || prev != 0 {
+		t.Fatalf("EnsureWishlistSession err=%v prev=%d", err, prev)
+	}
+
+	firstAdded := sess.AddResponse(search.PeerResponse{
+		Username:      "delightful",
+		Country:       "NL",
+		UploadSpeed:   1_000_000,
+		QueueLen:      5,
+		SlotAvailable: false,
+		Files: []search.ResponseFile{
+			{VirtPath: `Music\DEL 04\A2.mp3`, Size: 7_000_000, Bitrate: 320, Duration: 253, IsPrivate: true},
+			{VirtPath: `Music\DEL 04 alt\A2.mp3`, Size: 7_000_000, Bitrate: 320, Duration: 253},
+		},
+	})
+	if firstAdded != 2 || sess.HitCount() != 2 {
+		t.Fatalf("firstAdded=%d HitCount=%d, want 2/2", firstAdded, sess.HitCount())
+	}
+	revAfterFirst := sess.Summary().Revision
+
+	// Exact repeat on a subsequent wishlist tick: no new hits and no spurious revision bump.
+	dupAdded := sess.AddResponse(search.PeerResponse{
+		Username:      "delightful",
+		Country:       "NL",
+		UploadSpeed:   1_000_000,
+		QueueLen:      5,
+		SlotAvailable: false,
+		Files: []search.ResponseFile{
+			{VirtPath: `Music\DEL 04\A2.mp3`, Size: 7_000_000, Bitrate: 320, Duration: 253, IsPrivate: true},
+		},
+	})
+	if dupAdded != 0 || sess.HitCount() != 2 {
+		t.Fatalf("dupAdded=%d HitCount=%d, want 0/2", dupAdded, sess.HitCount())
+	}
+	if gotRev := sess.Summary().Revision; gotRev != revAfterFirst {
+		t.Fatalf("Revision bumped on identical duplicate: got %d want %d", gotRev, revAfterFirst)
+	}
+
+	// Same path from a different peer stays distinct; updated peer/file state mutates existing hit in place.
+	secondPeerAdded := sess.AddResponse(search.PeerResponse{
+		Username:      "judge_dance",
+		UploadSpeed:   2_000_000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Music\DEL 04\A2.mp3`, Size: 7_000_000, Bitrate: 320},
+		},
+	})
+	if secondPeerAdded != 1 || sess.HitCount() != 3 {
+		t.Fatalf("secondPeerAdded=%d HitCount=%d, want 1/3", secondPeerAdded, sess.HitCount())
+	}
+
+	updateAdded := sess.AddResponse(search.PeerResponse{
+		Username:      "delightful",
+		UploadSpeed:   1_500_000,
+		QueueLen:      0,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Music\DEL 04\A2.mp3`, Size: 7_000_001, Bitrate: 320, Duration: 253, IsPrivate: false},
+		},
+	})
+	if updateAdded != 0 || sess.HitCount() != 3 {
+		t.Fatalf("updateAdded=%d HitCount=%d, want 0/3", updateAdded, sess.HitCount())
+	}
+
+	grouped := sess.QueryGroupedResults(search.QueryParams{Sort: search.SortUser, Limit: 10})
+	if grouped.TotalHits != 3 || grouped.TotalUsers != 2 || grouped.TotalFolders != 3 {
+		t.Fatalf("grouped totals mismatch: %+v", grouped)
+	}
+	delightful := grouped.Users[0]
+	if delightful.Username != "delightful" || !delightful.SlotAvailable || delightful.UploadSpeed != 1_500_000 {
+		t.Fatalf("expected updated peer state on delightful, got %+v", delightful)
+	}
+	for _, fg := range delightful.Folders {
+		if fg.Dir == `Music\DEL 04` {
+			if len(fg.Files) != 1 || fg.Files[0].Size != 7_000_001 || fg.Files[0].IsPrivate {
+				t.Fatalf("expected updated non-duplicate file in DEL 04, got %+v", fg.Files)
+			}
+		}
+	}
+}
