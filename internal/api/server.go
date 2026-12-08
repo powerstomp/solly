@@ -67,7 +67,7 @@ func NewAPI(opts ...Option) (http.Handler, huma.API) {
 	}
 
 	mux := http.NewServeMux()
-	humaCfg := huma.DefaultConfig("solly", "0.3.0")
+	humaCfg := huma.DefaultConfig("solly", "0.3.1")
 	humaCfg.Info.Description = "Headless Soulseek daemon control plane and SSE stream"
 	if cfg.security.AuthToken != "" {
 		humaCfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
