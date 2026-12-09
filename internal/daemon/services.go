@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -264,15 +265,17 @@ func (s shareService) Summary(_ context.Context) api.SharesSummary {
 	s.d.sharesMu.Lock()
 	scanning := s.d.sharesScanning
 	lastScan := s.d.lastScanAt
+	lastDur := s.d.lastScanDurationMs
 	s.d.sharesMu.Unlock()
 
 	fileCount, totalSize := cat.Summary()
 	return api.SharesSummary{
-		Roots:      slices.Clone(cfg.Shares),
-		FileCount:  fileCount,
-		TotalSize:  totalSize,
-		Scanning:   scanning,
-		LastScanAt: lastScan,
+		Roots:              slices.Clone(cfg.Shares),
+		FileCount:          fileCount,
+		TotalSize:          totalSize,
+		Scanning:           scanning,
+		LastScanAt:         lastScan,
+		LastScanDurationMs: lastDur,
 	}
 }
 
@@ -316,26 +319,38 @@ func parseSearchMode(s string) search.Mode {
 	}
 }
 
-func toSearchSessionDTO(sum search.SessionSummary) api.SearchSessionDTO {
+func toSearchSessionDTO(sum search.SessionSummary, prefMatches int) api.SearchSessionDTO {
 	return api.SearchSessionDTO{
-		ID:        sum.ID,
-		Token:     sum.Token,
-		Query:     sum.Query,
-		Mode:      searchModeName(sum.Mode),
-		Idle:      sum.Idle,
-		Revision:  sum.Revision,
-		HitCount:  sum.HitCount,
-		PeerCount: sum.PeerCount,
-		CreatedAt: sum.CreatedAt,
-		LastHitAt: sum.LastHitAt,
+		ID:               sum.ID,
+		Token:            sum.Token,
+		Query:            sum.Query,
+		Mode:             searchModeName(sum.Mode),
+		Idle:             sum.Idle,
+		Revision:         sum.Revision,
+		HitCount:         sum.HitCount,
+		PeerCount:        sum.PeerCount,
+		PreferredMatches: prefMatches,
+		CreatedAt:        sum.CreatedAt,
+		LastHitAt:        sum.LastHitAt,
 	}
 }
 
+func (s searchService) sessionDTO(sess *search.Session, cfg config.Config) api.SearchSessionDTO {
+	sum := sess.Summary()
+	pref := sess.PreferredMatchCount(cfg.SearchRankSpec, cfg.SearchRankCutoff, s.d.policy.IsBuddy)
+	return toSearchSessionDTO(sum, pref)
+}
+
 func (s searchService) ListSearches(_ context.Context) []api.SearchSessionDTO {
+	cfg := s.d.snapshotConfig()
 	list := s.d.searchMgr.List()
 	out := make([]api.SearchSessionDTO, len(list))
 	for i, item := range list {
-		out[i] = toSearchSessionDTO(item)
+		pref := 0
+		if sess, ok := s.d.searchMgr.Get(item.ID); ok {
+			pref = sess.PreferredMatchCount(cfg.SearchRankSpec, cfg.SearchRankCutoff, s.d.policy.IsBuddy)
+		}
+		out[i] = toSearchSessionDTO(item, pref)
 	}
 	return out
 }
@@ -345,7 +360,7 @@ func (s searchService) GetSearch(_ context.Context, id string) (api.SearchSessio
 	if !ok {
 		return api.SearchSessionDTO{}, api.ErrNotFound
 	}
-	return toSearchSessionDTO(sess.Summary()), nil
+	return s.sessionDTO(sess, s.d.snapshotConfig()), nil
 }
 
 func (s searchService) StartSearch(ctx context.Context, req api.StartSearchRequest) (api.SearchSessionDTO, error) {
@@ -377,7 +392,7 @@ func (s searchService) StartSearch(ctx context.Context, req api.StartSearchReque
 		s.d.log.Debug("outbound search created while offline", "id", sess.ID, "mode", mode, "query", sess.Query)
 	}
 
-	return toSearchSessionDTO(sess.Summary()), nil
+	return s.sessionDTO(sess, s.d.snapshotConfig()), nil
 }
 
 func (s searchService) StopSearch(ctx context.Context, id string) error {
@@ -396,6 +411,7 @@ func (s searchService) StopSearch(ctx context.Context, id string) error {
 }
 
 func (s searchService) toSearchQueryParams(q api.SearchResultsQuery) search.QueryParams {
+	cfg := s.d.snapshotConfig()
 	var exts []string
 	if q.Ext != "" {
 		exts = strings.Split(q.Ext, ",")
@@ -408,6 +424,14 @@ func (s searchService) toSearchQueryParams(q api.SearchResultsQuery) search.Quer
 	if q.Sort == "username" {
 		sortField = search.SortUser
 	}
+	rankSpec := q.Rank
+	if strings.TrimSpace(rankSpec) == "" {
+		rankSpec = cfg.SearchRankSpec
+	}
+	rankCutoff := q.RankCutoff
+	if rankCutoff <= 0 && strings.TrimSpace(q.Rank) == "" {
+		rankCutoff = cfg.SearchRankCutoff
+	}
 	return search.QueryParams{
 		Offset:      q.Offset,
 		Limit:       q.Limit,
@@ -416,7 +440,8 @@ func (s searchService) toSearchQueryParams(q api.SearchResultsQuery) search.Quer
 		Include:     q.Query,
 		Exts:        exts,
 		RequireExts: requireExts,
-		Rank:        q.Rank,
+		Rank:        rankSpec,
+		RankCutoff:  rankCutoff,
 		MinBitrate:  q.MinBitrate,
 		MinSize:     q.MinSize,
 		MaxSize:     q.MaxSize,
@@ -448,6 +473,7 @@ func toSearchHitDTO(it search.ResultItem) api.SearchHitDTO {
 		BitDepth:      it.BitDepth,
 		IsVBR:         it.IsVBR,
 		IsPrivate:     it.IsPrivate,
+		IsPreferred:   it.IsPreferred,
 	}
 }
 
@@ -497,6 +523,7 @@ func (s searchService) GroupedResults(_ context.Context, id string, q api.Search
 				IsPrivate:       fg.IsPrivate,
 				HasLog:          fg.HasLog,
 				HasMixedFormats: fg.HasMixedFormats,
+				IsPreferred:     fg.IsPreferred,
 				Files:           files,
 			}
 		}
@@ -515,6 +542,7 @@ func (s searchService) GroupedResults(_ context.Context, id string, q api.Search
 			SampleRate:    ug.SampleRate,
 			BitDepth:      ug.BitDepth,
 			IsVBR:         ug.IsVBR,
+			IsPreferred:   ug.IsPreferred,
 			Folders:       folders,
 		}
 	}
@@ -530,28 +558,63 @@ func (s searchService) GroupedResults(_ context.Context, id string, q api.Search
 	}, nil
 }
 
+func (s searchService) wishlistDTO(r store.WishlistEntry, cfg config.Config) api.WishlistDTO {
+	dto := api.WishlistDTO{
+		ID:         r.ID,
+		Query:      r.Query,
+		AutoSearch: r.AutoSearch,
+		FilterJSON: r.FilterJSON,
+		CreatedAt:  r.CreatedAt,
+	}
+	sessID := wishlistSessionPrefix + r.ID
+	if sess, ok := s.d.searchMgr.Get(sessID); ok {
+		sum := sess.Summary()
+		dto.SessionID = sum.ID
+		dto.HitCount = sum.HitCount
+		dto.PeerCount = sum.PeerCount
+		dto.PreferredMatches = sess.PreferredMatchCount(cfg.SearchRankSpec, cfg.SearchRankCutoff, s.d.policy.IsBuddy)
+		dto.Revision = sum.Revision
+		if !sum.LastHitAt.IsZero() {
+			t := sum.LastHitAt
+			dto.LastHitAt = &t
+		}
+	}
+	return dto
+}
+
 func (s searchService) ListWishlists(ctx context.Context) ([]api.WishlistDTO, error) {
 	rows, err := s.d.db.ListWishlists(ctx)
 	if err != nil {
 		return nil, err
 	}
+	cfg := s.d.snapshotConfig()
 	out := make([]api.WishlistDTO, len(rows))
 	for i, r := range rows {
-		out[i] = api.WishlistDTO{
-			ID:         r.ID,
-			Query:      r.Query,
-			AutoSearch: r.AutoSearch,
-			FilterJSON: r.FilterJSON,
-			CreatedAt:  r.CreatedAt,
-		}
+		out[i] = s.wishlistDTO(r, cfg)
 	}
 	return out, nil
 }
 
+func (s searchService) WishlistSchedule(_ context.Context) (int, *time.Time) {
+	return s.d.wishlist.ScheduleInfo()
+}
+
 func (s searchService) UpsertWishlist(ctx context.Context, req api.CreateWishlistRequest) (api.WishlistDTO, error) {
+	trimmedQuery := strings.TrimSpace(req.Query)
+	if trimmedQuery == "" {
+		return api.WishlistDTO{}, fmt.Errorf("%w: query must not be empty", api.ErrInvalidInput)
+	}
 	id := strings.TrimSpace(req.ID)
+	createdAt := time.Now().UTC()
 	if id == "" {
-		id = uuid.NewString()
+		if existing, found, err := s.d.db.GetWishlistByQuery(ctx, trimmedQuery); err != nil {
+			return api.WishlistDTO{}, err
+		} else if found {
+			id = existing.ID
+			createdAt = existing.CreatedAt
+		} else {
+			id = uuid.NewString()
+		}
 	}
 	auto := true
 	if req.AutoSearch != nil {
@@ -563,10 +626,10 @@ func (s searchService) UpsertWishlist(ctx context.Context, req api.CreateWishlis
 	}
 	entry := store.WishlistEntry{
 		ID:         id,
-		Query:      strings.TrimSpace(req.Query),
+		Query:      trimmedQuery,
 		AutoSearch: auto,
 		FilterJSON: filterJSON,
-		CreatedAt:  time.Now().UTC(),
+		CreatedAt:  createdAt,
 	}
 	if err := s.d.db.UpsertWishlist(ctx, entry); err != nil {
 		return api.WishlistDTO{}, err
@@ -581,13 +644,7 @@ func (s searchService) UpsertWishlist(ctx context.Context, req api.CreateWishlis
 			s.d.wishlist.ClearPersistedResults(ctx, entry.ID)
 		}
 	}
-	dto := api.WishlistDTO{
-		ID:         entry.ID,
-		Query:      entry.Query,
-		AutoSearch: entry.AutoSearch,
-		FilterJSON: entry.FilterJSON,
-		CreatedAt:  entry.CreatedAt,
-	}
+	dto := s.wishlistDTO(entry, s.d.snapshotConfig())
 	s.d.broker.Publish(events.TypeWishlistUpdated, dto)
 	return dto, nil
 }
@@ -608,7 +665,23 @@ func (s searchService) DeleteWishlist(ctx context.Context, id string) error {
 		s.d.searchMgr.Remove(sessID)
 	}
 	s.d.wishlist.ForgetPersistedRev(id)
+	s.d.broker.Publish(events.TypeWishlistUpdated, api.WishlistDTO{ID: id, Deleted: true})
 	return nil
+}
+
+func (s searchService) OpenWishlistSearch(ctx context.Context, id string) (api.SearchSessionDTO, error) {
+	entry, found, err := s.d.db.GetWishlist(ctx, id)
+	if err != nil {
+		return api.SearchSessionDTO{}, err
+	}
+	if !found {
+		return api.SearchSessionDTO{}, api.ErrNotFound
+	}
+	sess, err := s.d.wishlist.OpenSession(ctx, entry)
+	if err != nil {
+		return api.SearchSessionDTO{}, err
+	}
+	return s.sessionDTO(sess, s.d.snapshotConfig()), nil
 }
 
 func (s searchService) ListHistory(ctx context.Context, limit int) ([]api.SearchHistoryDTO, error) {
@@ -1407,4 +1480,55 @@ func (s peerService) enrichPeer(rec store.PeerRecord) api.PeerDTO {
 		dto.HasPicture = len(info.Picture) > 0
 	}
 	return dto
+}
+
+type diagnosticsService struct {
+	d *Daemon
+}
+
+func (s diagnosticsService) Runtime(_ context.Context) api.RuntimeDiagnosticsDTO {
+	var netStats slsk.Stats
+	if nm := s.d.currentNet(); nm != nil {
+		netStats = nm.Stats()
+	}
+	cached := s.d.browseMgr.ListCached()
+	var cacheBytes int64
+	for _, c := range cached {
+		cacheBytes += c.ApproxBytes
+	}
+	s.d.sharesMu.Lock()
+	lastScanDur := s.d.lastScanDurationMs
+	s.d.sharesMu.Unlock()
+
+	ivSec, nextRun := s.d.wishlist.ScheduleInfo()
+
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+
+	nowSec := time.Now().Unix()
+	return api.RuntimeDiagnosticsDTO{
+		State:               netStats.State.String(),
+		ListenPort:          netStats.ListenPort,
+		ActivePeers:         netStats.ActivePeers,
+		HasDistribParent:    netStats.HasDistribParent,
+		IsServerParent:      netStats.IsServerParent,
+		DistribBranchLevel:  netStats.DistribBranchLevel,
+		DistribBranchRoot:   netStats.DistribBranchRoot,
+		DistribChildren:     netStats.DistribChildren,
+		InboundQueriesPerS:  s.d.inboundStats.ratePerSec(nowSec),
+		InboundQueriesTotal: s.d.inboundStats.queriesTotal.Load(),
+		InboundRepliesTotal: s.d.inboundStats.repliesTotal.Load(),
+		InboundDroppedTotal: s.d.inboundStats.droppedTotal.Load(),
+		InboundSkippedTotal: s.d.inboundStats.skippedTotal.Load(),
+		SearchEvalQueue:     len(s.d.searchEvalCh),
+		SearchSendQueue:     len(s.d.searchSendCh),
+		SearchSessions:      s.d.searchMgr.Count(),
+		BrowseCacheUsers:    len(cached),
+		BrowseCacheBytes:    cacheBytes,
+		WishlistIntervalSec: ivSec,
+		NextWishlistAt:      nextRun,
+		LastScanDurationMs:  lastScanDur,
+		Goroutines:          runtime.NumGoroutine(),
+		HeapAllocBytes:      mem.HeapAlloc,
+	}
 }

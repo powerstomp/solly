@@ -268,6 +268,24 @@ func (s *stubSearch) DeleteWishlist(_ context.Context, id string) error {
 	return nil
 }
 
+func (s *stubSearch) OpenWishlistSearch(_ context.Context, id string) (SearchSessionDTO, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w, ok := s.wishes[id]
+	if !ok {
+		return SearchSessionDTO{}, ErrNotFound
+	}
+	sess := SearchSessionDTO{
+		ID:        "wishlist-" + w.ID,
+		Token:     20,
+		Query:     w.Query,
+		Mode:      "wishlist",
+		CreatedAt: time.Now(),
+	}
+	s.searches[sess.ID] = sess
+	return sess, nil
+}
+
 func (s *stubSearch) ListHistory(_ context.Context, _ int) ([]SearchHistoryDTO, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

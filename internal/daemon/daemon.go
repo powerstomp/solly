@@ -82,11 +82,12 @@ type Daemon struct {
 	transferMgr *transfers.Manager
 	policy      *peerPolicyCache
 
-	sharesMu       sync.Mutex
-	sharesScanning bool
-	lastScanAt     *time.Time
-	browseMu       sync.Mutex
-	browseCache    atomic.Pointer[browseCache]
+	sharesMu           sync.Mutex
+	sharesScanning     bool
+	lastScanAt         *time.Time
+	lastScanDurationMs int64
+	browseMu           sync.Mutex
+	browseCache        atomic.Pointer[browseCache]
 
 	net      *netController
 	rooms    *roomState
@@ -97,7 +98,53 @@ type Daemon struct {
 	excludedPhrases atomic.Pointer[[]string]
 	searchEvalCh    chan searchEvalTask
 	searchSendCh    chan searchSendTask
+	inboundStats    inboundSearchStats
 	autoBuddyMu     sync.Mutex
+}
+
+type inboundSearchStats struct {
+	queriesTotal atomic.Uint64
+	repliesTotal atomic.Uint64
+	droppedTotal atomic.Uint64
+	skippedTotal atomic.Uint64
+	buckets      [5]atomic.Uint64 // packed (epochSec << 32) | count
+}
+
+func (s *inboundSearchStats) recordQuery(nowSec int64) {
+	s.queriesTotal.Add(1)
+	if nowSec <= 0 {
+		return
+	}
+	slot := &s.buckets[nowSec%5]
+	secKey := uint64(nowSec)
+	for {
+		cur := slot.Load()
+		if cur>>32 == secKey {
+			if slot.CompareAndSwap(cur, cur+1) {
+				return
+			}
+			continue
+		}
+		if slot.CompareAndSwap(cur, (secKey<<32)|1) {
+			return
+		}
+	}
+}
+
+func (s *inboundSearchStats) ratePerSec(nowSec int64) float64 {
+	if nowSec <= 0 {
+		return 0
+	}
+	minSec := nowSec - 4
+	var total uint64
+	for i := range s.buckets {
+		v := s.buckets[i].Load()
+		sec := int64(v >> 32)
+		if sec >= minSec && sec <= nowSec {
+			total += v & 0xffffffff
+		}
+	}
+	return float64(total) / 5.0
 }
 
 func New(ctx context.Context, logger *slog.Logger, cfgPath string, cfg config.Config) (*Daemon, error) {
@@ -283,15 +330,16 @@ func (d *Daemon) Shutdown(ctx context.Context) error {
 func (d *Daemon) HTTPHandler() http.Handler {
 	cfg := d.snapshotConfig()
 	deps := api.Dependencies{
-		Broker:    d.broker,
-		Transfers: d.transferMgr,
-		Conn:      connService{d: d},
-		Config:    configService{d: d},
-		Shares:    shareService{d: d},
-		Search:    searchService{d: d},
-		Browse:    browseService{d: d},
-		Chat:      chatService{d: d},
-		Peers:     peerService{d: d},
+		Broker:      d.broker,
+		Transfers:   d.transferMgr,
+		Conn:        connService{d: d},
+		Config:      configService{d: d},
+		Shares:      shareService{d: d},
+		Search:      searchService{d: d},
+		Browse:      browseService{d: d},
+		Chat:        chatService{d: d},
+		Peers:       peerService{d: d},
+		Diagnostics: diagnosticsService{d: d},
 	}
 	return api.NewHandler(
 		api.WithDependencies(deps),
@@ -457,6 +505,7 @@ func (d *Daemon) runSearchEvalWorker(ctx context.Context) {
 				enqueuedAt: time.Now(),
 			}:
 			default:
+				d.inboundStats.droppedTotal.Add(1)
 				d.log.Debug("outbound search reply dropped", "src", task.source, "user", task.username, "token", task.token, "reason", "send_queue_full")
 			}
 		}
@@ -464,6 +513,7 @@ func (d *Daemon) runSearchEvalWorker(ctx context.Context) {
 }
 
 func (d *Daemon) evaluateSearchTask(ctx context.Context, task searchEvalTask) (*slsk.FileSearchResponse, bool) {
+	d.inboundStats.recordQuery(time.Now().Unix())
 	debugEnabled := d.log.Enabled(ctx, slog.LevelDebug)
 	var evalStart time.Time
 	if debugEnabled {
@@ -471,6 +521,7 @@ func (d *Daemon) evaluateSearchTask(ctx context.Context, task searchEvalTask) (*
 	}
 	cfg := d.readSearchEvalConfig()
 	if !cfg.enabled {
+		d.inboundStats.skippedTotal.Add(1)
 		if debugEnabled {
 			d.log.Debug("inbound search query", "src", task.source, "user", task.username, "token", task.token, "query", task.query, "skipped", "disabled")
 		}
@@ -478,6 +529,7 @@ func (d *Daemon) evaluateSearchTask(ctx context.Context, task searchEvalTask) (*
 	}
 	tier := d.policy.TierFor(task.username)
 	if tier == shares.PermBanned {
+		d.inboundStats.skippedTotal.Add(1)
 		if debugEnabled {
 			d.log.Debug("inbound search query", "src", task.source, "user", task.username, "token", task.token, "query", task.query, "skipped", "banned")
 		}
@@ -535,6 +587,7 @@ func (d *Daemon) runSearchSendWorker(ctx context.Context) {
 				continue
 			}
 			if time.Since(task.enqueuedAt) > searchReplyTimeout {
+				d.inboundStats.droppedTotal.Add(1)
 				d.log.Debug("outbound search reply dropped", "src", task.source, "user", task.username, "token", task.token, "reason", "stale")
 				continue
 			}
@@ -542,8 +595,10 @@ func (d *Daemon) runSearchSendWorker(ctx context.Context) {
 			sendErr := task.nm.SendPeer(sendCtx, task.username, task.resp)
 			cancel()
 			if sendErr != nil {
+				d.inboundStats.droppedTotal.Add(1)
 				d.log.Debug("failed to send inbound search reply", "user", task.username, "hits", len(task.resp.PublicFiles)+len(task.resp.PrivateFiles), "err", sendErr)
 			} else {
+				d.inboundStats.repliesTotal.Add(1)
 				d.log.Debug("sent inbound search reply", "src", task.source, "user", task.username, "query", task.query, "public", len(task.resp.PublicFiles), "private", len(task.resp.PrivateFiles))
 			}
 		}
@@ -603,12 +658,14 @@ func (d *Daemon) finishShareScan(ctx context.Context, force bool) error {
 		return err
 	}
 	numFolders, numFiles := cat.Stats(cfg.RevealBuddyShares)
-	d.log.Info("share scan finished", "files", numFiles, "folders", numFolders, "duration_ms", time.Since(scanStart).Milliseconds())
+	scanDurationMs := time.Since(scanStart).Milliseconds()
+	d.log.Info("share scan finished", "files", numFiles, "folders", numFolders, "duration_ms", scanDurationMs)
 	d.rebuildBrowseCache(cat, cfg.RevealBuddyShares)
 
 	now := time.Now().UTC()
 	d.sharesMu.Lock()
 	d.lastScanAt = &now
+	d.lastScanDurationMs = scanDurationMs
 	d.sharesMu.Unlock()
 
 	if nm := d.currentNet(); nm != nil && nm.State() == slsk.StateOnline {

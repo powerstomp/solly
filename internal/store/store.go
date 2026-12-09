@@ -1312,7 +1312,17 @@ func (d *DB) RecordSearchHistory(ctx context.Context, query string, usedAt time.
 			INSERT INTO search_history (query, last_used_at)
 			VALUES (?, ?)
 			ON CONFLICT(query) DO UPDATE SET last_used_at = excluded.last_used_at`
-		_, err := tx.ExecContext(ctx, q, query, usedAt.UnixMilli())
+		if _, err := tx.ExecContext(ctx, q, query, usedAt.UnixMilli()); err != nil {
+			return err
+		}
+		const trimQ = `
+			DELETE FROM search_history
+			WHERE query NOT IN (
+				SELECT query FROM search_history
+				ORDER BY last_used_at DESC, query ASC
+				LIMIT 100
+			)`
+		_, err := tx.ExecContext(ctx, trimQ)
 		return err
 	})
 }
@@ -1409,6 +1419,24 @@ func (d *DB) GetWishlist(ctx context.Context, id string) (WishlistEntry, bool, e
 	var autoSearch int64
 	var createdMs int64
 	err := d.reader.QueryRowContext(ctx, q, id).Scan(&w.ID, &w.Query, &autoSearch, &w.FilterJSON, &createdMs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return WishlistEntry{}, false, nil
+	}
+	if err != nil {
+		return WishlistEntry{}, false, err
+	}
+	w.AutoSearch = autoSearch != 0
+	w.CreatedAt = time.UnixMilli(createdMs).UTC()
+	return w, true, nil
+}
+
+// GetWishlistByQuery retrieves a single wishlist entry by exact query text.
+func (d *DB) GetWishlistByQuery(ctx context.Context, query string) (WishlistEntry, bool, error) {
+	const q = `SELECT id, query, auto_search, filter_json, created_at FROM wishlists WHERE query = ?`
+	var w WishlistEntry
+	var autoSearch int64
+	var createdMs int64
+	err := d.reader.QueryRowContext(ctx, q, strings.TrimSpace(query)).Scan(&w.ID, &w.Query, &autoSearch, &w.FilterJSON, &createdMs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return WishlistEntry{}, false, nil
 	}

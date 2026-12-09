@@ -1,7 +1,7 @@
 <script lang="ts">
   import { flip } from 'svelte/animate';
   import { StateHistory } from 'runed';
-  import { GripVertical, Redo2, RotateCcw, Undo2 } from '@lucide/svelte';
+  import { GripVertical, Redo2, RotateCcw, Sparkles, Undo2 } from '@lucide/svelte';
   import { uiPrefs } from '$lib/stores/preferences.svelte';
   import type { BitDepthPreference, RankRuleId } from '$lib/stores/rankHelpers';
 
@@ -93,6 +93,16 @@
     window.addEventListener('pointercancel', finish);
   }
 
+  let enabledRulesCount = $derived(uiPrefs.searchRank.rules.filter((r) => r.enabled).length);
+
+  function enabledPositionAt(index: number): number {
+    let pos = 0;
+    for (let k = 0; k <= index; k++) {
+      if (uiPrefs.searchRank.rules[k]?.enabled) pos++;
+    }
+    return uiPrefs.searchRank.rules[index]?.enabled ? pos : 0;
+  }
+
   function handleHandleKeyDown(event: KeyboardEvent, index: number): void {
     if (event.key === 'ArrowUp') {
       event.preventDefault();
@@ -107,9 +117,21 @@
 <div class="rank-editor" class:compact class:dragging-active={dragIndex !== null}>
   <div class="rank-head">
     <span class="rank-caption">
-      Drag handles to set tie-breaker priority when <strong>Recommended</strong> sort is active.
+      Drag handles to set priority when <strong>Recommended</strong> sort is active.
     </span>
     <div class="rank-head-actions">
+      <select
+        class="field field-sm cutoff-select"
+        value={String(uiPrefs.rankCutoff)}
+        onchange={(e) => uiPrefs.setMatchCutoff(Number(e.currentTarget.value))}
+        aria-label="Highlight cutoff"
+        title="Highlight results matching the top N enabled rules"
+      >
+        <option value="0">Highlight: Off</option>
+        {#each Array.from({ length: enabledRulesCount }, (_, idx) => idx + 1) as n (n)}
+          <option value={String(n)}>Highlight: Top {n}</option>
+        {/each}
+      </select>
       <button
         type="button"
         class="btn btn-sm btn-ghost btn-icon"
@@ -148,10 +170,16 @@
       {@const isDragging = dragIndex === i}
       {@const dropBefore = dragIndex !== null && dropIndex === i && dragIndex > i}
       {@const dropAfter = dragIndex !== null && dropIndex === i && dragIndex < i}
+      {@const enabledPos = enabledPositionAt(i)}
+      {@const aboveCutoff =
+        enabledPos > 0 && uiPrefs.rankCutoff > 0 && enabledPos <= uiPrefs.rankCutoff}
+      {@const isCutoffEdge = enabledPos > 0 && enabledPos === uiPrefs.rankCutoff}
       <div
         class="rank-row"
         role="listitem"
         class:disabled={!rule.enabled}
+        class:above-cutoff={aboveCutoff}
+        class:cutoff-edge={isCutoffEdge}
         class:is-dragging={isDragging}
         class:drop-before={dropBefore}
         class:drop-after={dropAfter}
@@ -184,32 +212,45 @@
           </label>
         </div>
 
-        {#if rule.id === 'format' || rule.id === 'bitdepth'}
-          <div class="rank-controls">
-            {#if rule.id === 'format'}
-              <input
-                type="text"
-                class="field field-sm format-input"
-                value={uiPrefs.searchRank.formats}
-                oninput={(e) => uiPrefs.setFormats(e.currentTarget.value)}
-                placeholder="flac, lossless"
-                aria-label="Preferred formats in priority order"
-                disabled={!rule.enabled}
-              />
-            {:else if rule.id === 'bitdepth'}
-              <select
-                class="field field-sm depth-select"
-                value={uiPrefs.searchRank.bitDepth}
-                onchange={(e) => uiPrefs.setBitDepth(e.currentTarget.value as BitDepthPreference)}
-                aria-label="Preferred bit depth"
-                disabled={!rule.enabled}
-              >
-                <option value="16">16-bit first</option>
-                <option value="24">24-bit first</option>
-              </select>
-            {/if}
-          </div>
-        {/if}
+        <div class="rank-controls">
+          {#if rule.id === 'format'}
+            <input
+              type="text"
+              class="field field-sm format-input"
+              value={uiPrefs.searchRank.formats}
+              oninput={(e) => uiPrefs.setFormats(e.currentTarget.value)}
+              placeholder="flac, lossless"
+              aria-label="Preferred formats in priority order"
+              disabled={!rule.enabled}
+            />
+          {:else if rule.id === 'bitdepth'}
+            <select
+              class="field field-sm depth-select"
+              value={uiPrefs.searchRank.bitDepth}
+              onchange={(e) => uiPrefs.setBitDepth(e.currentTarget.value as BitDepthPreference)}
+              aria-label="Preferred bit depth"
+              disabled={!rule.enabled}
+            >
+              <option value="16">16-bit first</option>
+              <option value="24">24-bit first</option>
+            </select>
+          {/if}
+          {#if rule.enabled}
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost btn-icon cutoff-pin"
+              class:active={aboveCutoff}
+              title={isCutoffEdge
+                ? 'Highlight cutoff here (click to turn off)'
+                : `Highlight if top ${enabledPos} rule${enabledPos === 1 ? '' : 's'} match`}
+              aria-label="Set highlight cutoff after {meta.title}"
+              aria-pressed={aboveCutoff}
+              onclick={() => uiPrefs.setMatchCutoff(isCutoffEdge ? 0 : enabledPos)}
+            >
+              <Sparkles size={12} />
+            </button>
+          {/if}
+        </div>
       </div>
     {/each}
   </div>
@@ -283,6 +324,27 @@
 
   .rank-row.disabled {
     opacity: 0.55;
+  }
+
+  .rank-row.above-cutoff {
+    box-shadow: inset 2px 0 0 var(--color-accent);
+  }
+
+  .rank-row.cutoff-edge {
+    border-bottom: 2px dashed var(--color-accent-border-strong);
+  }
+
+  .cutoff-select {
+    font-size: 11.5px;
+  }
+
+  .cutoff-pin {
+    color: var(--color-text-dim);
+  }
+
+  .cutoff-pin.active {
+    color: var(--color-accent);
+    background-color: var(--color-accent-soft);
   }
 
   .rank-row.is-dragging {

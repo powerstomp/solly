@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { IsDocumentVisible, PressedKeys, useEventListener, watch } from 'runed';
-  import { initApiClient } from '$lib/api/client';
+  import { initApiClient, unwrap } from '$lib/api/client';
+  import { getConfig } from '$lib/api/generated/sdk.gen';
   import AuthModal from '$lib/components/AuthModal.svelte';
   import Sidebar from '$lib/components/Sidebar.svelte';
   import StatusBar from '$lib/components/StatusBar.svelte';
@@ -12,6 +13,7 @@
   import { uiPrefs } from '$lib/stores/preferences.svelte';
   import { resolveTheme } from '$lib/stores/rankHelpers';
   import { sse } from '$lib/stores/sse.svelte';
+  import { searchStateContext, SearchStateStore } from '$lib/stores/searchState.svelte';
   import { daemonStatus } from '$lib/stores/status.svelte';
   import { transfersStore } from '$lib/stores/transfers.svelte';
   import { chatNotify } from '$lib/stores/chatNotify.svelte';
@@ -28,6 +30,15 @@
   daemonStatus.bindSse();
   transfersStore.bindSse();
   chatNotify.bindSse();
+  const searchState = searchStateContext.set(new SearchStateStore());
+
+  function syncServerPrefs(): void {
+    void unwrap(getConfig())
+      .then((cfg) => {
+        uiPrefs.syncFromDaemon(cfg);
+      })
+      .catch(() => {});
+  }
 
   let authOpen = $state(false);
   const schemeMq =
@@ -52,6 +63,8 @@
       if (!visible) return;
       void daemonStatus.refresh().catch(() => {});
       void transfersStore.refresh().catch(() => {});
+      syncServerPrefs();
+      searchState.refreshAll();
       if (sse.state !== 'connected') {
         sse.restart();
       }
@@ -80,6 +93,7 @@
 
   onMount(() => {
     void daemonStatus.refresh().catch(() => {});
+    syncServerPrefs();
     sse.start();
     return () => {
       sse.stop();

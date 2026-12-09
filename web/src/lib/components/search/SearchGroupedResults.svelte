@@ -113,6 +113,7 @@
         <UserGroupCard
           username={ug.username}
           collapsed={userCollapsed}
+          preferred={Boolean(ug.is_preferred)}
           onToggle={() => onToggleUser(ug.username)}
         >
           {#snippet badges()}
@@ -165,10 +166,17 @@
             <FolderGroupBlock
               dir={fg.dir}
               collapsed={folderCollapsed}
+              preferred={Boolean(fg.is_preferred)}
               triggerClass="group-summary-trigger folder-trigger"
               onToggle={() => onToggleFolder(ug, fKey)}
             >
               {#snippet meta()}
+                {#if fg.is_preferred}
+                  <span class="badge badge-accent" title="Matches your ranking highlight cutoff">
+                    Match
+                  </span>
+                  <span class="group-meta-sep" aria-hidden="true">·</span>
+                {/if}
                 {#if folderQual}
                   <span class="folder-qual">{folderQual}</span>
                   <span class="group-meta-sep" aria-hidden="true">·</span>
@@ -219,7 +227,7 @@
               {#if layout.isMobile}
                 <div class="mobile-file-list">
                   {#each fg.files ?? [] as hit, idx (`${hit.virt_path}\0${idx}`)}
-                    <div class="mobile-file-row">
+                    <div class="mobile-file-row" class:preferred-match={hit.is_preferred}>
                       <div class="mobile-file-info">
                         <span class="search-file-cell">
                           <FileTypeIcon ext={hit.ext} name={hit.filename} />
@@ -247,7 +255,10 @@
                 <table class="nested-table">
                   <tbody>
                     {#each fg.files ?? [] as hit, idx (`${hit.virt_path}\0${idx}`)}
-                      <tr ondblclick={() => onDownloadHit(hit)}>
+                      <tr
+                        class:preferred-match={hit.is_preferred}
+                        ondblclick={() => onDownloadHit(hit)}
+                      >
                         <td class="col-file" title={hit.virt_path}>
                           <span class="search-file-cell">
                             <FileTypeIcon ext={hit.ext} name={hit.filename} />

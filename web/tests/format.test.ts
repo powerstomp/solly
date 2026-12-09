@@ -6,9 +6,12 @@ import {
   folderParts,
   formatAudioQuality,
   formatBytes,
+  formatCountdown,
   formatDateTime,
   formatDayLabel,
   formatDuration,
+  formatDurationMs,
+  formatIntervalSec,
   formatPercent,
   formatRelativeTime,
   formatSpeed,
@@ -83,5 +86,20 @@ describe('format utilities', () => {
     });
     expect(folderLeaf('music\\Miles Davis\\Kind of Blue')).toBe('Kind of Blue');
     expect(folderLeaf('single')).toBe('single');
+  });
+
+  test('duration ms, interval, and countdown helpers format human units', () => {
+    expect(formatDurationMs(0)).toBe('<1ms');
+    expect(formatDurationMs(420)).toBe('420ms');
+    expect(formatDurationMs(1460)).toBe('1.5s');
+    expect(formatDurationMs(75_000)).toBe('1m 15s');
+
+    expect(formatIntervalSec(0)).toBe('Off');
+    expect(formatIntervalSec(45)).toBe('45s');
+    expect(formatIntervalSec(720)).toBe('12m');
+
+    const now = new Date(2026, 11, 8, 12, 0, 0);
+    expect(formatCountdown(now.getTime() + 95_000, now)).toBe('1m 35s');
+    expect(formatCountdown(now.getTime() - 1000, now)).toBe('soon');
   });
 });

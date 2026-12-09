@@ -658,6 +658,27 @@ textarea.field {
   border-top: 1px solid var(--color-border);
 }
 
+.group-card.preferred-match {
+  border-color: var(--color-accent-border);
+}
+
+.group-folder-header.preferred-match {
+  box-shadow: inset 2px 0 0 var(--color-accent);
+  background-color: color-mix(in srgb, var(--color-accent) 6%, var(--color-surface));
+}
+
+tr.preferred-match td:first-child,
+.mobile-card.preferred-match,
+.mobile-file-row.preferred-match {
+  box-shadow: inset 2px 0 0 var(--color-accent);
+}
+
+tr.preferred-match,
+.mobile-card.preferred-match,
+.mobile-file-row.preferred-match {
+  background-color: color-mix(in srgb, var(--color-accent) 5%, transparent);
+}
+
 .group-toggle-btn {
   display: inline-flex;
   align-items: center;

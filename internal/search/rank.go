@@ -29,10 +29,11 @@ type rankRule struct {
 
 type compiledRanker struct {
 	rules    []rankRule
+	cutoff   int
 	needsLog bool
 }
 
-func compileRanker(spec string) compiledRanker {
+func compileRankerWithCutoff(spec string, cutoff int) compiledRanker {
 	if strings.TrimSpace(spec) == "" {
 		spec = DefaultRankSpec
 	}
@@ -49,7 +50,16 @@ func compileRanker(spec string) compiledRanker {
 		out.rules = append(out.rules, rule)
 	}
 	if len(out.rules) == 0 && spec != DefaultRankSpec {
-		return compileRanker(DefaultRankSpec)
+		return compileRankerWithCutoff(DefaultRankSpec, cutoff)
+	}
+	if cutoff > 0 {
+		out.cutoff = min(cutoff, len(out.rules))
+		for _, rule := range out.rules[:out.cutoff] {
+			if rule.kind == rankRuleHasLog {
+				out.needsLog = true
+				break
+			}
+		}
 	}
 	return out
 }
@@ -116,6 +126,71 @@ func formatRankTier(snap *sessionSnapshot, h Hit, formats []string) int {
 	return len(formats)
 }
 
+func lossyBitrateBucket(bitrate uint32) int {
+	switch {
+	case bitrate >= 320:
+		return 0
+	case bitrate >= 256:
+		return 1
+	case bitrate >= 192:
+		return 2
+	case bitrate >= 128:
+		return 3
+	case bitrate > 0:
+		return 4
+	default:
+		return 5
+	}
+}
+
+func compareFormatRule(snap *sessionSnapshot, ha, hb Hit, formats []string) int {
+	ta := formatRankTier(snap, ha, formats)
+	tb := formatRankTier(snap, hb, formats)
+	if c := cmp.Compare(ta, tb); c != 0 {
+		return c
+	}
+	// Within the unpreferred fallback tier, distinguish bitrate buckets (e.g. 320 vs 128) before peer speed.
+	if ta == len(formats) {
+		return cmp.Compare(lossyBitrateBucket(effectiveBitrate(ha)), lossyBitrateBucket(effectiveBitrate(hb)))
+	}
+	return 0
+}
+
+func (r compiledRanker) matchesRule(snap *sessionSnapshot, rule rankRule, h Hit, p Peer, hasLog, isBuddy bool) bool {
+	switch rule.kind {
+	case rankRuleFormat:
+		return formatRankTier(snap, h, rule.formats) < len(rule.formats)
+	case rankRuleBitDepth16:
+		return h.BitDepth == 16
+	case rankRuleBitDepth24:
+		return h.BitDepth >= 24
+	case rankRuleHasLog:
+		return hasLog
+	case rankRuleBuddy:
+		return isBuddy
+	case rankRuleFreeSlot:
+		return p.SlotAvailable
+	case rankRuleSpeed:
+		return p.UploadSpeed > 0
+	case rankRuleQueue:
+		return p.QueueLen == 0
+	default:
+		return false
+	}
+}
+
+func (r compiledRanker) matchesCutoff(snap *sessionSnapshot, h Hit, p Peer, hasLog, isBuddy bool) bool {
+	if r.cutoff <= 0 || !isLikelyAudioHit(snap, h) {
+		return false
+	}
+	for _, rule := range r.rules[:r.cutoff] {
+		if !r.matchesRule(snap, rule, h, p, hasLog, isBuddy) {
+			return false
+		}
+	}
+	return true
+}
+
 func bitDepthRankTier(bitDepth uint8, prefer16 bool) int {
 	if prefer16 {
 		switch {
@@ -161,7 +236,7 @@ func (r compiledRanker) compareCandidates(
 		var c int
 		switch rule.kind {
 		case rankRuleFormat:
-			c = cmp.Compare(formatRankTier(snap, ha, rule.formats), formatRankTier(snap, hb, rule.formats))
+			c = compareFormatRule(snap, ha, hb, rule.formats)
 		case rankRuleBitDepth16:
 			c = cmp.Compare(bitDepthRankTier(ha.BitDepth, true), bitDepthRankTier(hb.BitDepth, true))
 		case rankRuleBitDepth24:
@@ -212,7 +287,7 @@ func (r compiledRanker) compareWithinFolder(snap *sessionSnapshot, a, b Hit) int
 		var c int
 		switch rule.kind {
 		case rankRuleFormat:
-			c = cmp.Compare(formatRankTier(snap, a, rule.formats), formatRankTier(snap, b, rule.formats))
+			c = compareFormatRule(snap, a, b, rule.formats)
 		case rankRuleBitDepth16:
 			c = cmp.Compare(bitDepthRankTier(a.BitDepth, true), bitDepthRankTier(b.BitDepth, true))
 		case rankRuleBitDepth24:
@@ -240,9 +315,8 @@ func isLikelyAudioHit(snap *sessionSnapshot, h Hit) bool {
 }
 
 const (
-	compFlagHasLog     uint8 = 1 << 0
-	compFlagHasReq     uint8 = 1 << 1
-	compFlagMixedAudio uint8 = 1 << 2
+	compFlagHasLog uint8 = 1 << 0
+	compFlagHasReq uint8 = 1 << 1
 )
 
 type folderCompanionIndex struct {
@@ -260,7 +334,7 @@ func isAudioFormatExt(ext string) bool {
 	}
 }
 
-func scanFolderCompanions(snap *sessionSnapshot, requireExts []string, needLog, detectMixed bool) folderCompanionIndex {
+func scanFolderCompanions(snap *sessionSnapshot, requireExts []string, needLog bool) folderCompanionIndex {
 	var reqSet map[string]struct{}
 	if len(requireExts) > 0 {
 		reqSet = make(map[string]struct{}, len(requireExts))
@@ -273,15 +347,11 @@ func scanFolderCompanions(snap *sessionSnapshot, requireExts []string, needLog, 
 	}
 
 	idx := folderCompanionIndex{hasReq: len(reqSet) > 0}
-	if (!needLog && !idx.hasReq && !detectMixed) || len(snap.folders) == 0 {
+	if (!needLog && !idx.hasReq) || len(snap.folders) == 0 {
 		return idx
 	}
 
 	idx.flags = make([]uint8, len(snap.folders))
-	var firstAudioExt []uint16
-	if detectMixed {
-		firstAudioExt = make([]uint16, len(snap.folders))
-	}
 	for i := range snap.hits {
 		h := snap.hits[i]
 		if int(h.FolderID) >= len(idx.flags) {
@@ -296,15 +366,6 @@ func scanFolderCompanions(snap *sessionSnapshot, requireExts []string, needLog, 
 				idx.flags[h.FolderID] |= compFlagHasReq
 			}
 		}
-		if detectMixed && h.ExtID < 0xffff && isAudioFormatExt(ext) {
-			seen := firstAudioExt[h.FolderID]
-			marker := h.ExtID + 1
-			if seen == 0 {
-				firstAudioExt[h.FolderID] = marker
-			} else if seen != marker {
-				idx.flags[h.FolderID] |= compFlagMixedAudio
-			}
-		}
 	}
 	return idx
 }
@@ -314,13 +375,6 @@ func (idx *folderCompanionIndex) folderHasLog(folderID uint32) bool {
 		return false
 	}
 	return idx.flags[folderID]&compFlagHasLog != 0
-}
-
-func (idx *folderCompanionIndex) folderHasMixedAudio(folderID uint32) bool {
-	if int(folderID) >= len(idx.flags) {
-		return false
-	}
-	return idx.flags[folderID]&compFlagMixedAudio != 0
 }
 
 func resolvePeerBuddies(peers []Peer, isBuddy func(string) bool) []bool {

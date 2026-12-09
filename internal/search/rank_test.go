@@ -234,3 +234,80 @@ func TestSearchRankBuddyRuleAndMixedFormats(t *testing.T) {
 		t.Fatalf("expected stranger_fast first when buddy rule omitted, got %+v", noBuddyRank.Users)
 	}
 }
+
+func TestSearchLossyBitrateBeatsSpeedAndCutoffHighlights(t *testing.T) {
+	mgr := search.NewManager()
+	sess, err := mgr.StartSession("track", search.ModeGlobal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Fast 128 kbps MP3 peer vs slightly slower 320 kbps MP3 peer vs 16-bit FLAC peer.
+	sess.AddResponse(search.PeerResponse{
+		Username:      "mp3_128_fast",
+		UploadSpeed:   900_000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Singles\01.mp3`, Size: 4_000_000, Bitrate: 128},
+		},
+	})
+	sess.AddResponse(search.PeerResponse{
+		Username:      "mp3_320_slower",
+		UploadSpeed:   500_000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Singles\01.mp3`, Size: 9_000_000, Bitrate: 320},
+		},
+	})
+	sess.AddResponse(search.PeerResponse{
+		Username:      "flac16_free",
+		UploadSpeed:   400_000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Album\01.flac`, Size: 30_000_000, BitDepth: 16, SampleRate: 44100},
+			{VirtPath: `Album\01.mp3`, Size: 8_000_000, Bitrate: 320},
+		},
+	})
+
+	// Under DefaultRankSpec, flac16_free > mp3_320_slower > mp3_128_fast (320 beats 128 before speed).
+	res := sess.QueryGroupedResults(search.QueryParams{
+		Sort:       search.SortRank,
+		RankCutoff: 1,
+		Limit:      10,
+	})
+	if len(res.Users) != 3 {
+		t.Fatalf("got %d users, want 3", len(res.Users))
+	}
+	want := []string{"flac16_free", "mp3_320_slower", "mp3_128_fast"}
+	for i, w := range want {
+		if res.Users[i].Username != w {
+			t.Fatalf("rank[%d] = %q, want %q", i, res.Users[i].Username, w)
+		}
+	}
+	if !res.Users[0].IsPreferred || !res.Users[0].Folders[0].IsPreferred {
+		t.Fatalf("expected flac16_free marked IsPreferred at cutoff=1")
+	}
+	if res.Users[1].IsPreferred || res.Users[2].IsPreferred {
+		t.Fatalf("expected mp3 peers not marked IsPreferred at cutoff=1")
+	}
+	if pref := sess.PreferredMatchCount(search.DefaultRankSpec, 1, nil); pref != 1 {
+		t.Fatalf("PreferredMatchCount = %d, want 1", pref)
+	}
+
+	// Filtering to Exts=["flac"] clears HasMixedFormats because only FLAC matched the filter.
+	flacOnly := sess.QueryGroupedResults(search.QueryParams{
+		Sort:       search.SortRank,
+		Exts:       []string{"flac"},
+		RankCutoff: 2,
+		Limit:      10,
+	})
+	if len(flacOnly.Users) != 1 || flacOnly.Users[0].Folders[0].HasMixedFormats {
+		t.Fatalf("expected HasMixedFormats=false when filtered to flac only: %+v", flacOnly.Users)
+	}
+	if !flacOnly.Users[0].IsPreferred {
+		t.Fatalf("expected 16-bit FLAC to pass cutoff=2 (format + bitdepth:16)")
+	}
+	if prefOff := sess.PreferredMatchCount(search.DefaultRankSpec, 0, nil); prefOff != 0 {
+		t.Fatalf("expected PreferredMatchCount=0 when cutoff=0, got %d", prefOff)
+	}
+}

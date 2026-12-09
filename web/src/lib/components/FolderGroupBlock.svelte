@@ -8,6 +8,7 @@
   interface Props {
     dir: string;
     collapsed: boolean;
+    preferred?: boolean;
     onToggle: () => void;
     headerClass?: string;
     triggerClass?: string;
@@ -19,6 +20,7 @@
   let {
     dir,
     collapsed,
+    preferred = false,
     onToggle,
     headerClass = 'folder-header group-folder-header',
     triggerClass = 'group-summary-trigger',
@@ -31,7 +33,7 @@
 </script>
 
 <div class="group-folder-block">
-  <div class={headerClass}>
+  <div class={headerClass} class:preferred-match={preferred}>
     <button type="button" class={triggerClass} aria-expanded={!collapsed} onclick={onToggle}>
       <span class="group-toggle-btn" aria-hidden="true">
         {#if collapsed}

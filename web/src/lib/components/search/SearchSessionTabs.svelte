@@ -3,40 +3,52 @@
   import { slide } from 'svelte/transition';
   import { Heart, X } from '@lucide/svelte';
   import type { SearchHistoryDto, SearchSessionDto } from '$lib/api/generated/types.gen';
-  import { layout } from '$lib/stores/layout.svelte';
+  import { isWishlistSession } from '$lib/stores/searchState.svelte';
 
   interface Props {
     showHistory: boolean;
     historyItems: SearchHistoryDto[];
+    historyTotal: number;
     sessions: SearchSessionDto[];
     activeId: string;
-    hasActiveSession: boolean;
+    isWishlisted: (query: string) => boolean;
+    unseenHits: (sess: SearchSessionDto) => number;
+    hasPreferredAlert: (sess: SearchSessionDto) => boolean;
     onPickHistory: (query: string) => void;
+    onOpenAllHistory: () => void;
     onSelectTab: (id: string) => void;
     onCloseTab: (id: string) => void;
-    onSaveWishlist: () => void;
+    onToggleWishlist: (query: string) => void;
   }
 
   let {
     showHistory,
     historyItems,
+    historyTotal,
     sessions,
     activeId,
-    hasActiveSession,
+    isWishlisted,
+    unseenHits,
+    hasPreferredAlert,
     onPickHistory,
+    onOpenAllHistory,
     onSelectTab,
     onCloseTab,
-    onSaveWishlist,
+    onToggleWishlist,
   }: Props = $props();
 
+  let manualSessions = $derived(sessions.filter((s) => !isWishlistSession(s)));
+  let wishlistSessions = $derived(sessions.filter((s) => isWishlistSession(s)));
+  let orderedSessions = $derived([...manualSessions, ...wishlistSessions]);
+
   function handleTabKeyDown(event: KeyboardEvent): void {
-    if (sessions.length < 2) return;
+    if (orderedSessions.length < 2) return;
     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
     event.preventDefault();
-    const cur = sessions.findIndex((s) => s.id === activeId);
+    const cur = orderedSessions.findIndex((s) => s.id === activeId);
     const delta = event.key === 'ArrowRight' ? 1 : -1;
-    const nextIdx = (Math.max(0, cur) + delta + sessions.length) % sessions.length;
-    onSelectTab(sessions[nextIdx]!.id);
+    const nextIdx = (Math.max(0, cur) + delta + orderedSessions.length) % orderedSessions.length;
+    onSelectTab(orderedSessions[nextIdx]!.id);
   }
 </script>
 
@@ -51,11 +63,77 @@
           {item.query}
         </button>
       {/each}
+      {#if historyTotal > historyItems.length}
+        <button type="button" class="btn btn-sm btn-ghost history-more" onclick={onOpenAllHistory}>
+          All {historyTotal}…
+        </button>
+      {/if}
     {/if}
   </div>
 {/if}
 
-{#if sessions.length > 0}
+{#snippet tabChip(sess: SearchSessionDto)}
+  {@const selected = sess.id === activeId}
+  {@const wishlistTab = isWishlistSession(sess)}
+  {@const saved = wishlistTab || isWishlisted(sess.query)}
+  {@const unseen = selected ? 0 : unseenHits(sess)}
+  {@const prefAlert = !selected && hasPreferredAlert(sess)}
+  <div
+    class="tab-item"
+    class:selected
+    class:wishlist-tab={wishlistTab}
+    class:has-unseen={unseen > 0}
+    class:preferred-alert={prefAlert}
+  >
+    <button
+      type="button"
+      class="tab-heart"
+      class:saved
+      title={saved ? 'Remove from wishlists' : 'Save query as auto-searching wishlist'}
+      aria-label={saved ? `Remove ${sess.query} from wishlists` : `Save ${sess.query} to wishlists`}
+      aria-pressed={saved}
+      onclick={() => onToggleWishlist(sess.query)}
+    >
+      <Heart size={12} fill={saved ? 'currentColor' : 'none'} />
+    </button>
+    <button
+      type="button"
+      role="tab"
+      class="tab-btn"
+      aria-selected={selected}
+      onclick={() => onSelectTab(sess.id)}
+    >
+      {#if !sess.idle}
+        <span class="pulse-dot tab-live-dot" title="Receiving peer results">
+          <span class="sr-only">Receiving peer results</span>
+        </span>
+      {/if}
+      <span class="tab-query" title={wishlistTab ? `Wishlist: ${sess.query}` : sess.query}>
+        {sess.query}
+      </span>
+      <span
+        class="badge tabular-nums"
+        class:badge-accent={unseen > 0}
+        title={unseen > 0 ? `${unseen} unseen hit${unseen === 1 ? '' : 's'}` : undefined}
+      >
+        {sess.hit_count.toLocaleString()}
+      </span>
+    </button>
+    <button
+      type="button"
+      class="tab-close"
+      title={wishlistTab ? 'Clear wishlist results and close tab' : `Close search ${sess.query}`}
+      aria-label={wishlistTab
+        ? `Clear results for wishlist ${sess.query}`
+        : `Close search ${sess.query}`}
+      onclick={() => onCloseTab(sess.id)}
+    >
+      <X size={12} />
+    </button>
+  </div>
+{/snippet}
+
+{#if orderedSessions.length > 0}
   <div class="tab-bar">
     <div
       class="tab-strip"
@@ -64,47 +142,18 @@
       tabindex={-1}
       onkeydown={handleTabKeyDown}
     >
-      {#each sessions as sess (sess.id)}
-        {@const selected = sess.id === activeId}
-        <div class="tab-item" class:selected>
-          <button
-            type="button"
-            role="tab"
-            class="tab-btn"
-            aria-selected={selected}
-            onclick={() => onSelectTab(sess.id)}
-          >
-            {#if !sess.idle}
-              <span class="pulse-dot tab-live-dot" title="Receiving peer results">
-                <span class="sr-only">Receiving peer results</span>
-              </span>
-            {/if}
-            <span class="tab-query">{sess.query}</span>
-            <span class="badge tabular-nums">{sess.hit_count.toLocaleString()}</span>
-          </button>
-          <button
-            type="button"
-            class="tab-close"
-            aria-label="Close search {sess.query}"
-            onclick={() => onCloseTab(sess.id)}
-          >
-            <X size={12} />
-          </button>
-        </div>
+      {#each manualSessions as sess (sess.id)}
+        {@render tabChip(sess)}
+      {/each}
+
+      {#if manualSessions.length > 0 && wishlistSessions.length > 0}
+        <span class="tab-group-sep" aria-hidden="true"></span>
+      {/if}
+
+      {#each wishlistSessions as sess (sess.id)}
+        {@render tabChip(sess)}
       {/each}
     </div>
-    {#if hasActiveSession}
-      <button
-        type="button"
-        class="btn btn-sm btn-ghost tab-wishlist-btn"
-        onclick={onSaveWishlist}
-        title="Save active query as an auto-searching wishlist"
-        aria-label="Save active query as wishlist"
-      >
-        <Heart size={12} />
-        {#if !layout.isMobile}Save Wishlist{/if}
-      </button>
-    {/if}
   </div>
 {/if}
 
@@ -119,6 +168,8 @@
     align-items: center;
     gap: 0.375rem;
     padding: 0.5rem 0.875rem;
+    max-height: 9rem;
+    overflow-y: auto;
     background-color: var(--color-surface-elevated);
     border-bottom: 1px solid var(--color-border);
   }
@@ -127,6 +178,10 @@
   .history-empty {
     color: var(--color-text-muted);
     font-size: 12px;
+  }
+
+  .history-more {
+    color: var(--color-accent);
   }
 
   .tab-bar {
@@ -147,25 +202,71 @@
     overflow-x: auto;
   }
 
-  .tab-wishlist-btn {
+  .tab-group-sep {
+    width: 1px;
+    height: 1.25rem;
+    margin: 0 0.2rem;
+    background-color: var(--color-border-strong);
     flex-shrink: 0;
-    margin-bottom: 0.25rem;
   }
 
   .tab-item {
     display: inline-flex;
     align-items: center;
     border: 1px solid transparent;
+    border-top-width: 2px;
     border-bottom: none;
     border-radius: var(--radius-sm) var(--radius-sm) 0 0;
     background-color: var(--color-surface);
     flex-shrink: 0;
-    transition: background-color var(--dur-fast) var(--ease-out);
+    transition:
+      background-color var(--dur-fast) var(--ease-out),
+      border-color var(--dur-fast) var(--ease-out);
+  }
+
+  .tab-item.wishlist-tab {
+    background-color: color-mix(in srgb, var(--color-accent) 7%, var(--color-surface));
+  }
+
+  .tab-item.preferred-alert {
+    border-top-color: var(--color-accent);
+    background-color: var(--color-accent-soft);
   }
 
   .tab-item.selected {
     border-color: var(--color-border-strong);
+    border-top-color: var(--color-accent);
     background-color: var(--color-surface-elevated);
+  }
+
+  .tab-heart {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 1.55rem;
+    min-height: 1.75rem;
+    padding: 0.2rem 0.15rem 0.2rem 0.4rem;
+    border: none;
+    background: transparent;
+    color: var(--color-text-dim);
+    opacity: 0.65;
+    transition:
+      color var(--dur-fast) var(--ease-out),
+      opacity var(--dur-fast) var(--ease-out);
+  }
+
+  .tab-item:hover .tab-heart,
+  .tab-item.selected .tab-heart,
+  .tab-heart.saved {
+    opacity: 1;
+  }
+
+  .tab-heart:hover {
+    color: var(--color-accent);
+  }
+
+  .tab-heart.saved {
+    color: var(--color-accent);
   }
 
   .tab-btn {
@@ -173,7 +274,7 @@
     align-items: center;
     gap: 0.4rem;
     min-height: 2rem;
-    padding: 0.32rem 0.55rem;
+    padding: 0.32rem 0.4rem 0.32rem 0.2rem;
     border: none;
     background: transparent;
     font-size: 12.5px;

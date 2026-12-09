@@ -67,6 +67,8 @@ type ConfigView struct {
 	PreferBuddies           bool              `json:"prefer_buddies"`
 	BuddiesNoLimits         bool              `json:"buddies_no_limits"`
 	DownloadPathTemplate    string            `json:"download_path_template"`
+	SearchRankSpec          string            `json:"search_rank_spec"`
+	SearchRankCutoff        int               `json:"search_rank_cutoff"`
 	AutoBuddyOnDownload     string            `json:"auto_buddy_on_download"`
 	AutoBuddyNote           string            `json:"auto_buddy_note,omitempty"`
 	RescanOnStartup         bool              `json:"rescan_on_startup"`
@@ -107,6 +109,8 @@ type ConfigUpdateRequest struct {
 	PreferBuddies           bool              `json:"prefer_buddies"`
 	BuddiesNoLimits         bool              `json:"buddies_no_limits"`
 	DownloadPathTemplate    string            `json:"download_path_template,omitempty"`
+	SearchRankSpec          string            `json:"search_rank_spec,omitempty"`
+	SearchRankCutoff        int               `json:"search_rank_cutoff,omitempty"`
 	AutoBuddyOnDownload     string            `json:"auto_buddy_on_download,omitempty" enum:",off,enqueue,complete"`
 	AutoBuddyNote           string            `json:"auto_buddy_note,omitempty"`
 	RescanOnStartup         bool              `json:"rescan_on_startup"`
@@ -147,6 +151,8 @@ func (r ConfigUpdateRequest) ToConfig() config.Config {
 		PreferBuddies:           r.PreferBuddies,
 		BuddiesNoLimits:         r.BuddiesNoLimits,
 		DownloadPathTemplate:    r.DownloadPathTemplate,
+		SearchRankSpec:          r.SearchRankSpec,
+		SearchRankCutoff:        r.SearchRankCutoff,
 		AutoBuddyOnDownload:     r.AutoBuddyOnDownload,
 		AutoBuddyNote:           r.AutoBuddyNote,
 		RescanOnStartup:         r.RescanOnStartup,
@@ -188,6 +194,8 @@ type ConfigPatchRequest struct {
 	PreferBuddies           *bool              `json:"prefer_buddies,omitempty"`
 	BuddiesNoLimits         *bool              `json:"buddies_no_limits,omitempty"`
 	DownloadPathTemplate    *string            `json:"download_path_template,omitempty"`
+	SearchRankSpec          *string            `json:"search_rank_spec,omitempty"`
+	SearchRankCutoff        *int               `json:"search_rank_cutoff,omitempty"`
 	AutoBuddyOnDownload     *string            `json:"auto_buddy_on_download,omitempty" enum:",off,enqueue,complete"`
 	AutoBuddyNote           *string            `json:"auto_buddy_note,omitempty"`
 	RescanOnStartup         *bool              `json:"rescan_on_startup,omitempty"`
@@ -282,6 +290,12 @@ func (p ConfigPatchRequest) ApplyTo(cfg config.Config) config.Config {
 	if p.DownloadPathTemplate != nil {
 		next.DownloadPathTemplate = *p.DownloadPathTemplate
 	}
+	if p.SearchRankSpec != nil {
+		next.SearchRankSpec = *p.SearchRankSpec
+	}
+	if p.SearchRankCutoff != nil {
+		next.SearchRankCutoff = *p.SearchRankCutoff
+	}
 	if p.AutoBuddyOnDownload != nil {
 		next.AutoBuddyOnDownload = *p.AutoBuddyOnDownload
 	}
@@ -314,25 +328,54 @@ func (p ConfigPatchRequest) ApplyTo(cfg config.Config) config.Config {
 
 // SharesSummary summarizes the local share catalog.
 type SharesSummary struct {
-	Roots      []config.ShareDir `json:"roots"`
-	FileCount  int               `json:"file_count"`
-	TotalSize  uint64            `json:"total_size"`
-	Scanning   bool              `json:"scanning"`
-	LastScanAt *time.Time        `json:"last_scan_at,omitempty"`
+	Roots              []config.ShareDir `json:"roots"`
+	FileCount          int               `json:"file_count"`
+	TotalSize          uint64            `json:"total_size"`
+	Scanning           bool              `json:"scanning"`
+	LastScanAt         *time.Time        `json:"last_scan_at,omitempty"`
+	LastScanDurationMs int64             `json:"last_scan_duration_ms,omitempty"`
+}
+
+// RuntimeDiagnosticsDTO exposes daemon network, search, cache, and Go runtime metrics.
+type RuntimeDiagnosticsDTO struct {
+	State               string     `json:"state"`
+	ListenPort          uint16     `json:"listen_port"`
+	ActivePeers         int        `json:"active_peers"`
+	HasDistribParent    bool       `json:"has_distrib_parent"`
+	IsServerParent      bool       `json:"is_server_parent"`
+	DistribBranchLevel  int32      `json:"distrib_branch_level"`
+	DistribBranchRoot   string     `json:"distrib_branch_root,omitempty"`
+	DistribChildren     int        `json:"distrib_children"`
+	InboundQueriesPerS  float64    `json:"inbound_queries_per_sec"`
+	InboundQueriesTotal uint64     `json:"inbound_queries_total"`
+	InboundRepliesTotal uint64     `json:"inbound_replies_total"`
+	InboundDroppedTotal uint64     `json:"inbound_dropped_total"`
+	InboundSkippedTotal uint64     `json:"inbound_skipped_total"`
+	SearchEvalQueue     int        `json:"search_eval_queue"`
+	SearchSendQueue     int        `json:"search_send_queue"`
+	SearchSessions      int        `json:"search_sessions"`
+	BrowseCacheUsers    int        `json:"browse_cache_users"`
+	BrowseCacheBytes    int64      `json:"browse_cache_bytes"`
+	WishlistIntervalSec int        `json:"wishlist_interval_sec"`
+	NextWishlistAt      *time.Time `json:"next_wishlist_at,omitempty"`
+	LastScanDurationMs  int64      `json:"last_scan_duration_ms,omitempty"`
+	Goroutines          int        `json:"goroutines"`
+	HeapAllocBytes      uint64     `json:"heap_alloc_bytes"`
 }
 
 // SearchSessionDTO describes an outbound search session.
 type SearchSessionDTO struct {
-	ID        string    `json:"id"`
-	Token     uint32    `json:"token"`
-	Query     string    `json:"query"`
-	Mode      string    `json:"mode"`
-	Idle      bool      `json:"idle"`
-	Revision  uint64    `json:"revision"`
-	HitCount  int       `json:"hit_count"`
-	PeerCount int       `json:"peer_count"`
-	CreatedAt time.Time `json:"created_at"`
-	LastHitAt time.Time `json:"last_hit_at"`
+	ID               string    `json:"id"`
+	Token            uint32    `json:"token"`
+	Query            string    `json:"query"`
+	Mode             string    `json:"mode"`
+	Idle             bool      `json:"idle"`
+	Revision         uint64    `json:"revision"`
+	HitCount         int       `json:"hit_count"`
+	PeerCount        int       `json:"peer_count"`
+	PreferredMatches int       `json:"preferred_matches"`
+	CreatedAt        time.Time `json:"created_at"`
+	LastHitAt        time.Time `json:"last_hit_at"`
 }
 
 // StartSearchRequest starts a new outbound search.
@@ -352,6 +395,7 @@ type SearchResultsQuery struct {
 	Ext           string
 	RequireExt    string
 	Rank          string
+	RankCutoff    int
 	Query         string
 	MinBitrate    uint32
 	MinSize       uint64
@@ -378,6 +422,7 @@ type SearchHitDTO struct {
 	BitDepth      uint8  `json:"bit_depth"`
 	IsVBR         bool   `json:"is_vbr"`
 	IsPrivate     bool   `json:"is_private"`
+	IsPreferred   bool   `json:"is_preferred"`
 }
 
 // SearchResultsPage contains paginated outbound search results.
@@ -403,6 +448,7 @@ type SearchFolderGroupDTO struct {
 	IsPrivate       bool           `json:"is_private"`
 	HasLog          bool           `json:"has_log"`
 	HasMixedFormats bool           `json:"has_mixed_formats"`
+	IsPreferred     bool           `json:"is_preferred"`
 	Files           []SearchHitDTO `json:"files"`
 }
 
@@ -422,6 +468,7 @@ type SearchUserGroupDTO struct {
 	SampleRate    uint32                 `json:"sample_rate"`
 	BitDepth      uint8                  `json:"bit_depth"`
 	IsVBR         bool                   `json:"is_vbr"`
+	IsPreferred   bool                   `json:"is_preferred"`
 	Folders       []SearchFolderGroupDTO `json:"folders"`
 }
 
@@ -439,11 +486,25 @@ type SearchGroupedResultsPage struct {
 
 // WishlistDTO represents a saved wishlist query.
 type WishlistDTO struct {
-	ID         string    `json:"id"`
-	Query      string    `json:"query"`
-	AutoSearch bool      `json:"auto_search"`
-	FilterJSON string    `json:"filter_json"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID               string     `json:"id"`
+	Query            string     `json:"query"`
+	AutoSearch       bool       `json:"auto_search"`
+	FilterJSON       string     `json:"filter_json"`
+	CreatedAt        time.Time  `json:"created_at"`
+	SessionID        string     `json:"session_id,omitempty"`
+	HitCount         int        `json:"hit_count"`
+	PeerCount        int        `json:"peer_count"`
+	PreferredMatches int        `json:"preferred_matches"`
+	Revision         uint64     `json:"revision"`
+	LastHitAt        *time.Time `json:"last_hit_at,omitempty"`
+	Deleted          bool       `json:"deleted,omitempty"`
+}
+
+// WishlistListMeta summarizes wishlist runner scheduling state.
+type WishlistListMeta struct {
+	Items       []WishlistDTO `json:"items"`
+	IntervalSec int           `json:"interval_sec"`
+	NextRunAt   *time.Time    `json:"next_run_at,omitempty"`
 }
 
 // CreateWishlistRequest creates or updates a wishlist entry.
@@ -616,6 +677,7 @@ type SearchService interface {
 	ListWishlists(ctx context.Context) ([]WishlistDTO, error)
 	UpsertWishlist(ctx context.Context, req CreateWishlistRequest) (WishlistDTO, error)
 	DeleteWishlist(ctx context.Context, id string) error
+	OpenWishlistSearch(ctx context.Context, id string) (SearchSessionDTO, error)
 
 	ListHistory(ctx context.Context, limit int) ([]SearchHistoryDTO, error)
 	DeleteHistory(ctx context.Context, query string) error
@@ -658,15 +720,26 @@ type PeerService interface {
 	GetPeerPicture(ctx context.Context, username string) ([]byte, string, error)
 }
 
+// DiagnosticsService provides runtime daemon metrics.
+type DiagnosticsService interface {
+	Runtime(ctx context.Context) RuntimeDiagnosticsDTO
+}
+
+// WishlistScheduleProvider optionally supplies wishlist auto-search cadence to list-wishlists.
+type WishlistScheduleProvider interface {
+	WishlistSchedule(ctx context.Context) (intervalSec int, nextRunAt *time.Time)
+}
+
 // Dependencies holds the service implementations wired into the HTTP API.
 type Dependencies struct {
-	Broker    *events.Broker
-	Transfers *transfers.Manager
-	Conn      ConnectionService
-	Config    ConfigService
-	Shares    ShareService
-	Search    SearchService
-	Browse    BrowseService
-	Chat      ChatService
-	Peers     PeerService
+	Broker      *events.Broker
+	Transfers   *transfers.Manager
+	Conn        ConnectionService
+	Config      ConfigService
+	Shares      ShareService
+	Search      SearchService
+	Browse      BrowseService
+	Chat        ChatService
+	Peers       PeerService
+	Diagnostics DiagnosticsService
 }

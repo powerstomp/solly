@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { cubicOut } from 'svelte/easing';
   import { fly, slide } from 'svelte/transition';
   import { Debounced, onClickOutside, PressedKeys, resource, watch } from 'runed';
@@ -10,6 +11,8 @@
     Filter,
     FolderSearch,
     History,
+    Layers,
+    List,
     LoaderCircle,
     RefreshCw,
     RotateCcw,
@@ -30,12 +33,8 @@
   import { unwrap } from '$lib/api/client';
   import {
     listSearchGroupedResults,
-    listSearchHistory,
     listSearchResults,
-    listSearches,
     startSearch,
-    stopSearch,
-    upsertWishlist,
   } from '$lib/api/generated/sdk.gen';
   import type {
     SearchFolderGroupDto,
@@ -48,6 +47,7 @@
   import { layout } from '$lib/stores/layout.svelte';
   import { uiPrefs } from '$lib/stores/preferences.svelte';
   import { router } from '$lib/stores/router.svelte';
+  import { searchStateContext } from '$lib/stores/searchState.svelte';
   import { useSseEvent } from '$lib/stores/sseHooks';
   import { toasts } from '$lib/stores/toast.svelte';
   import { transfersStore } from '$lib/stores/transfers.svelte';
@@ -81,7 +81,17 @@
     'other-lossy': { ext: 'opus,ogg,aac,m4a' },
   };
 
+  const searchState = searchStateContext.get();
+
   let activeId = $state<string>(router.current.params['id'] ?? '');
+
+  onMount(() => {
+    searchState.onSearchRoute = true;
+    void searchState.sessionsRes.refetch();
+    return () => {
+      searchState.onSearchRoute = false;
+    };
+  });
 
   let queryInput = $state('');
   let modeInput = $state<NonNullable<StartSearchRequest['mode']>>('global');
@@ -158,6 +168,7 @@
         filterRequireExt,
         uiPrefs.searchLayout,
         uiPrefs.rankSpec,
+        uiPrefs.rankCutoff,
       ] as const,
     () => {
       offset = 0;
@@ -166,48 +177,31 @@
     { lazy: true },
   );
 
-  const sessionsRes = resource(
-    () => null,
-    async (_v, _prev, { signal }) => {
-      const res = await unwrap(listSearches({ signal }));
-      const items = res.items ?? [];
-      if (!activeId || !items.some((s) => s.id === activeId)) {
-        activeId = items[0]?.id ?? '';
+  let sessions = $derived(searchState.sessions);
+  let sessionsLoading = $derived(
+    searchState.sessionsRes.loading && searchState.sessions.length === 0,
+  );
+  let historyItems = $derived(searchState.recentHistoryPills);
+
+  watch(
+    () => [router.current.params['id'] ?? '', sessions] as const,
+    ([routeId, list]) => {
+      if (routeId && list.some((s) => s.id === routeId)) {
+        if (activeId !== routeId) {
+          activeId = routeId;
+        }
+      } else if (!activeId || !list.some((s) => s.id === activeId)) {
+        activeId = list[0]?.id ?? '';
       }
-      return items;
-    },
-    { once: true },
-  );
-
-  let sessions = $derived(sessionsRes.current ?? []);
-  let sessionsLoading = $derived(sessionsRes.loading && !sessionsRes.current);
-
-  const historyRes = resource(
-    () => showHistory,
-    async (open, _prev, { signal }) => {
-      if (!open) return [];
-      const res = await unwrap(listSearchHistory({ query: { limit: 30 }, signal }));
-      return res.items ?? [];
+      searchState.activeSearchId = activeId;
+      const cur = list.find((s) => s.id === activeId);
+      if (cur) {
+        searchState.markSessionSeen(cur.id, cur.hit_count);
+      }
     },
   );
-
-  let historyItems = $derived(historyRes.current ?? []);
 
   useSseEvent('search.updated', (ev) => {
-    const idx = sessions.findIndex((s) => s.id === ev.search_id);
-    if (idx >= 0) {
-      const next = sessions.slice();
-      next[idx] = {
-        ...next[idx]!,
-        hit_count: ev.hit_count,
-        peer_count: ev.peer_count,
-        revision: ev.revision,
-        idle: ev.idle,
-      };
-      sessionsRes.mutate(next);
-    } else {
-      void sessionsRes.refetch();
-    }
     if (ev.search_id === activeId) {
       const isEmpty =
         uiPrefs.searchLayout === 'grouped' ? userGroups.length === 0 : flatRows.length === 0;
@@ -227,6 +221,9 @@
 
   function applyPendingUpdates(): void {
     hasPendingUpdates = false;
+    if (activeSession) {
+      searchState.markSessionSeen(activeSession.id, activeSession.hit_count);
+    }
     if (uiPrefs.searchLayout === 'grouped') {
       void groupedRes.refetch();
     } else {
@@ -240,6 +237,7 @@
     sort: SortCol;
     dir: 'asc' | 'desc';
     rank: string;
+    rank_cutoff: number;
     q: string;
     ext: string;
     require_ext: string;
@@ -251,6 +249,7 @@
       limit: params.limit,
       ...(params.sort ? { sort: params.sort, dir: params.dir } : {}),
       ...(params.sort === 'rank' && params.rank ? { rank: params.rank } : {}),
+      rank_cutoff: params.rank_cutoff,
       ...(params.q ? { q: params.q } : {}),
       ...(params.ext ? { ext: params.ext } : {}),
       ...(params.require_ext ? { require_ext: params.require_ext } : {}),
@@ -269,6 +268,7 @@
             sort: sortBy,
             dir: sortDir,
             rank: uiPrefs.rankSpec,
+            rank_cutoff: uiPrefs.rankCutoff,
             q: filterQ,
             ext: filterFormat,
             require_ext: filterRequireExt,
@@ -298,6 +298,7 @@
             sort: sortBy,
             dir: sortDir,
             rank: uiPrefs.rankSpec,
+            rank_cutoff: uiPrefs.rankCutoff,
             q: filterQ,
             ext: filterFormat,
             require_ext: filterRequireExt,
@@ -338,7 +339,8 @@
       if (modeInput === 'user' && targetInput.trim()) body.username = targetInput.trim();
 
       const sess = await unwrap(startSearch({ body }));
-      sessionsRes.mutate([sess, ...sessions.filter((s) => s.id !== sess.id)]);
+      searchState.upsertSession(sess);
+      void searchState.historyRes.refetch();
       selectTab(sess.id);
       queryInput = '';
       showHistory = false;
@@ -350,20 +352,19 @@
   }
 
   async function handleCloseTab(id: string): Promise<void> {
-    try {
-      await unwrap(stopSearch({ path: { id } }));
-      const next = sessions.filter((s) => s.id !== id);
-      sessionsRes.mutate(next);
-      if (activeId === id) {
-        selectTab(next[0]?.id ?? '');
-      }
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to stop search');
+    const ok = await searchState.closeSession(id);
+    if (ok && activeId === id) {
+      selectTab(searchState.sessions[0]?.id ?? '');
     }
   }
 
   function selectTab(id: string): void {
     activeId = id;
+    searchState.activeSearchId = id;
+    const sess = searchState.sessions.find((s) => s.id === id);
+    if (sess) {
+      searchState.markSessionSeen(sess.id, sess.hit_count);
+    }
     offset = 0;
     resultsAtTop = true;
     hasPendingUpdates = false;
@@ -372,15 +373,8 @@
     router.navigate('search', id ? { id } : undefined, true);
   }
 
-  async function handleSaveWishlist(): Promise<void> {
-    const active = sessions.find((s) => s.id === activeId);
-    if (!active) return;
-    try {
-      await unwrap(upsertWishlist({ body: { query: active.query, auto_search: true } }));
-      toasts.success(`Saved "${active.query}" to wishlists`);
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to save wishlist');
-    }
+  async function handleToggleWishlist(query: string): Promise<void> {
+    await searchState.toggleWishlistQuery(query);
   }
 
   function handleSort(col: string): void {
@@ -562,7 +556,6 @@
       <option value="buddy">Buddies</option>
       <option value="room">Room</option>
       <option value="user">User</option>
-      <option value="wishlist">Wishlist</option>
     </select>
 
     {#if modeInput === 'room' || modeInput === 'user'}
@@ -599,16 +592,23 @@
   <SearchSessionTabs
     {showHistory}
     {historyItems}
+    historyTotal={searchState.history.length}
     {sessions}
     {activeId}
-    hasActiveSession={Boolean(activeSession)}
+    isWishlisted={(q) => searchState.isWishlistedQuery(q)}
+    unseenHits={(s) => searchState.unseenHitsFor(s)}
+    hasPreferredAlert={(s) => searchState.hasUnseenPreferred(s)}
     onPickHistory={(q) => {
       queryInput = q;
       showHistory = false;
     }}
+    onOpenAllHistory={() => {
+      showHistory = false;
+      router.navigate('wishlists');
+    }}
     onSelectTab={selectTab}
     onCloseTab={handleCloseTab}
-    onSaveWishlist={handleSaveWishlist}
+    onToggleWishlist={handleToggleWishlist}
   />
 
   {#if activeSession}
@@ -661,6 +661,31 @@
         {/if}
 
         <div class="filter-spacer"></div>
+
+        <div class="layout-switch" role="group" aria-label="Results layout">
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost layout-btn"
+            class:active={uiPrefs.searchLayout === 'grouped'}
+            aria-pressed={uiPrefs.searchLayout === 'grouped'}
+            title="Group results by user and folder (releases)"
+            onclick={() => uiPrefs.setSearchLayout('grouped')}
+          >
+            <Layers size={12} />
+            {#if !layout.isMobile}Grouped{/if}
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost layout-btn"
+            class:active={uiPrefs.searchLayout === 'flat'}
+            aria-pressed={uiPrefs.searchLayout === 'flat'}
+            title="Flat table of individual files (tracks)"
+            onclick={() => uiPrefs.setSearchLayout('flat')}
+          >
+            <List size={12} />
+            {#if !layout.isMobile}Flat{/if}
+          </button>
+        </div>
 
         <div class="sort-pair">
           <select
@@ -894,6 +919,7 @@
         <DataTable
           rows={flatRows}
           rowKey={(h, i) => `${h.username}:${h.virt_path}:${i}`}
+          rowClass={(h) => (h.is_preferred ? 'preferred-match' : '')}
           {columns}
           {sortBy}
           {sortDir}
@@ -1038,6 +1064,28 @@
     align-items: center;
     gap: 0.25rem;
     flex-shrink: 0;
+  }
+
+  .layout-switch {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.1rem;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sm);
+    background-color: var(--color-bg);
+    flex-shrink: 0;
+  }
+
+  .layout-btn {
+    min-height: 1.65rem;
+    padding: 0.15rem 0.45rem;
+    border: none;
+    color: var(--color-text-muted);
+  }
+
+  .layout-btn.active {
+    background-color: var(--color-accent-soft);
+    color: var(--color-accent);
   }
 
   .filter-spacer {

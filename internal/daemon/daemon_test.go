@@ -988,6 +988,34 @@ func TestDaemonPersistsAndRestoresWishlistResults(t *testing.T) {
 	if left, err := d2.db.ListWishlistResults(ctx, "w1"); err != nil || len(left) != 0 {
 		t.Fatalf("expected persisted results cleared by StopSearch, got (%d, %v)", len(left), err)
 	}
+
+	// UpsertWishlist without ID on an existing query is idempotent (reuses existing ID).
+	svc := searchService{d: d2}
+	autoOff := false
+	updatedW, err := svc.UpsertWishlist(ctx, api.CreateWishlistRequest{
+		Query:      "overtkill genestealer",
+		AutoSearch: &autoOff,
+	})
+	if err != nil {
+		t.Fatalf("idempotent UpsertWishlist failed: %v", err)
+	}
+	if updatedW.ID != "w1" || updatedW.AutoSearch {
+		t.Fatalf("expected reused ID w1 and auto_search=false, got %+v", updatedW)
+	}
+	opened, err := svc.OpenWishlistSearch(ctx, "w1")
+	if err != nil {
+		t.Fatalf("OpenWishlistSearch failed: %v", err)
+	}
+	if opened.ID != "wishlist-w1" || opened.Query != "overtkill genestealer" {
+		t.Fatalf("unexpected OpenWishlistSearch result: %+v", opened)
+	}
+
+	// Inbound query rate and runtime diagnostics report cleanly.
+	d2.inboundStats.recordQuery(time.Now().Unix())
+	diag := (diagnosticsService{d: d2}).Runtime(ctx)
+	if diag.InboundQueriesTotal == 0 || diag.InboundQueriesPerS <= 0 || diag.Goroutines <= 0 {
+		t.Fatalf("unexpected runtime diagnostics: %+v", diag)
+	}
 }
 
 func TestSearchEvalDecoupledFromSendQueue(t *testing.T) {

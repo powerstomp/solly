@@ -137,6 +137,35 @@ export function formatTimestamp(ts: string | number | undefined | null): string 
   return formatDateTime(ts);
 }
 
+export function formatDurationMs(ms: number | undefined | null): string {
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) return '<1ms';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const secs = ms / 1000;
+  if (secs < 60) return `${secs.toFixed(secs >= 10 ? 0 : 1)}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = Math.round(secs % 60);
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+}
+
+export function formatIntervalSec(sec: number | undefined | null): string {
+  if (sec == null || !Number.isFinite(sec) || sec <= 0) return 'Off';
+  if (sec < 60) return `${Math.round(sec)}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+}
+
+export function formatCountdown(
+  ts: string | number | undefined | null,
+  now: Date = new Date(),
+): string {
+  const date = parseTimestamp(ts);
+  if (!date) return '';
+  const diffSec = Math.max(0, Math.ceil((date.getTime() - now.getTime()) / 1000));
+  if (diffSec === 0) return 'soon';
+  return formatIntervalSec(diffSec);
+}
+
 export function basenameVirtPath(virtPath: string): string {
   const normalized = virtPath.replaceAll('\\', '/');
   const idx = normalized.lastIndexOf('/');

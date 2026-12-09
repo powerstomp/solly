@@ -505,17 +505,21 @@ func (a searchEventAdapter) Publish(typ events.Type, payload any) {
 	if typ == events.TypeSearchUpdated {
 		if ev, ok := payload.(search.UpdatedEvent); ok {
 			var query string
+			var prefMatches int
 			if sess, found := a.d.searchMgr.Get(ev.SessionID); found {
 				query = sess.Summary().Query
+				cfg := a.d.snapshotConfig()
+				prefMatches = sess.PreferredMatchCount(cfg.SearchRankSpec, cfg.SearchRankCutoff, a.d.policy.IsBuddy)
 			}
 			a.d.broker.Publish(typ, events.SearchUpdatedPayload{
-				SearchID:  ev.SessionID,
-				Token:     ev.Token,
-				Query:     query,
-				HitCount:  ev.HitCount,
-				PeerCount: ev.PeerCount,
-				Revision:  ev.Revision,
-				Idle:      ev.Idle,
+				SearchID:         ev.SessionID,
+				Token:            ev.Token,
+				Query:            query,
+				HitCount:         ev.HitCount,
+				PeerCount:        ev.PeerCount,
+				PreferredMatches: prefMatches,
+				Revision:         ev.Revision,
+				Idle:             ev.Idle,
 			})
 			if ev.Idle && ev.HitCount > 0 && strings.HasPrefix(ev.SessionID, wishlistSessionPrefix) {
 				a.d.wishlist.SchedulePersist(ev.SessionID)

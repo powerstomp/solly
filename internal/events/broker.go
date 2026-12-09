@@ -48,13 +48,14 @@ type Event struct {
 
 // SearchUpdatedPayload summarizes an outbound search update.
 type SearchUpdatedPayload struct {
-	SearchID  string `json:"search_id"`
-	Token     uint32 `json:"token"`
-	Query     string `json:"query"`
-	HitCount  int    `json:"hit_count"`
-	PeerCount int    `json:"peer_count"`
-	Revision  uint64 `json:"revision"`
-	Idle      bool   `json:"idle"`
+	SearchID         string `json:"search_id"`
+	Token            uint32 `json:"token"`
+	Query            string `json:"query"`
+	HitCount         int    `json:"hit_count"`
+	PeerCount        int    `json:"peer_count"`
+	PreferredMatches int    `json:"preferred_matches"`
+	Revision         uint64 `json:"revision"`
+	Idle             bool   `json:"idle"`
 }
 
 // TransferPayload summarizes a single transfer state or progress snapshot.

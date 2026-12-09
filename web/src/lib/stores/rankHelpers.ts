@@ -12,6 +12,7 @@ export interface RankRule {
 export interface SearchRankConfig {
   formats: string;
   bitDepth: BitDepthPreference;
+  matchCutoff: number;
   rules: RankRule[];
 }
 
@@ -38,6 +39,7 @@ export function createDefaultRankConfig(): SearchRankConfig {
   return {
     formats: DEFAULT_FORMATS_TEXT,
     bitDepth: '16',
+    matchCutoff: 1,
     rules: DEFAULT_RULE_ORDER.map((r) => ({ ...r })),
   };
 }
@@ -92,11 +94,88 @@ export function normalizeRankConfig(raw?: Partial<SearchRankConfig> | null): Sea
     }
   }
 
+  const enabledCount = rules.filter((r) => r.enabled).length;
+  const rawCutoff =
+    typeof raw.matchCutoff === 'number' && Number.isFinite(raw.matchCutoff)
+      ? Math.round(raw.matchCutoff)
+      : fallback.matchCutoff;
   return {
     formats: typeof raw.formats === 'string' ? raw.formats : fallback.formats,
     bitDepth: raw.bitDepth === '24' ? '24' : '16',
+    matchCutoff: Math.max(0, Math.min(enabledCount, rawCutoff)),
     rules,
   };
+}
+
+export function parseRankSpec(spec: string, matchCutoff = 1): SearchRankConfig {
+  const trimmed = spec.trim();
+  if (!trimmed) {
+    return normalizeRankConfig({ ...createDefaultRankConfig(), matchCutoff });
+  }
+  const seen = new Set<RankRuleId>();
+  const rules: RankRule[] = [];
+  let formats = DEFAULT_FORMATS_TEXT;
+  let bitDepth: BitDepthPreference = '16';
+
+  for (const rawTok of trimmed.split(',')) {
+    const tok = rawTok.trim().toLowerCase();
+    if (!tok) continue;
+    if (tok.startsWith('format:')) {
+      const list = parsePreferredFormats(tok.slice('format:'.length).replaceAll('|', ','));
+      if (list.length > 0) {
+        formats = list.join(', ');
+      }
+      if (!seen.has('format')) {
+        seen.add('format');
+        rules.push({ id: 'format', enabled: true });
+      }
+    } else if (tok.startsWith('bitdepth:')) {
+      const mode = tok.slice('bitdepth:'.length);
+      bitDepth = mode.startsWith('24') || mode.includes('hi') ? '24' : '16';
+      if (!seen.has('bitdepth')) {
+        seen.add('bitdepth');
+        rules.push({ id: 'bitdepth', enabled: true });
+      }
+    } else if (tok === 'log' || tok === 'has_log') {
+      if (!seen.has('log')) {
+        seen.add('log');
+        rules.push({ id: 'log', enabled: true });
+      }
+    } else if (tok === 'buddy' || tok === 'buddies' || tok === 'is_buddy') {
+      if (!seen.has('buddy')) {
+        seen.add('buddy');
+        rules.push({ id: 'buddy', enabled: true });
+      }
+    } else if (tok === 'slot' || tok === 'free_slot') {
+      if (!seen.has('slot')) {
+        seen.add('slot');
+        rules.push({ id: 'slot', enabled: true });
+      }
+    } else if (tok === 'speed') {
+      if (!seen.has('speed')) {
+        seen.add('speed');
+        rules.push({ id: 'speed', enabled: true });
+      }
+    } else if (tok === 'queue') {
+      if (!seen.has('queue')) {
+        seen.add('queue');
+        rules.push({ id: 'queue', enabled: true });
+      }
+    }
+  }
+
+  for (const def of DEFAULT_RULE_ORDER) {
+    if (!seen.has(def.id)) {
+      rules.push({ id: def.id, enabled: false });
+    }
+  }
+
+  return normalizeRankConfig({
+    formats,
+    bitDepth,
+    matchCutoff,
+    rules,
+  });
 }
 
 export function normalizeUiPreferences(raw?: Partial<UiPreferences> | null): UiPreferences {

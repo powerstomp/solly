@@ -15,7 +15,10 @@
   import { buildHref, router, type RouteId } from '$lib/stores/router.svelte';
   import { chatNotify } from '$lib/stores/chatNotify.svelte';
   import { layout, ROUTE_NAV_ITEMS } from '$lib/stores/layout.svelte';
+  import { searchStateContext } from '$lib/stores/searchState.svelte';
   import { daemonStatus } from '$lib/stores/status.svelte';
+
+  const searchState = searchStateContext.get();
 
   let activeTransferCount = $derived(
     daemonStatus.data.active_downloads + daemonStatus.data.active_uploads,
@@ -72,10 +75,16 @@
         >
           <span class="nav-icon">{@render navIcon(item.id)}</span>
           <span class="nav-label">{item.label}</span>
-          {#if item.id === 'transfers' && activeTransferCount > 0}
+          {#if item.id === 'search' && searchState.backgroundSearchAlertCount > 0}
+            <span class="badge badge-accent tabular-nums">
+              {searchState.backgroundSearchAlertCount}
+            </span>
+          {:else if item.id === 'transfers' && activeTransferCount > 0}
             <span class="badge badge-accent tabular-nums">{activeTransferCount}</span>
           {:else if item.id === 'chat' && chatNotify.totalUnread > 0}
             <span class="badge badge-accent tabular-nums">{chatNotify.totalUnread}</span>
+          {:else if item.id === 'wishlists' && searchState.wishlistUnseenCount > 0}
+            <span class="badge badge-accent tabular-nums">{searchState.wishlistUnseenCount}</span>
           {:else if item.id === 'shares' && daemonStatus.data.shares_scanning}
             <span class="pulse-dot scan-dot" title="Scanning shares">
               <span class="sr-only">Scanning shares</span>

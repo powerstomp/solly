@@ -24,6 +24,7 @@
     sortDir?: 'asc' | 'desc';
     onSort?: (sortKey: string) => void;
     onRowDoubleClick?: (row: T) => void;
+    rowClass?: (row: T) => string;
     mobileCard?: Snippet<[T]>;
     emptyText?: string;
     loading?: boolean;
@@ -39,6 +40,7 @@
     sortDir = 'asc',
     onSort,
     onRowDoubleClick,
+    rowClass,
     mobileCard,
     emptyText = 'No items',
     loading = false,
@@ -77,7 +79,7 @@
       {:else}
         <div class="mobile-cards">
           {#each rows as row, index (rowKey(row, index))}
-            <div class="mobile-card panel">
+            <div class="mobile-card panel {rowClass?.(row) ?? ''}">
               {@render mobileCard(row)}
             </div>
           {/each}
@@ -129,7 +131,7 @@
             </tr>
           {:else}
             {#each rows as row, index (rowKey(row, index))}
-              <tr ondblclick={() => onRowDoubleClick?.(row)}>
+              <tr class={rowClass?.(row) ?? ''} ondblclick={() => onRowDoubleClick?.(row)}>
                 {#each columns as col (col.key)}
                   <td class:align-right={col.align === 'right'}>
                     {@render col.cell(row)}

@@ -19,6 +19,7 @@ type FolderGroup struct {
 	IsPrivate       bool         `json:"is_private"`
 	HasLog          bool         `json:"has_log"`
 	HasMixedFormats bool         `json:"has_mixed_formats"`
+	IsPreferred     bool         `json:"is_preferred"`
 	Files           []ResultItem `json:"files"`
 }
 
@@ -38,6 +39,7 @@ type UserGroup struct {
 	SampleRate    uint32        `json:"sample_rate"`
 	BitDepth      uint8         `json:"bit_depth"`
 	IsVBR         bool          `json:"is_vbr"`
+	IsPreferred   bool          `json:"is_preferred"`
 	Folders       []FolderGroup `json:"folders"`
 }
 
@@ -58,9 +60,11 @@ type folderNode struct {
 	folderID        uint32
 	totalSize       uint64
 	bestHit         uint32
+	firstAudioExt   uint16
 	isPrivate       bool
 	hasLog          bool
 	hasMixedFormats bool
+	isPreferred     bool
 	hitHead         int32
 	fileCount       int32
 	nextFolder      int32
@@ -69,6 +73,7 @@ type folderNode struct {
 type userNode struct {
 	peerID      uint32
 	isBuddy     bool
+	isPreferred bool
 	folderHead  int32
 	bestFolder  int32
 	folderCount int
@@ -78,18 +83,15 @@ type userNode struct {
 	bestDur     uint32
 }
 
-// QueryGroupedResults filters matching hits and aggregates them by user and folder
-// using flat index slabs indexed by deduplicated FolderID so 100k+ hit sessions
-// group without string hashing or allocations.
 func (s *Session) QueryGroupedResults(params QueryParams) GroupedQueryResult {
 	cf := compileFilter(params)
 	useRank := params.Sort == SortRank
 	var ranker compiledRanker
-	if useRank {
-		ranker = compileRanker(params.Rank)
+	if useRank || params.RankCutoff > 0 {
+		ranker = compileRankerWithCutoff(params.Rank, params.RankCutoff)
 	}
 	snap := s.snapshot()
-	companions := scanFolderCompanions(&snap, params.RequireExts, true, true)
+	companions := scanFolderCompanions(&snap, params.RequireExts, true)
 	peerBuddies := resolvePeerBuddies(snap.peers, params.IsBuddy)
 
 	userIndex := make([]int32, len(snap.peers))
@@ -146,13 +148,12 @@ func (s *Session) QueryGroupedResults(params QueryParams) GroupedQueryResult {
 			fi = int32(len(folderSlab))
 			folderIndex[h.FolderID] = fi
 			folderSlab = append(folderSlab, folderNode{
-				folderID:        h.FolderID,
-				bestHit:         uint32(i),
-				isPrivate:       h.isPrivate(),
-				hasLog:          companions.folderHasLog(h.FolderID),
-				hasMixedFormats: companions.folderHasMixedAudio(h.FolderID),
-				hitHead:         -1,
-				nextFolder:      u.folderHead,
+				folderID:   h.FolderID,
+				bestHit:    uint32(i),
+				isPrivate:  h.isPrivate(),
+				hasLog:     companions.folderHasLog(h.FolderID),
+				hitHead:    -1,
+				nextFolder: u.folderHead,
 			})
 			u.folderHead = fi
 			u.folderCount++
@@ -161,6 +162,18 @@ func (s *Session) QueryGroupedResults(params QueryParams) GroupedQueryResult {
 		fg.totalSize += h.Size
 		if h.isPrivate() {
 			fg.isPrivate = true
+		}
+		if h.ExtID < 0xffff && isAudioFormatExt(snap.extString(h.ExtID)) {
+			marker := h.ExtID + 1
+			if fg.firstAudioExt == 0 {
+				fg.firstAudioExt = marker
+			} else if fg.firstAudioExt != marker {
+				fg.hasMixedFormats = true
+			}
+		}
+		if ranker.matchesCutoff(&snap, h, p, fg.hasLog, u.isBuddy) {
+			fg.isPreferred = true
+			u.isPreferred = true
 		}
 		if fg.fileCount == 0 || isBetterFolderHit(&snap, useRank, ranker, h, snap.hits[fg.bestHit]) {
 			fg.bestHit = uint32(i)
@@ -278,6 +291,12 @@ func compareFolderNodes(
 		); c != 0 {
 			return c
 		}
+		if c := compareBoolBest(!fa.hasMixedFormats, !fb.hasMixedFormats); c != 0 {
+			return c
+		}
+		if c := compareBoolBest(fa.fileCount > 1, fb.fileCount > 1); c != 0 {
+			return c
+		}
 		return compareFoldBytes(snap.dirBytes(fa.folderID), snap.dirBytes(fb.folderID))
 	}
 	if c := compareHitQuality(snap.hits[fb.bestHit], snap.hits[fa.bestHit]); c != 0 {
@@ -301,6 +320,12 @@ func compareRankedUsers(
 		snap.hits[fa.bestHit], pa, fa.hasLog, a.isBuddy,
 		snap.hits[fb.bestHit], pb, fb.hasLog, b.isBuddy,
 	); c != 0 {
+		return c
+	}
+	if c := compareBoolBest(!fa.hasMixedFormats, !fb.hasMixedFormats); c != 0 {
+		return c
+	}
+	if c := compareBoolBest(fa.fileCount > 1, fb.fileCount > 1); c != 0 {
 		return c
 	}
 	return compareFoldString(pa.Username, pb.Username)
@@ -404,8 +429,10 @@ func buildUserGroupFromSlabs(
 
 		files := make([]ResultItem, len(hitIDs))
 		for j, hid := range hitIDs {
-			it := makeResultItem(snap, snap.hits[hid], p)
+			h := snap.hits[hid]
+			it := makeResultItem(snap, h, p)
 			it.IsBuddy = u.isBuddy
+			it.IsPreferred = ranker.matchesCutoff(snap, h, p, fg.hasLog, u.isBuddy)
 			files[j] = it
 		}
 
@@ -421,6 +448,7 @@ func buildUserGroupFromSlabs(
 			IsPrivate:       fg.isPrivate,
 			HasLog:          fg.hasLog,
 			HasMixedFormats: fg.hasMixedFormats,
+			IsPreferred:     fg.isPreferred,
 			Files:           files,
 		}
 	}
@@ -440,6 +468,7 @@ func buildUserGroupFromSlabs(
 		SampleRate:    best.SampleRate,
 		BitDepth:      best.BitDepth,
 		IsVBR:         best.isVBR(),
+		IsPreferred:   u.isPreferred,
 		Folders:       folders,
 	}
 }

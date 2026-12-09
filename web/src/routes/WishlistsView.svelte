@@ -1,123 +1,102 @@
 <script lang="ts">
-  import { resource, watch } from 'runed';
+  import { useInterval } from 'runed';
   import { LoaderCircle, Play, Plus, Trash2 } from '@lucide/svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
   import { unwrap } from '$lib/api/client';
-  import {
-    deleteSearchHistory,
-    deleteWishlist,
-    listSearchHistory,
-    listWishlists,
-    startSearch,
-    upsertWishlist,
-  } from '$lib/api/generated/sdk.gen';
-  import type { SearchHistoryDto, WishlistDto } from '$lib/api/generated/types.gen';
+  import { startSearch } from '$lib/api/generated/sdk.gen';
+  import type { WishlistDto } from '$lib/api/generated/types.gen';
   import { router } from '$lib/stores/router.svelte';
-  import { useSseEvent } from '$lib/stores/sseHooks';
+  import { searchStateContext } from '$lib/stores/searchState.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
-  import { formatDateTime, formatFullDateTime } from '$lib/utils/format';
+  import {
+    formatCountdown,
+    formatDateTime,
+    formatFullDateTime,
+    formatIntervalSec,
+  } from '$lib/utils/format';
+
+  const searchState = searchStateContext.get();
 
   let newQuery = $state('');
   let autoSearch = $state(true);
-  let runningQuery = $state('');
+  let busyKey = $state('');
+  let now = $state(new Date());
 
-  const dataRes = resource(
-    () => null,
-    async (_v, _prev, { signal }) => {
-      const [wRes, hRes] = await Promise.all([
-        unwrap(listWishlists({ signal })),
-        unwrap(listSearchHistory({ query: { limit: 100 }, signal })),
-      ]);
-      return {
-        wishlists: wRes.items ?? ([] as WishlistDto[]),
-        history: hRes.items ?? ([] as SearchHistoryDto[]),
-      };
+  useInterval(5000, {
+    callback: () => {
+      now = new Date();
     },
-    { once: true },
-  );
+  });
 
-  let wishlists = $derived(dataRes.current?.wishlists ?? []);
-  let history = $derived(dataRes.current?.history ?? []);
-  let loading = $derived(dataRes.loading && !dataRes.current);
+  let wishlists = $derived(searchState.wishlists);
+  let history = $derived(searchState.history);
+  let intervalSec = $derived(searchState.wishlistIntervalSec);
+  let nextRunAt = $derived(searchState.wishlistNextRunAt);
+  let loading = $derived(searchState.wishlistsRes.loading && wishlists.length === 0);
 
-  watch(
-    () => dataRes.error,
-    (err) => {
-      if (err) {
-        toasts.error(err instanceof Error ? err.message : 'Failed to load wishlists');
-      }
-    },
-  );
-
-  useSseEvent('wishlist.updated', () => {
-    void dataRes.refetch();
+  let scheduleSummary = $derived.by(() => {
+    if (intervalSec <= 0) return '';
+    const cd = formatCountdown(nextRunAt, now);
+    return cd
+      ? `Every ${formatIntervalSec(intervalSec)} · next ${cd}`
+      : `Every ${formatIntervalSec(intervalSec)}`;
   });
 
   async function addWishlist(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     const q = newQuery.trim();
     if (!q) return;
-    try {
-      await unwrap(upsertWishlist({ body: { query: q, auto_search: autoSearch } }));
+    const saved = await searchState.saveWishlist({ query: q, auto_search: autoSearch });
+    if (saved) {
       newQuery = '';
-      await dataRes.refetch();
       toasts.success(`Added wishlist "${q}"`);
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to add wishlist');
     }
   }
 
   async function toggleAuto(w: WishlistDto): Promise<void> {
-    try {
-      await unwrap(
-        upsertWishlist({
-          body: {
-            id: w.id,
-            query: w.query,
-            auto_search: !w.auto_search,
-            filter_json: w.filter_json,
-          },
-        }),
-      );
-      await dataRes.refetch();
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to update wishlist');
-    }
+    await searchState.saveWishlist({
+      id: w.id,
+      query: w.query,
+      auto_search: !w.auto_search,
+      filter_json: w.filter_json,
+    });
   }
 
   async function removeWishlist(id: string): Promise<void> {
+    await searchState.removeWishlist(id);
+  }
+
+  async function openWishlist(w: WishlistDto): Promise<void> {
+    if (busyKey) return;
+    busyKey = `w:${w.id}`;
     try {
-      await unwrap(deleteWishlist({ path: { id } }));
-      dataRes.mutate({
-        wishlists: wishlists.filter((w) => w.id !== id),
-        history,
-      });
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to delete wishlist');
+      const sess = await searchState.openWishlistTab(w.id);
+      if (sess) {
+        router.navigate('search', { id: sess.id });
+      }
+    } finally {
+      busyKey = '';
     }
   }
 
-  async function runQuery(query: string): Promise<void> {
-    if (runningQuery) return;
-    runningQuery = query;
+  async function runHistoryQuery(query: string): Promise<void> {
+    if (busyKey) return;
+    busyKey = `h:${query}`;
     try {
       const sess = await unwrap(startSearch({ body: { query, mode: 'global' } }));
+      searchState.upsertSession(sess);
+      void searchState.historyRes.refetch();
       router.navigate('search', { id: sess.id });
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to start search');
     } finally {
-      runningQuery = '';
+      busyKey = '';
     }
   }
 
   async function removeHistory(query?: string): Promise<void> {
-    try {
-      await unwrap(deleteSearchHistory(query ? { query: { query } } : undefined));
-      await dataRes.refetch();
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to delete history');
-    }
+    await searchState.removeHistory(query);
   }
 </script>
 
@@ -144,20 +123,37 @@
     <section class="panel list-panel" aria-label="Saved wishlists">
       <header class="panel-header">
         <h2>Wishlists ({wishlists.length})</h2>
+        {#if scheduleSummary}
+          <span class="muted schedule-note tabular-nums">{scheduleSummary}</span>
+        {/if}
       </header>
       {#if loading}
         <LoadingState title="Loading wishlists..." compact />
       {:else}
         <ul class="item-list">
           {#if wishlists.length === 0}
-            <li class="empty">
-              No saved wishlists yet. Add a query above or save one from Search.
-            </li>
+            <li class="empty">No saved wishlists yet. Add a query above or heart a search tab.</li>
           {:else}
             {#each wishlists as w (w.id)}
               <li class="item-row">
                 <div class="item-main">
-                  <strong>{w.query}</strong>
+                  <div class="item-title-line">
+                    <strong>{w.query}</strong>
+                    {#if w.hit_count > 0}
+                      <span
+                        class="badge tabular-nums"
+                        class:badge-accent={w.preferred_matches > 0}
+                        title={w.preferred_matches > 0
+                          ? `${w.preferred_matches} preferred match${w.preferred_matches === 1 ? '' : 'es'}`
+                          : undefined}
+                      >
+                        {w.hit_count.toLocaleString()} hit{w.hit_count === 1 ? '' : 's'}
+                        {#if w.preferred_matches > 0}
+                          · {w.preferred_matches} match
+                        {/if}
+                      </span>
+                    {/if}
+                  </div>
                   <span class="muted">
                     Created
                     <time datetime={w.created_at} title={formatFullDateTime(w.created_at)}>
@@ -178,12 +174,12 @@
                   <button
                     type="button"
                     class="btn btn-sm btn-primary btn-icon"
-                    title="Search now"
-                    aria-label="Search {w.query} now"
-                    disabled={runningQuery === w.query}
-                    onclick={() => runQuery(w.query)}
+                    title={w.hit_count > 0 ? 'View results in Search' : 'Search now'}
+                    aria-label="Open wishlist {w.query}"
+                    disabled={busyKey === `w:${w.id}`}
+                    onclick={() => openWishlist(w)}
                   >
-                    {#if runningQuery === w.query}
+                    {#if busyKey === `w:${w.id}`}
                       <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
                     {:else}
                       <Play size={12} />
@@ -240,10 +236,10 @@
                     class="btn btn-sm btn-primary btn-icon"
                     title="Run search"
                     aria-label="Run search for {h.query}"
-                    disabled={runningQuery === h.query}
-                    onclick={() => runQuery(h.query)}
+                    disabled={busyKey === `h:${h.query}`}
+                    onclick={() => runHistoryQuery(h.query)}
                   >
-                    {#if runningQuery === h.query}
+                    {#if busyKey === `h:${h.query}`}
                       <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
                     {:else}
                       <Play size={12} />
@@ -297,6 +293,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 0.5rem;
     padding: 0.625rem 0.875rem;
     border-bottom: 1px solid var(--color-border);
   }
@@ -305,6 +302,10 @@
     margin: 0;
     font-size: 13.5px;
     font-weight: 600;
+  }
+
+  .schedule-note {
+    font-size: 11.5px;
   }
 
   .item-list {
@@ -329,6 +330,13 @@
     flex-direction: column;
     min-width: 0;
     flex: 1;
+  }
+
+  .item-title-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
   }
 
   .item-actions {

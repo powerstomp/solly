@@ -434,6 +434,21 @@ func TestSearchHistoryWishlistsAndPeers(t *testing.T) {
 		t.Fatalf("expected empty search history, got %+v err=%v", histAfterClear, err)
 	}
 
+	// Search history caps at 100 newest rows.
+	for i := range 110 {
+		ts := time.UnixMilli(int64(2000 + i)).UTC()
+		if err := db.RecordSearchHistory(ctx, fmt.Sprintf("query-%03d", i), ts); err != nil {
+			t.Fatalf("RecordSearchHistory(%d): %v", i, err)
+		}
+	}
+	histCapped, err := db.ListSearchHistory(ctx, 200)
+	if err != nil {
+		t.Fatalf("ListSearchHistory capped: %v", err)
+	}
+	if len(histCapped) != 100 || histCapped[0].Query != "query-109" || histCapped[99].Query != "query-010" {
+		t.Fatalf("unexpected capped history len=%d first=%v last=%v", len(histCapped), histCapped[0], histCapped[len(histCapped)-1])
+	}
+
 	// Wishlists
 	w1 := WishlistEntry{ID: "w1", Query: "autechre amber flac", AutoSearch: true, CreatedAt: time.UnixMilli(1000).UTC()}
 	if err := db.UpsertWishlist(ctx, w1); err != nil {
@@ -442,6 +457,10 @@ func TestSearchHistoryWishlistsAndPeers(t *testing.T) {
 	gotW, ok, err := db.GetWishlist(ctx, "w1")
 	if err != nil || !ok || gotW.FilterJSON != "{}" || !gotW.AutoSearch {
 		t.Fatalf("GetWishlist mismatch: ok=%v err=%v got=%+v", ok, err, gotW)
+	}
+	gotByQ, okByQ, err := db.GetWishlistByQuery(ctx, " autechre amber flac ")
+	if err != nil || !okByQ || gotByQ.ID != "w1" {
+		t.Fatalf("GetWishlistByQuery mismatch: ok=%v err=%v got=%+v", okByQ, err, gotByQ)
 	}
 	// Duplicate query with a different ID violates UNIQUE(query).
 	if err := db.UpsertWishlist(ctx, WishlistEntry{ID: "w2", Query: "autechre amber flac"}); err == nil {

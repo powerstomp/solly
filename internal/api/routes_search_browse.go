@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"github.com/danielgtaylor/huma/v2"
 
@@ -33,6 +34,7 @@ type SearchFilterParams struct {
 	Ext           string `query:"ext"`
 	RequireExt    string `query:"require_ext"`
 	Rank          string `query:"rank"`
+	RankCutoff    int    `query:"rank_cutoff" minimum:"0"`
 	Query         string `query:"q"`
 	MinBitrate    uint32 `query:"min_bitrate"`
 	MinSize       uint64 `query:"min_size"`
@@ -58,6 +60,7 @@ func (p SearchFilterParams) toQuery(offset, limit int, dir string) SearchResults
 		Ext:           p.Ext,
 		RequireExt:    p.RequireExt,
 		Rank:          p.Rank,
+		RankCutoff:    p.RankCutoff,
 		Query:         p.Query,
 		MinBitrate:    p.MinBitrate,
 		MinSize:       p.MinSize,
@@ -92,7 +95,9 @@ type searchGroupedResultsOutput struct {
 
 type listWishlistsOutput struct {
 	Body struct {
-		Items []WishlistDTO `json:"items"`
+		Items       []WishlistDTO `json:"items"`
+		IntervalSec int           `json:"interval_sec"`
+		NextRunAt   *time.Time    `json:"next_run_at,omitempty"`
 	}
 }
 
@@ -306,6 +311,9 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 		}
 		out := &listWishlistsOutput{}
 		out.Body.Items = items
+		if sp, ok := deps.Search.(WishlistScheduleProvider); ok {
+			out.Body.IntervalSec, out.Body.NextRunAt = sp.WishlistSchedule(ctx)
+		}
 		return out, nil
 	})
 
@@ -341,6 +349,23 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 			return nil, mapErr(err)
 		}
 		return okStatus(), nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "open-wishlist-search",
+		Method:      http.MethodPost,
+		Path:        "/api/v1/wishlists/{id}/search",
+		Summary:     "Open or trigger a search session for a saved wishlist",
+		Tags:        []string{"Search"},
+	}, func(ctx context.Context, in *wishlistIDInput) (*searchSessionOutput, error) {
+		if deps.Search == nil {
+			return nil, mapErr(ErrUnavailable)
+		}
+		sess, err := deps.Search.OpenWishlistSearch(ctx, in.ID)
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		return &searchSessionOutput{Body: sess}, nil
 	})
 
 	huma.Register(api, huma.Operation{

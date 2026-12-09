@@ -35,6 +35,10 @@ type sharesOutput struct {
 	Body SharesSummary
 }
 
+type diagnosticsOutput struct {
+	Body RuntimeDiagnosticsDTO
+}
+
 type rescanSharesInput struct {
 	Body struct {
 		Force bool `json:"force,omitempty"`
@@ -164,6 +168,19 @@ func registerSystemRoutes(api huma.API, deps Dependencies) {
 		}
 		return &configOutput{Body: redactConfig(cfg)}, nil
 	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "get-diagnostics",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/diagnostics",
+		Summary:     "Get daemon runtime, network, search, and cache diagnostics",
+		Tags:        []string{"System"},
+	}, func(ctx context.Context, _ *struct{}) (*diagnosticsOutput, error) {
+		if deps.Diagnostics == nil {
+			return nil, mapErr(ErrUnavailable)
+		}
+		return &diagnosticsOutput{Body: deps.Diagnostics.Runtime(ctx)}, nil
+	})
 }
 
 func registerShareRoutes(api huma.API, deps Dependencies) {
@@ -238,6 +255,8 @@ func redactConfig(cfg config.Config) ConfigView {
 		PreferBuddies:           view.PreferBuddies,
 		BuddiesNoLimits:         view.BuddiesNoLimits,
 		DownloadPathTemplate:    view.DownloadPathTemplate,
+		SearchRankSpec:          view.SearchRankSpec,
+		SearchRankCutoff:        view.SearchRankCutoff,
 		AutoBuddyOnDownload:     view.AutoBuddyOnDownload,
 		AutoBuddyNote:           view.AutoBuddyNote,
 		RescanOnStartup:         view.RescanOnStartup,

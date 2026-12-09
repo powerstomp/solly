@@ -17,6 +17,7 @@ describe('SSE helpers', () => {
         query: 'aphex',
         hit_count: 12,
         peer_count: 3,
+        preferred_matches: 2,
         revision: 4,
         idle: false,
       }),
@@ -27,6 +28,7 @@ describe('SSE helpers', () => {
       query: 'aphex',
       hit_count: 12,
       peer_count: 3,
+      preferred_matches: 2,
       revision: 4,
       idle: false,
     });

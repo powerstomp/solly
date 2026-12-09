@@ -132,6 +132,8 @@ export type ConfigPatchRequest = {
     rescan_on_startup?: boolean;
     reveal_buddy_shares?: boolean;
     search_enabled?: boolean;
+    search_rank_cutoff?: number;
+    search_rank_spec?: string;
     server_addr?: string;
     share_filters?: Array<string>;
     shares?: Array<ShareDir>;
@@ -175,6 +177,8 @@ export type ConfigUpdateRequest = {
     rescan_on_startup: boolean;
     reveal_buddy_shares: boolean;
     search_enabled: boolean;
+    search_rank_cutoff?: number;
+    search_rank_spec?: string;
     server_addr: string;
     share_filters: Array<string> | null;
     shares: Array<ShareDir> | null;
@@ -218,6 +222,8 @@ export type ConfigView = {
     rescan_on_startup: boolean;
     reveal_buddy_shares: boolean;
     search_enabled: boolean;
+    search_rank_cutoff: number;
+    search_rank_spec: string;
     server_addr: string;
     share_filters: Array<string> | null;
     shares: Array<ShareDir> | null;
@@ -389,7 +395,9 @@ export type ListWishlistsOutputBody = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
+    interval_sec: number;
     items: Array<WishlistDto> | null;
+    next_run_at?: string;
 };
 
 export type PeerDto = {
@@ -466,6 +474,36 @@ export type RoomsSnapshot = {
     pm_peers: Array<string> | null;
 };
 
+export type RuntimeDiagnosticsDto = {
+    /**
+     * A URL to the JSON Schema for this object.
+     */
+    readonly $schema?: string;
+    active_peers: number;
+    browse_cache_bytes: number;
+    browse_cache_users: number;
+    distrib_branch_level: number;
+    distrib_branch_root?: string;
+    distrib_children: number;
+    goroutines: number;
+    has_distrib_parent: boolean;
+    heap_alloc_bytes: number;
+    inbound_dropped_total: number;
+    inbound_queries_per_sec: number;
+    inbound_queries_total: number;
+    inbound_replies_total: number;
+    inbound_skipped_total: number;
+    is_server_parent: boolean;
+    last_scan_duration_ms?: number;
+    listen_port: number;
+    next_wishlist_at?: string;
+    search_eval_queue: number;
+    search_send_queue: number;
+    search_sessions: number;
+    state: string;
+    wishlist_interval_sec: number;
+};
+
 export type SayRoomInputBody = {
     /**
      * A URL to the JSON Schema for this object.
@@ -483,6 +521,7 @@ export type SearchFolderGroupDto = {
     files: Array<SearchHitDto> | null;
     has_log: boolean;
     has_mixed_formats: boolean;
+    is_preferred: boolean;
     is_private: boolean;
     is_vbr: boolean;
     sample_rate: number;
@@ -518,6 +557,7 @@ export type SearchHitDto = {
     ext: string;
     filename: string;
     is_buddy: boolean;
+    is_preferred: boolean;
     is_private: boolean;
     is_vbr: boolean;
     queue_len: number;
@@ -554,6 +594,7 @@ export type SearchSessionDto = {
     last_hit_at: string;
     mode: string;
     peer_count: number;
+    preferred_matches: number;
     query: string;
     revision: number;
     token: number;
@@ -563,6 +604,7 @@ export type SearchUpdatedPayload = {
     hit_count: number;
     idle: boolean;
     peer_count: number;
+    preferred_matches: number;
     query: string;
     revision: number;
     search_id: string;
@@ -578,6 +620,7 @@ export type SearchUserGroupDto = {
     folder_count: number;
     folders: Array<SearchFolderGroupDto> | null;
     is_buddy: boolean;
+    is_preferred: boolean;
     is_vbr: boolean;
     queue_len: number;
     sample_rate: number;
@@ -608,6 +651,7 @@ export type SharesSummary = {
     readonly $schema?: string;
     file_count: number;
     last_scan_at?: string;
+    last_scan_duration_ms?: number;
     roots: Array<ShareDir> | null;
     scanning: boolean;
     total_size: number;
@@ -714,9 +758,16 @@ export type WishlistDto = {
     readonly $schema?: string;
     auto_search: boolean;
     created_at: string;
+    deleted?: boolean;
     filter_json: string;
+    hit_count: number;
     id: string;
+    last_hit_at?: string;
+    peer_count: number;
+    preferred_matches: number;
     query: string;
+    revision: number;
+    session_id?: string;
 };
 
 export type BrowseChildrenDtoWritable = {
@@ -789,6 +840,8 @@ export type ConfigPatchRequestWritable = {
     rescan_on_startup?: boolean;
     reveal_buddy_shares?: boolean;
     search_enabled?: boolean;
+    search_rank_cutoff?: number;
+    search_rank_spec?: string;
     server_addr?: string;
     share_filters?: Array<string>;
     shares?: Array<ShareDir>;
@@ -828,6 +881,8 @@ export type ConfigUpdateRequestWritable = {
     rescan_on_startup: boolean;
     reveal_buddy_shares: boolean;
     search_enabled: boolean;
+    search_rank_cutoff?: number;
+    search_rank_spec?: string;
     server_addr: string;
     share_filters: Array<string> | null;
     shares: Array<ShareDir> | null;
@@ -867,6 +922,8 @@ export type ConfigViewWritable = {
     rescan_on_startup: boolean;
     reveal_buddy_shares: boolean;
     search_enabled: boolean;
+    search_rank_cutoff: number;
+    search_rank_spec: string;
     server_addr: string;
     share_filters: Array<string> | null;
     shares: Array<ShareDir> | null;
@@ -963,7 +1020,9 @@ export type ListTransfersOutputBodyWritable = {
 };
 
 export type ListWishlistsOutputBodyWritable = {
+    interval_sec: number;
     items: Array<WishlistDtoWritable> | null;
+    next_run_at?: string;
 };
 
 export type PeerDtoWritable = {
@@ -999,6 +1058,32 @@ export type RoomsSnapshotWritable = {
     pm_peers: Array<string> | null;
 };
 
+export type RuntimeDiagnosticsDtoWritable = {
+    active_peers: number;
+    browse_cache_bytes: number;
+    browse_cache_users: number;
+    distrib_branch_level: number;
+    distrib_branch_root?: string;
+    distrib_children: number;
+    goroutines: number;
+    has_distrib_parent: boolean;
+    heap_alloc_bytes: number;
+    inbound_dropped_total: number;
+    inbound_queries_per_sec: number;
+    inbound_queries_total: number;
+    inbound_replies_total: number;
+    inbound_skipped_total: number;
+    is_server_parent: boolean;
+    last_scan_duration_ms?: number;
+    listen_port: number;
+    next_wishlist_at?: string;
+    search_eval_queue: number;
+    search_send_queue: number;
+    search_sessions: number;
+    state: string;
+    wishlist_interval_sec: number;
+};
+
 export type SayRoomInputBodyWritable = {
     body: string;
 };
@@ -1031,6 +1116,7 @@ export type SearchSessionDtoWritable = {
     last_hit_at: string;
     mode: string;
     peer_count: number;
+    preferred_matches: number;
     query: string;
     revision: number;
     token: number;
@@ -1043,6 +1129,7 @@ export type SendPmInputBodyWritable = {
 export type SharesSummaryWritable = {
     file_count: number;
     last_scan_at?: string;
+    last_scan_duration_ms?: number;
     roots: Array<ShareDir> | null;
     scanning: boolean;
     total_size: number;
@@ -1096,9 +1183,16 @@ export type StatusSnapshotWritable = {
 export type WishlistDtoWritable = {
     auto_search: boolean;
     created_at: string;
+    deleted?: boolean;
     filter_json: string;
+    hit_count: number;
     id: string;
+    last_hit_at?: string;
+    peer_count: number;
+    preferred_matches: number;
     query: string;
+    revision: number;
+    session_id?: string;
 };
 
 export type ListCachedBrowsesData = {
@@ -1481,6 +1575,31 @@ export type DisconnectResponses = {
 };
 
 export type DisconnectResponse = DisconnectResponses[keyof DisconnectResponses];
+
+export type GetDiagnosticsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/diagnostics';
+};
+
+export type GetDiagnosticsErrors = {
+    /**
+     * Error
+     */
+    default: ErrorModel;
+};
+
+export type GetDiagnosticsError = GetDiagnosticsErrors[keyof GetDiagnosticsErrors];
+
+export type GetDiagnosticsResponses = {
+    /**
+     * OK
+     */
+    200: RuntimeDiagnosticsDto;
+};
+
+export type GetDiagnosticsResponse = GetDiagnosticsResponses[keyof GetDiagnosticsResponses];
 
 export type ListDownloadsData = {
     body?: never;
@@ -2371,6 +2490,7 @@ export type ListSearchGroupedResultsData = {
         ext?: string;
         require_ext?: string;
         rank?: string;
+        rank_cutoff?: number;
         q?: string;
         min_bitrate?: number;
         min_size?: number;
@@ -2411,6 +2531,7 @@ export type ListSearchResultsData = {
         ext?: string;
         require_ext?: string;
         rank?: string;
+        rank_cutoff?: number;
         q?: string;
         min_bitrate?: number;
         min_size?: number;
@@ -2753,6 +2874,33 @@ export type DeleteWishlistResponses = {
 };
 
 export type DeleteWishlistResponse = DeleteWishlistResponses[keyof DeleteWishlistResponses];
+
+export type OpenWishlistSearchData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/wishlists/{id}/search';
+};
+
+export type OpenWishlistSearchErrors = {
+    /**
+     * Error
+     */
+    default: ErrorModel;
+};
+
+export type OpenWishlistSearchError = OpenWishlistSearchErrors[keyof OpenWishlistSearchErrors];
+
+export type OpenWishlistSearchResponses = {
+    /**
+     * OK
+     */
+    200: SearchSessionDto;
+};
+
+export type OpenWishlistSearchResponse = OpenWishlistSearchResponses[keyof OpenWishlistSearchResponses];
 
 export type HealthzData = {
     body?: never;

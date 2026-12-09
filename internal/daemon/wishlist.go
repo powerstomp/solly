@@ -24,6 +24,8 @@ type wishlistRunner struct {
 	mu           sync.Mutex
 	cancel       context.CancelFunc
 	lastID       string
+	interval     time.Duration
+	lastRunAt    time.Time
 	hook         func(time.Duration)
 	persistMu    sync.Mutex
 	persistedRev map[string]uint64
@@ -59,10 +61,12 @@ func (w *wishlistRunner) SetInterval(interval time.Duration) {
 		w.cancel()
 		w.cancel = nil
 	}
+	w.interval = max(interval, 0)
 	if interval <= 0 || w.bg.Closing() {
 		w.mu.Unlock()
 		return
 	}
+	w.lastRunAt = time.Now().UTC()
 	loopCtx, cancel := context.WithCancel(parent)
 	w.cancel = cancel
 	hook := w.hook
@@ -114,6 +118,7 @@ func (w *wishlistRunner) runNextSearch(ctx context.Context) {
 	entry, ok := pickNextAutoWishlist(entries, w.lastID)
 	if ok {
 		w.lastID = entry.ID
+		w.lastRunAt = time.Now().UTC()
 	}
 	w.mu.Unlock()
 	if !ok {
@@ -156,6 +161,53 @@ func pickNextAutoWishlist(entries []store.WishlistEntry, lastID string) (store.W
 		}
 	}
 	return store.WishlistEntry{}, false
+}
+
+func (w *wishlistRunner) ScheduleInfo() (intervalSec int, nextRunAt *time.Time) {
+	w.mu.Lock()
+	iv := w.interval
+	last := w.lastRunAt
+	running := w.cancel != nil
+	w.mu.Unlock()
+	if iv <= 0 {
+		return 0, nil
+	}
+	sec := int(iv / time.Second)
+	if !running || last.IsZero() {
+		return sec, nil
+	}
+	next := last.Add(iv).UTC()
+	return sec, &next
+}
+
+func (w *wishlistRunner) OpenSession(ctx context.Context, entry store.WishlistEntry) (*search.Session, error) {
+	sessID := wishlistSessionPrefix + entry.ID
+	existing, had := w.searchMgr.Get(sessID)
+	if had && existing.Query == strings.TrimSpace(entry.Query) && existing.Mode == search.ModeWishlist {
+		if existing.HitCount() > 0 {
+			return existing, nil
+		}
+	}
+
+	sess, prevToken, err := w.searchMgr.EnsureWishlistSession(sessID, entry.Query)
+	if err != nil {
+		return nil, err
+	}
+	nm := w.currentNet()
+	if nm != nil {
+		if prevToken != 0 {
+			nm.UnregisterSearchToken(prevToken)
+		}
+		if nm.State() == slsk.StateOnline {
+			if err := nm.SendServer(ctx, &slsk.WishlistSearch{
+				Token:      sess.Token,
+				SearchTerm: sess.Query,
+			}); err != nil && ctx.Err() == nil {
+				w.log.Warn("send wishlist search", "id", entry.ID, "err", err)
+			}
+		}
+	}
+	return sess, nil
 }
 
 func (w *wishlistRunner) SchedulePersist(sessID string) {

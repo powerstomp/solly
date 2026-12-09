@@ -8,6 +8,7 @@
   interface Props {
     username: string;
     collapsed: boolean;
+    preferred?: boolean;
     onToggle: () => void;
     headerClass?: string;
     leftClass?: string;
@@ -20,6 +21,7 @@
   let {
     username,
     collapsed,
+    preferred = false,
     onToggle,
     headerClass = 'user-header group-user-header',
     leftClass = '',
@@ -60,7 +62,7 @@
   </button>
 {/snippet}
 
-<section class="group-card">
+<section class="group-card" class:preferred-match={preferred}>
   <div class={headerClass}>
     {#if leftClass}
       <div class={leftClass}>

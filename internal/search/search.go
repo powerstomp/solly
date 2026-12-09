@@ -156,6 +156,12 @@ type Session struct {
 	Hits       []Hit
 	hitHash    map[uint64]int32
 	hitNext    []int32
+
+	prefMu     sync.Mutex
+	prefRev    uint64
+	prefSpec   string
+	prefCutoff int
+	prefCount  int
 }
 
 // HitCount returns the number of hits collected in the session.
@@ -163,6 +169,60 @@ func (s *Session) HitCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.Hits)
+}
+
+// PreferredMatchCount returns how many hits currently satisfy the top cutoff rules of spec,
+// caching the result per (revision, spec, cutoff).
+func (s *Session) PreferredMatchCount(spec string, cutoff int, isBuddy func(string) bool) int {
+	if cutoff <= 0 {
+		return 0
+	}
+	snap := s.snapshot()
+	if len(snap.hits) == 0 {
+		return 0
+	}
+	normSpec := strings.TrimSpace(spec)
+	if normSpec == "" {
+		normSpec = DefaultRankSpec
+	}
+
+	s.prefMu.Lock()
+	if s.prefRev == snap.revision && s.prefSpec == normSpec && s.prefCutoff == cutoff {
+		count := s.prefCount
+		s.prefMu.Unlock()
+		return count
+	}
+	s.prefMu.Unlock()
+
+	ranker := compileRankerWithCutoff(normSpec, cutoff)
+	if ranker.cutoff <= 0 {
+		return 0
+	}
+	companions := scanFolderCompanions(&snap, nil, ranker.needsLog)
+	peerBuddies := resolvePeerBuddies(snap.peers, isBuddy)
+	count := 0
+	for i := range snap.hits {
+		h := snap.hits[i]
+		if int(h.FolderID) >= len(snap.folders) {
+			continue
+		}
+		pid := snap.hitPeerID(h)
+		if int(pid) >= len(snap.peers) {
+			continue
+		}
+		isB := len(peerBuddies) > int(pid) && peerBuddies[pid]
+		if ranker.matchesCutoff(&snap, h, snap.peers[pid], companions.folderHasLog(h.FolderID), isB) {
+			count++
+		}
+	}
+
+	s.prefMu.Lock()
+	s.prefRev = snap.revision
+	s.prefSpec = normSpec
+	s.prefCutoff = cutoff
+	s.prefCount = count
+	s.prefMu.Unlock()
+	return count
 }
 
 // Summary returns a point-in-time snapshot of the session's metadata.

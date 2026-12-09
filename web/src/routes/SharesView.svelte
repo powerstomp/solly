@@ -22,7 +22,12 @@
   import { useSseEvent } from '$lib/stores/sseHooks';
   import { daemonStatus } from '$lib/stores/status.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
-  import { formatBytes, formatFullDateTime, formatRelativeTime } from '$lib/utils/format';
+  import {
+    formatBytes,
+    formatDurationMs,
+    formatFullDateTime,
+    formatRelativeTime,
+  } from '$lib/utils/format';
 
   const EMPTY_SUMMARY: SharesSummary = {
     roots: [],
@@ -289,6 +294,9 @@
               >
                 {formatRelativeTime(summary.last_scan_at)}
               </time>
+              {#if summary.last_scan_duration_ms}
+                <span class="stat-sub">({formatDurationMs(summary.last_scan_duration_ms)})</span>
+              {/if}
             </strong>
           </div>
         </div>

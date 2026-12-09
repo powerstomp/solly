@@ -48,6 +48,7 @@ type QueryParams struct {
 	ExcludeExts   []string
 	RequireExts   []string
 	Rank          string
+	RankCutoff    int
 	MinSize       uint64
 	MaxSize       uint64
 	MinBitrate    uint32
@@ -81,6 +82,7 @@ type ResultItem struct {
 	BitDepth      uint8  `json:"bit_depth"`
 	IsVBR         bool   `json:"is_vbr"`
 	IsPrivate     bool   `json:"is_private"`
+	IsPreferred   bool   `json:"is_preferred"`
 }
 
 // QueryResult holds a filtered, sorted, paginated slice of search results.
@@ -313,12 +315,12 @@ func (s *Session) QueryResults(params QueryParams) QueryResult {
 	cf := compileFilter(params)
 	useRank := params.Sort == SortRank
 	var ranker compiledRanker
-	if useRank {
-		ranker = compileRanker(params.Rank)
+	if useRank || params.RankCutoff > 0 {
+		ranker = compileRankerWithCutoff(params.Rank, params.RankCutoff)
 	}
 	snap := s.snapshot()
 	totalHits := len(snap.hits)
-	companions := scanFolderCompanions(&snap, params.RequireExts, useRank && ranker.needsLog, false)
+	companions := scanFolderCompanions(&snap, params.RequireExts, ranker.needsLog)
 	peerBuddies := resolvePeerBuddies(snap.peers, params.IsBuddy)
 
 	matched := make([]uint32, 0, min(totalHits, 1024))
@@ -399,8 +401,10 @@ func (s *Session) QueryResults(params QueryParams) QueryResult {
 	for i, idx := range pageIDs {
 		h := snap.hits[idx]
 		pid := snap.hitPeerID(h)
-		item := makeResultItem(&snap, h, snap.peers[pid])
+		p := snap.peers[pid]
+		item := makeResultItem(&snap, h, p)
 		item.IsBuddy = len(peerBuddies) > int(pid) && peerBuddies[pid]
+		item.IsPreferred = ranker.matchesCutoff(&snap, h, p, companions.folderHasLog(h.FolderID), item.IsBuddy)
 		items[i] = item
 	}
 

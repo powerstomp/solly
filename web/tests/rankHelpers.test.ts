@@ -5,6 +5,7 @@ import {
   normalizeRankConfig,
   normalizeUiPreferences,
   parsePreferredFormats,
+  parseRankSpec,
   reorderRankRule,
   resolveTheme,
   serializeRankSpec,
@@ -64,5 +65,22 @@ describe('rankHelpers', () => {
     expect(resolveTheme('system', true)).toBe('light');
     expect(resolveTheme('system', false)).toBe('dark');
     expect(normalizeUiPreferences({ theme: 'light' }).theme).toBe('light');
+  });
+
+  test('parseRankSpec round-trips spec and clamps matchCutoff', () => {
+    const parsed = parseRankSpec('format:opus|flac,log,bitdepth:24,slot', 2);
+    expect(parsed.formats).toBe('opus, flac');
+    expect(parsed.bitDepth).toBe('24');
+    expect(parsed.matchCutoff).toBe(2);
+    expect(parsed.rules.filter((r) => r.enabled).map((r) => r.id)).toEqual([
+      'format',
+      'log',
+      'bitdepth',
+      'slot',
+    ]);
+    expect(serializeRankSpec(parsed)).toBe('format:opus|flac,log,bitdepth:24,slot');
+
+    const clamped = parseRankSpec('format:flac,slot', 99);
+    expect(clamped.matchCutoff).toBe(2);
   });
 });

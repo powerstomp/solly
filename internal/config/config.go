@@ -55,6 +55,8 @@ type Config struct {
 	PreferBuddies           bool       `json:"prefer_buddies"`
 	BuddiesNoLimits         bool       `json:"buddies_no_limits"`
 	DownloadPathTemplate    string     `json:"download_path_template"`
+	SearchRankSpec          string     `json:"search_rank_spec,omitempty"`
+	SearchRankCutoff        int        `json:"search_rank_cutoff"`
 	AutoBuddyOnDownload     string     `json:"auto_buddy_on_download"`
 	AutoBuddyNote           string     `json:"auto_buddy_note,omitempty"`
 	RescanOnStartup         bool       `json:"rescan_on_startup"`
@@ -86,6 +88,7 @@ func Default() Config {
 		MaxBrowseDecompressedMB: 512,
 		TransferIdleTimeoutSec:  60,
 		DownloadPathTemplate:    dlpath.DefaultTemplate,
+		SearchRankCutoff:        1,
 		AutoBuddyOnDownload:     "off",
 		RescanOnStartup:         true,
 		AutoConnect:             true,
@@ -193,6 +196,10 @@ func (c *Config) Normalize() {
 	if strings.TrimSpace(c.DownloadPathTemplate) == "" {
 		c.DownloadPathTemplate = dlpath.DefaultTemplate
 	}
+	c.SearchRankSpec = strings.TrimSpace(c.SearchRankSpec)
+	if c.SearchRankCutoff < 0 {
+		c.SearchRankCutoff = 0
+	}
 	c.AutoBuddyOnDownload = strings.ToLower(strings.TrimSpace(c.AutoBuddyOnDownload))
 	if c.AutoBuddyOnDownload == "" {
 		c.AutoBuddyOnDownload = "off"
@@ -255,6 +262,9 @@ func (c Config) Validate() error {
 	}
 	if err := dlpath.ValidateTemplate(c.DownloadPathTemplate); err != nil {
 		return fmt.Errorf("invalid download_path_template: %w", err)
+	}
+	if c.SearchRankCutoff < 0 {
+		return fmt.Errorf("search_rank_cutoff must be >= 0, got %d", c.SearchRankCutoff)
 	}
 	switch c.AutoBuddyOnDownload {
 	case "", "off", "enqueue", "complete":
