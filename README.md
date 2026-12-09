@@ -9,13 +9,11 @@ An **experimental** Soulseek client that's decently lightweight. Heavily referen
 
 Download a release binary for your OS/arch from [GitHub Releases](https://github.com/powerstomp/solly/releases) and verify `SHA256SUMS.txt`.
 
-Copy [`config.example.json`](config.example.json) to `config.json` (or let `solly` start with defaults and configure it in the Web UI):
-
 ```sh
-./solly serve -config config.json
+./solly serve
 ```
 
-Default web UI is hosted at `http://127.0.0.1:12235`.
+Default web UI is hosted at `http://127.0.0.1:12235`. Update settings on first start.
 
 > [!IMPORTANT]
 > You need to set `http_auth_token` and `allowed_origins` if you want to bind to non-loopback addresses.
