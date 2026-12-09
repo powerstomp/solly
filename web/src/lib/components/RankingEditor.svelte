@@ -2,14 +2,22 @@
   import { flip } from 'svelte/animate';
   import { StateHistory } from 'runed';
   import { GripVertical, Redo2, RotateCcw, Sparkles, Undo2 } from '@lucide/svelte';
-  import { uiPrefs } from '$lib/stores/preferences.svelte';
-  import type { BitDepthPreference, RankRuleId } from '$lib/stores/rankHelpers';
+  import {
+    createDefaultRankConfig,
+    moveRankRule,
+    normalizeRankConfig,
+    reorderRankRule,
+    type BitDepthPreference,
+    type RankRuleId,
+    type SearchRankConfig,
+  } from '$lib/stores/rankHelpers';
 
   interface Props {
-    compact?: boolean;
+    value: SearchRankConfig;
+    onchange: (next: SearchRankConfig) => void;
   }
 
-  let { compact = false }: Props = $props();
+  let { value, onchange }: Props = $props();
 
   const RULE_LABELS: Record<RankRuleId, { title: string; hint: string }> = {
     format: {
@@ -47,10 +55,14 @@
   let dropIndex = $state<number | null>(null);
 
   const history = new StateHistory(
-    () => uiPrefs.searchRank,
-    (next) => uiPrefs.setSearchRank(next),
+    () => value,
+    (next) => onchange(normalizeRankConfig(next)),
     { capacity: 25 },
   );
+
+  function updateRank(patch: Partial<SearchRankConfig>): void {
+    onchange(normalizeRankConfig({ ...value, ...patch }));
+  }
 
   function targetIndexForY(clientY: number): number {
     if (!listEl) return dragIndex ?? 0;
@@ -82,7 +94,7 @@
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', finish);
       if (dragIndex !== null && dropIndex !== null && dragIndex !== dropIndex) {
-        uiPrefs.reorderRule(dragIndex, dropIndex);
+        updateRank({ rules: reorderRankRule(value.rules, dragIndex, dropIndex) });
       }
       dragIndex = null;
       dropIndex = null;
@@ -93,28 +105,28 @@
     window.addEventListener('pointercancel', finish);
   }
 
-  let enabledRulesCount = $derived(uiPrefs.searchRank.rules.filter((r) => r.enabled).length);
+  let enabledRulesCount = $derived(value.rules.filter((r) => r.enabled).length);
 
   function enabledPositionAt(index: number): number {
     let pos = 0;
     for (let k = 0; k <= index; k++) {
-      if (uiPrefs.searchRank.rules[k]?.enabled) pos++;
+      if (value.rules[k]?.enabled) pos++;
     }
-    return uiPrefs.searchRank.rules[index]?.enabled ? pos : 0;
+    return value.rules[index]?.enabled ? pos : 0;
   }
 
   function handleHandleKeyDown(event: KeyboardEvent, index: number): void {
     if (event.key === 'ArrowUp') {
       event.preventDefault();
-      uiPrefs.moveRule(index, -1);
+      updateRank({ rules: moveRankRule(value.rules, index, -1) });
     } else if (event.key === 'ArrowDown') {
       event.preventDefault();
-      uiPrefs.moveRule(index, 1);
+      updateRank({ rules: moveRankRule(value.rules, index, 1) });
     }
   }
 </script>
 
-<div class="rank-editor" class:compact class:dragging-active={dragIndex !== null}>
+<div class="rank-editor" class:dragging-active={dragIndex !== null}>
   <div class="rank-head">
     <span class="rank-caption">
       Drag handles to set priority when <strong>Recommended</strong> sort is active.
@@ -122,8 +134,8 @@
     <div class="rank-head-actions">
       <select
         class="field field-sm cutoff-select"
-        value={String(uiPrefs.rankCutoff)}
-        onchange={(e) => uiPrefs.setMatchCutoff(Number(e.currentTarget.value))}
+        value={String(value.matchCutoff)}
+        onchange={(e) => updateRank({ matchCutoff: Number(e.currentTarget.value) })}
         aria-label="Highlight cutoff"
         title="Highlight results matching the top N enabled rules"
       >
@@ -155,7 +167,7 @@
       <button
         type="button"
         class="btn btn-sm btn-ghost"
-        onclick={() => uiPrefs.resetRankDefaults()}
+        onclick={() => onchange(createDefaultRankConfig())}
         title="Restore default ranking order"
       >
         <RotateCcw size={12} />
@@ -165,15 +177,15 @@
   </div>
 
   <div class="rank-list" role="list" bind:this={listEl}>
-    {#each uiPrefs.searchRank.rules as rule, i (rule.id)}
+    {#each value.rules as rule, i (rule.id)}
       {@const meta = RULE_LABELS[rule.id]}
       {@const isDragging = dragIndex === i}
       {@const dropBefore = dragIndex !== null && dropIndex === i && dragIndex > i}
       {@const dropAfter = dragIndex !== null && dropIndex === i && dragIndex < i}
       {@const enabledPos = enabledPositionAt(i)}
       {@const aboveCutoff =
-        enabledPos > 0 && uiPrefs.rankCutoff > 0 && enabledPos <= uiPrefs.rankCutoff}
-      {@const isCutoffEdge = enabledPos > 0 && enabledPos === uiPrefs.rankCutoff}
+        enabledPos > 0 && value.matchCutoff > 0 && enabledPos <= value.matchCutoff}
+      {@const isCutoffEdge = enabledPos > 0 && enabledPos === value.matchCutoff}
       <div
         class="rank-row"
         role="listitem"
@@ -201,13 +213,16 @@
             <input
               type="checkbox"
               checked={rule.enabled}
-              onchange={() => uiPrefs.toggleRule(rule.id)}
+              onchange={() =>
+                updateRank({
+                  rules: value.rules.map((r) =>
+                    r.id === rule.id ? { ...r, enabled: !r.enabled } : r,
+                  ),
+                })}
             />
             <span class="rank-info">
               <span class="rank-title">{meta.title}</span>
-              {#if !compact}
-                <span class="rank-hint">{meta.hint}</span>
-              {/if}
+              <span class="rank-hint">{meta.hint}</span>
             </span>
           </label>
         </div>
@@ -217,8 +232,8 @@
             <input
               type="text"
               class="field field-sm format-input"
-              value={uiPrefs.searchRank.formats}
-              oninput={(e) => uiPrefs.setFormats(e.currentTarget.value)}
+              value={value.formats}
+              oninput={(e) => updateRank({ formats: e.currentTarget.value })}
               placeholder="flac, lossless"
               aria-label="Preferred formats in priority order"
               disabled={!rule.enabled}
@@ -226,8 +241,9 @@
           {:else if rule.id === 'bitdepth'}
             <select
               class="field field-sm depth-select"
-              value={uiPrefs.searchRank.bitDepth}
-              onchange={(e) => uiPrefs.setBitDepth(e.currentTarget.value as BitDepthPreference)}
+              value={value.bitDepth}
+              onchange={(e) =>
+                updateRank({ bitDepth: e.currentTarget.value as BitDepthPreference })}
               aria-label="Preferred bit depth"
               disabled={!rule.enabled}
             >
@@ -245,7 +261,7 @@
                 : `Highlight if top ${enabledPos} rule${enabledPos === 1 ? '' : 's'} match`}
               aria-label="Set highlight cutoff after {meta.title}"
               aria-pressed={aboveCutoff}
-              onclick={() => uiPrefs.setMatchCutoff(isCutoffEdge ? 0 : enabledPos)}
+              onclick={() => updateRank({ matchCutoff: isCutoffEdge ? 0 : enabledPos })}
             >
               <Sparkles size={12} />
             </button>
@@ -431,10 +447,6 @@
   .format-input {
     width: 11rem;
     max-width: 100%;
-  }
-
-  .compact .format-input {
-    width: 9.25rem;
   }
 
   .depth-select {

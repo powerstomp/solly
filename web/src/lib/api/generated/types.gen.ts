@@ -189,6 +189,11 @@ export type ConfigUpdateRequest = {
     username: string;
 };
 
+export type ConfigUpdatedPayload = {
+    search_rank_cutoff: number;
+    search_rank_spec: string;
+};
+
 export type ConfigView = {
     /**
      * A URL to the JSON Schema for this object.
@@ -1839,6 +1844,20 @@ export type StreamEventsResponses = {
          * The event name.
          */
         event: 'chat.message';
+        /**
+         * The event ID.
+         */
+        id?: number | string;
+        /**
+         * The retry time in milliseconds.
+         */
+        retry?: number;
+    } | {
+        data: ConfigUpdatedPayload;
+        /**
+         * The event name.
+         */
+        event: 'config.updated';
         /**
          * The event ID.
          */

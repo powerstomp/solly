@@ -1088,3 +1088,55 @@ func TestSearchEvalDecoupledFromSendQueue(t *testing.T) {
 		t.Fatalf("expected stale task drained, remaining=%d", len(d.searchSendCh))
 	}
 }
+
+func TestConfigServicePublishesConfigUpdatedEvent(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DownloadDir = filepath.Join(tmp, "dl")
+	cfg.IncompleteDir = filepath.Join(tmp, "inc")
+	cfg.Shares = []config.ShareDir{}
+
+	ctx := t.Context()
+	d, err := New(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = d.Shutdown(context.Background()) }()
+
+	evCh, unsub := d.broker.Subscribe(8)
+	defer unsub()
+
+	spec := "format:opus|flac,slot"
+	cutoff := 2
+	updated, err := (configService{d: d}).Patch(ctx, api.ConfigPatchRequest{
+		SearchRankSpec:   &spec,
+		SearchRankCutoff: &cutoff,
+	})
+	if err != nil {
+		t.Fatalf("Patch: %v", err)
+	}
+	if updated.SearchRankSpec != spec || updated.SearchRankCutoff != cutoff {
+		t.Fatalf("unexpected patched config: %+v", updated)
+	}
+
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case ev := <-evCh:
+			if ev.Type != events.TypeConfigUpdated {
+				continue
+			}
+			payload, ok := ev.Payload.(events.ConfigUpdatedPayload)
+			if !ok {
+				t.Fatalf("unexpected config.updated payload type %T", ev.Payload)
+			}
+			if payload.SearchRankSpec != spec || payload.SearchRankCutoff != cutoff {
+				t.Fatalf("unexpected config.updated payload: %+v", payload)
+			}
+			return
+		case <-deadline:
+			t.Fatal("timed out waiting for config.updated event")
+		}
+	}
+}

@@ -30,6 +30,7 @@
   daemonStatus.bindSse();
   transfersStore.bindSse();
   chatNotify.bindSse();
+  uiPrefs.bindSse();
   const searchState = searchStateContext.set(new SearchStateStore());
 
   function syncServerPrefs(): void {
@@ -39,6 +40,16 @@
       })
       .catch(() => {});
   }
+
+  watch(
+    () => sse.state,
+    (state, prev) => {
+      if (state === 'connected' && prev !== 'connected') {
+        syncServerPrefs();
+      }
+    },
+    { lazy: true },
+  );
 
   let authOpen = $state(false);
   const schemeMq =
@@ -63,7 +74,6 @@
       if (!visible) return;
       void daemonStatus.refresh().catch(() => {});
       void transfersStore.refresh().catch(() => {});
-      syncServerPrefs();
       searchState.refreshAll();
       if (sse.state !== 'connected') {
         sse.restart();
@@ -93,7 +103,6 @@
 
   onMount(() => {
     void daemonStatus.refresh().catch(() => {});
-    syncServerPrefs();
     sse.start();
     return () => {
       sse.stop();

@@ -36,8 +36,19 @@ describe('SSE helpers', () => {
     expect(parseSsePayload('connection.status', '{bad json')).toBeNull();
   });
 
-  test('includes pm.message event type matching backend broker', () => {
+  test('includes pm.message, transfers.tick, and config.updated event types matching backend broker', () => {
     expect(SSE_EVENT_TYPES).toContain('pm.message');
     expect(SSE_EVENT_TYPES).toContain('transfers.tick');
+    expect(SSE_EVENT_TYPES).toContain('config.updated');
+
+    expect(
+      parseSsePayload(
+        'config.updated',
+        JSON.stringify({ search_rank_spec: 'format:opus,slot', search_rank_cutoff: 2 }),
+      ),
+    ).toEqual({
+      search_rank_spec: 'format:opus,slot',
+      search_rank_cutoff: 2,
+    });
   });
 });

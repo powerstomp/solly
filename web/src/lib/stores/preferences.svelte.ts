@@ -1,181 +1,144 @@
 import { PersistedState } from 'runed';
 import { unwrap } from '../api/client';
 import { patchConfig } from '../api/generated/sdk.gen';
+import { sse } from './sse.svelte';
 import {
-  createDefaultRankConfig,
-  createDefaultUiPreferences,
-  moveRankRule,
-  normalizeUiPreferences,
-  parseRankSpec,
-  reorderRankRule,
+  canonicalizeServerRank,
+  createDefaultLocalUiPreferences,
+  extractLegacySearchRank,
+  isCustomSearchRank,
+  normalizeLocalUiPreferences,
   serializeRankSpec,
-  type BitDepthPreference,
-  type RankRuleId,
+  type LocalUiPreferences,
   type SearchLayout,
   type SearchRankConfig,
   type ThemeMode,
   type TransfersLayout,
-  type UiPreferences,
 } from './rankHelpers';
 
+function readPendingLegacyRank(alreadyMigrated: boolean): SearchRankConfig | null {
+  if (alreadyMigrated || typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem('solly.ui_prefs');
+    if (!raw) return null;
+    const legacy = extractLegacySearchRank(JSON.parse(raw));
+    return legacy && isCustomSearchRank(legacy) ? legacy : null;
+  } catch {
+    return null;
+  }
+}
+
 class UiPreferencesStore {
-  private readonly raw = new PersistedState<UiPreferences>(
+  private readonly localRaw = new PersistedState<LocalUiPreferences>(
     'solly.ui_prefs',
-    createDefaultUiPreferences(),
+    createDefaultLocalUiPreferences(),
   );
   private readonly migrated = new PersistedState<boolean>('solly.rank_migrated', false);
-  private syncTimer: ReturnType<typeof setTimeout> | null = null;
-  private syncingFromServer = false;
+  private pendingLegacyMigration: SearchRankConfig | null = readPendingLegacyRank(
+    this.migrated.current,
+  );
+  private migrating = false;
+  private bound = false;
 
-  readonly value = $derived(normalizeUiPreferences(this.raw.current));
-  readonly theme = $derived<ThemeMode>(this.value.theme);
-  readonly searchLayout = $derived<SearchLayout>(this.value.searchLayout);
-  readonly transfersLayout = $derived<TransfersLayout>(this.value.transfersLayout);
-  readonly searchRank = $derived<SearchRankConfig>(this.value.searchRank);
-  readonly rankSpec = $derived(serializeRankSpec(this.value.searchRank));
-  readonly rankCutoff = $derived(this.value.searchRank.matchCutoff);
+  private serverRank = $state<{ spec: string; cutoff: number }>(
+    this.pendingLegacyMigration
+      ? {
+          spec: serializeRankSpec(this.pendingLegacyMigration),
+          cutoff: this.pendingLegacyMigration.matchCutoff,
+        }
+      : canonicalizeServerRank('', 1),
+  );
 
-  private update(patch: Partial<UiPreferences>): void {
-    this.raw.current = normalizeUiPreferences({
-      ...this.value,
+  readonly local = $derived(normalizeLocalUiPreferences(this.localRaw.current));
+  readonly theme = $derived<ThemeMode>(this.local.theme);
+  readonly searchLayout = $derived<SearchLayout>(this.local.searchLayout);
+  readonly transfersLayout = $derived<TransfersLayout>(this.local.transfersLayout);
+  readonly rankSpec = $derived(this.serverRank.spec);
+  readonly rankCutoff = $derived(this.serverRank.cutoff);
+
+  private updateLocal(patch: Partial<LocalUiPreferences>): void {
+    this.localRaw.current = normalizeLocalUiPreferences({
+      ...this.local,
       ...patch,
     });
   }
 
-  private scheduleRankSync(): void {
-    if (this.syncingFromServer || typeof window === 'undefined') return;
-    if (this.syncTimer !== null) {
-      clearTimeout(this.syncTimer);
+  private applyServerRank(spec?: string, cutoff?: number): void {
+    const next = canonicalizeServerRank(spec, cutoff);
+    if (next.spec === this.serverRank.spec && next.cutoff === this.serverRank.cutoff) {
+      return;
     }
-    const spec = serializeRankSpec(this.value.searchRank);
-    const cutoff = this.value.searchRank.matchCutoff;
-    this.syncTimer = setTimeout(() => {
-      this.syncTimer = null;
+    this.serverRank = next;
+  }
+
+  bindSse(): void {
+    if (this.bound) {
+      return;
+    }
+    this.bound = true;
+    sse.on('config.updated', (payload) => {
+      if (!this.migrated.current) {
+        this.migrated.current = true;
+      }
+      this.pendingLegacyMigration = null;
+      this.applyServerRank(payload.search_rank_spec, payload.search_rank_cutoff);
+    });
+  }
+
+  /**
+   * Reconciles daemon-owned search ranking prefs from GET/PATCH /api/v1/config
+   * and performs one-time migration of any pre-v0.4 localStorage custom ranking.
+   */
+  syncFromDaemon(cfg: { search_rank_spec?: string; search_rank_cutoff?: number }): void {
+    const serverSpec = (cfg.search_rank_spec ?? '').trim();
+    if (serverSpec !== '') {
+      if (!this.migrated.current) {
+        this.migrated.current = true;
+      }
+      this.pendingLegacyMigration = null;
+      this.applyServerRank(serverSpec, cfg.search_rank_cutoff);
+      return;
+    }
+
+    if (!this.migrated.current && this.pendingLegacyMigration !== null) {
+      if (this.migrating) {
+        return;
+      }
+      this.migrating = true;
+      const legacy = this.pendingLegacyMigration;
       void unwrap(
         patchConfig({
           body: {
-            search_rank_spec: spec,
-            search_rank_cutoff: cutoff,
+            search_rank_spec: serializeRankSpec(legacy),
+            search_rank_cutoff: legacy.matchCutoff,
           },
         }),
       )
-        .then(() => {
+        .then((updated) => {
           this.migrated.current = true;
+          this.pendingLegacyMigration = null;
+          this.applyServerRank(updated.search_rank_spec, updated.search_rank_cutoff);
         })
-        .catch(() => {});
-    }, 300);
-  }
-
-  private updateRank(patch: Partial<SearchRankConfig>): void {
-    this.update({
-      searchRank: {
-        ...this.value.searchRank,
-        ...patch,
-      },
-    });
-    this.scheduleRankSync();
-  }
-
-  syncFromDaemon(cfg: { search_rank_spec?: string; search_rank_cutoff?: number }): void {
-    const serverSpec = (cfg.search_rank_spec ?? '').trim();
-    const serverCutoff = typeof cfg.search_rank_cutoff === 'number' ? cfg.search_rank_cutoff : 1;
-    if (serverSpec !== '') {
-      this.syncingFromServer = true;
-      try {
-        this.update({
-          searchRank: parseRankSpec(serverSpec, serverCutoff),
+        .catch(() => {})
+        .finally(() => {
+          this.migrating = false;
         });
-        this.migrated.current = true;
-      } finally {
-        this.syncingFromServer = false;
-      }
       return;
     }
 
-    const defaultCfg = createDefaultRankConfig();
-    const localSpec = serializeRankSpec(this.value.searchRank);
-    const isLocalCustom =
-      localSpec !== serializeRankSpec(defaultCfg) ||
-      this.value.searchRank.matchCutoff !== defaultCfg.matchCutoff;
-
-    if (!this.migrated.current && isLocalCustom) {
-      this.migrated.current = true;
-      void unwrap(
-        patchConfig({
-          body: {
-            search_rank_spec: localSpec,
-            search_rank_cutoff: this.value.searchRank.matchCutoff,
-          },
-        }),
-      ).catch(() => {});
-      return;
-    }
-
-    this.syncingFromServer = true;
-    try {
-      this.update({
-        searchRank: {
-          ...this.value.searchRank,
-          matchCutoff: serverCutoff,
-        },
-      });
-    } finally {
-      this.syncingFromServer = false;
-    }
+    this.applyServerRank('', cfg.search_rank_cutoff);
   }
 
   setTheme(theme: ThemeMode): void {
-    this.update({ theme });
+    this.updateLocal({ theme });
   }
 
   setSearchLayout(layout: SearchLayout): void {
-    this.update({ searchLayout: layout });
+    this.updateLocal({ searchLayout: layout });
   }
 
   setTransfersLayout(layout: TransfersLayout): void {
-    this.update({ transfersLayout: layout });
-  }
-
-  setFormats(formats: string): void {
-    this.updateRank({ formats });
-  }
-
-  setBitDepth(bitDepth: BitDepthPreference): void {
-    this.updateRank({ bitDepth });
-  }
-
-  setMatchCutoff(matchCutoff: number): void {
-    this.updateRank({ matchCutoff });
-  }
-
-  toggleRule(id: RankRuleId): void {
-    this.updateRank({
-      rules: this.value.searchRank.rules.map((r) =>
-        r.id === id ? { ...r, enabled: !r.enabled } : r,
-      ),
-    });
-  }
-
-  moveRule(index: number, delta: -1 | 1): void {
-    this.updateRank({
-      rules: moveRankRule(this.value.searchRank.rules, index, delta),
-    });
-  }
-
-  reorderRule(fromIndex: number, toIndex: number): void {
-    this.updateRank({
-      rules: reorderRankRule(this.value.searchRank.rules, fromIndex, toIndex),
-    });
-  }
-
-  resetRankDefaults(): void {
-    this.update({ searchRank: createDefaultRankConfig() });
-    this.scheduleRankSync();
-  }
-
-  setSearchRank(searchRank: SearchRankConfig): void {
-    this.update({ searchRank });
-    this.scheduleRankSync();
+    this.updateLocal({ transfersLayout: layout });
   }
 }
 

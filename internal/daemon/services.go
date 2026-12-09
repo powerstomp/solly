@@ -252,6 +252,13 @@ func (s configService) apply(ctx context.Context, prev, next config.Config) (con
 		}
 	}
 
+	if s.d.broker != nil {
+		s.d.broker.Publish(events.TypeConfigUpdated, events.ConfigUpdatedPayload{
+			SearchRankSpec:   next.SearchRankSpec,
+			SearchRankCutoff: next.SearchRankCutoff,
+		})
+	}
+
 	return next, nil
 }
 

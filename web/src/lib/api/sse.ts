@@ -1,6 +1,7 @@
 import type {
   BrowseUpdatedEvent,
   ChatMessagePayload,
+  ConfigUpdatedPayload,
   ConnStatusPayload,
   PeerDto,
   PrivateMessagePayload,
@@ -22,6 +23,7 @@ export interface SseEventMap {
   'browse.updated': BrowseUpdatedEvent;
   'peer.updated': PeerDto;
   'wishlist.updated': WishlistDto;
+  'config.updated': ConfigUpdatedPayload;
 }
 
 export const SSE_EVENT_TYPES = [
@@ -35,6 +37,7 @@ export const SSE_EVENT_TYPES = [
   'browse.updated',
   'peer.updated',
   'wishlist.updated',
+  'config.updated',
 ] as const satisfies ReadonlyArray<keyof SseEventMap>;
 
 export function buildSseUrl(token: string): string {

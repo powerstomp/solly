@@ -8,6 +8,12 @@
   import { getConfig, patchConfig } from '$lib/api/generated/sdk.gen';
   import type { ConfigPatchRequest, ConfigView, ShareDir } from '$lib/api/generated/types.gen';
   import { uiPrefs } from '$lib/stores/preferences.svelte';
+  import {
+    createDefaultRankConfig,
+    parseRankSpec,
+    serializeRankSpec,
+    type SearchRankConfig,
+  } from '$lib/stores/rankHelpers';
   import { router } from '$lib/stores/router.svelte';
   import { daemonStatus } from '$lib/stores/status.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
@@ -22,6 +28,7 @@
   ] as const;
 
   let draft = $state<ConfigView | null>(null);
+  let rankDraft = $state<SearchRankConfig>(createDefaultRankConfig());
   let passwordDraft = $state('');
   let clearPassword = $state(false);
   let autoJoinText = $state('');
@@ -37,6 +44,7 @@
 
   function hydrate(cfg: ConfigView): void {
     draft = structuredClone(cfg);
+    rankDraft = parseRankSpec(cfg.search_rank_spec ?? '', cfg.search_rank_cutoff ?? 1);
     passwordDraft = '';
     clearPassword = false;
     autoJoinText = (cfg.auto_join_rooms ?? []).join(', ');
@@ -100,6 +108,8 @@
         prefer_buddies: draft.prefer_buddies,
         buddies_no_limits: draft.buddies_no_limits,
         download_path_template: draft.download_path_template,
+        search_rank_spec: serializeRankSpec(rankDraft),
+        search_rank_cutoff: rankDraft.matchCutoff,
         auto_buddy_on_download:
           draft.auto_buddy_on_download as ConfigPatchRequest['auto_buddy_on_download'],
         auto_buddy_note: draft.auto_buddy_note ?? '',
@@ -125,6 +135,7 @@
       const updated = await unwrap(patchConfig({ body: patch }));
       configRes.mutate(updated);
       hydrate(updated);
+      uiPrefs.syncFromDaemon(updated);
       await daemonStatus.refresh();
       toasts.success('Configuration saved & applied');
     } catch (err) {
@@ -138,7 +149,7 @@
 {#snippet displayFieldset()}
   <fieldset class="panel sec">
     <legend>
-      Display & Ranking
+      Display
       <span class="badge">Saved in browser</span>
     </legend>
 
@@ -217,11 +228,6 @@
         </div>
       </div>
     </div>
-
-    <div class="fg">
-      <span>Default Search Ranking</span>
-      <RankingEditor />
-    </div>
   </fieldset>
 {/snippet}
 
@@ -270,6 +276,11 @@
       <form id="daemon-config-form" class="settings-grid" onsubmit={handleSave}>
         <div class="settings-col">
           {@render displayFieldset()}
+
+          <fieldset class="panel sec">
+            <legend>Default Search Ranking</legend>
+            <RankingEditor value={rankDraft} onchange={(next) => (rankDraft = next)} />
+          </fieldset>
 
           <fieldset class="panel sec">
             <legend>Downloads & Paths</legend>

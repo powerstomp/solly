@@ -1,6 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  canonicalizeServerRank,
   createDefaultRankConfig,
+  extractLegacySearchRank,
+  isCustomSearchRank,
   moveRankRule,
   normalizeRankConfig,
   normalizeUiPreferences,
@@ -82,5 +85,31 @@ describe('rankHelpers', () => {
 
     const clamped = parseRankSpec('format:flac,slot', 99);
     expect(clamped.matchCutoff).toBe(2);
+  });
+
+  test('canonicalizes daemon rank and detects legacy custom configs cleanly', () => {
+    const def = canonicalizeServerRank('', 1);
+    expect(def).toEqual({
+      spec: 'format:flac|lossless,bitdepth:16,log,buddy,slot,speed',
+      cutoff: 1,
+    });
+    expect(canonicalizeServerRank('format:flac,slot', 99)).toEqual({
+      spec: 'format:flac,slot',
+      cutoff: 2,
+    });
+
+    const base = createDefaultRankConfig();
+    expect(isCustomSearchRank(base)).toBe(false);
+    expect(isCustomSearchRank({ ...base, formats: 'opus' })).toBe(true);
+    expect(isCustomSearchRank({ ...base, matchCutoff: 2 })).toBe(true);
+
+    expect(extractLegacySearchRank(null)).toBeNull();
+    expect(extractLegacySearchRank({ theme: 'dark' })).toBeNull();
+    const extracted = extractLegacySearchRank({
+      theme: 'light',
+      searchRank: { formats: 'opus, flac', matchCutoff: 3 },
+    });
+    expect(extracted?.formats).toBe('opus, flac');
+    expect(extracted?.matchCutoff).toBe(3);
   });
 });

@@ -29,6 +29,7 @@ func registerSSERoute(api huma.API, deps Dependencies) {
 		string(events.TypeBrowseUpdated):   BrowseUpdatedEvent{},
 		string(events.TypePeerUpdated):     PeerDTO{},
 		string(events.TypeWishlistUpdated): WishlistDTO{},
+		string(events.TypeConfigUpdated):   events.ConfigUpdatedPayload{},
 	}
 
 	op := huma.Operation{
@@ -146,6 +147,8 @@ func normalizeSSEPayload(ev events.Event) (any, bool) {
 		return coercePayload[PeerDTO](ev.Payload)
 	case events.TypeWishlistUpdated:
 		return coercePayload[WishlistDTO](ev.Payload)
+	case events.TypeConfigUpdated:
+		return coercePayload[events.ConfigUpdatedPayload](ev.Payload)
 	default:
 		return nil, false
 	}

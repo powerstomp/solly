@@ -21,6 +21,7 @@ const (
 	TypeBrowseUpdated   Type = "browse.updated"
 	TypePeerUpdated     Type = "peer.updated"
 	TypeWishlistUpdated Type = "wishlist.updated"
+	TypeConfigUpdated   Type = "config.updated"
 )
 
 // DropPolicy controls what happens when a subscriber's buffer is full.
@@ -111,6 +112,12 @@ type ConnStatusPayload struct {
 	ServerAddr string `json:"server_addr,omitempty"`
 	ListenPort uint16 `json:"listen_port,omitempty"`
 	Error      string `json:"error,omitempty"`
+}
+
+// ConfigUpdatedPayload notifies subscribers when server-synced UI configuration changes.
+type ConfigUpdatedPayload struct {
+	SearchRankSpec   string `json:"search_rank_spec"`
+	SearchRankCutoff int    `json:"search_rank_cutoff"`
 }
 
 type subscriber struct {

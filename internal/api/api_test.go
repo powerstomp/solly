@@ -850,13 +850,13 @@ func TestSSEEventStream(t *testing.T) {
 		}
 	}()
 
-	var sawConn, sawSearch, sawSearchID, published bool
+	var sawConn, sawSearch, sawSearchID, sawConfig, sawConfigSpec, published bool
 	deadline := time.After(3 * time.Second)
-	for !sawConn || !sawSearch || !sawSearchID {
+	for !sawConn || !sawSearch || !sawSearchID || !sawConfig || !sawConfigSpec {
 		select {
 		case line, ok := <-linesCh:
 			if !ok {
-				t.Fatalf("SSE stream ended early: sawConn=%v sawSearch=%v sawSearchID=%v", sawConn, sawSearch, sawSearchID)
+				t.Fatalf("SSE stream ended early: sawConn=%v sawSearch=%v sawSearchID=%v sawConfig=%v sawConfigSpec=%v", sawConn, sawSearch, sawSearchID, sawConfig, sawConfigSpec)
 			}
 			if strings.Contains(line, "connection.status") {
 				sawConn = true
@@ -868,6 +868,10 @@ func TestSSEEventStream(t *testing.T) {
 					"token":      10,
 					"hit_count":  7,
 				})
+				broker.Publish(events.TypeConfigUpdated, events.ConfigUpdatedPayload{
+					SearchRankSpec:   "format:opus,slot",
+					SearchRankCutoff: 2,
+				})
 			}
 			if strings.Contains(line, "search.updated") {
 				sawSearch = true
@@ -875,8 +879,14 @@ func TestSSEEventStream(t *testing.T) {
 			if strings.Contains(line, `"search_id":"s1"`) {
 				sawSearchID = true
 			}
+			if strings.Contains(line, "config.updated") {
+				sawConfig = true
+			}
+			if strings.Contains(line, `"search_rank_spec":"format:opus,slot"`) {
+				sawConfigSpec = true
+			}
 		case <-deadline:
-			t.Fatalf("timed out waiting for SSE events: sawConn=%v sawSearch=%v sawSearchID=%v", sawConn, sawSearch, sawSearchID)
+			t.Fatalf("timed out waiting for SSE events: sawConn=%v sawSearch=%v sawSearchID=%v sawConfig=%v sawConfigSpec=%v", sawConn, sawSearch, sawSearchID, sawConfig, sawConfigSpec)
 		}
 	}
 	cancel()

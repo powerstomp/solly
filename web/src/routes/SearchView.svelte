@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { cubicOut } from 'svelte/easing';
-  import { fly, slide } from 'svelte/transition';
-  import { Debounced, onClickOutside, PressedKeys, resource, watch } from 'runed';
+  import { slide } from 'svelte/transition';
+  import { Debounced, PressedKeys, resource, watch } from 'runed';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import {
     ArrowDown,
@@ -17,7 +17,6 @@
     RefreshCw,
     RotateCcw,
     Search as SearchIcon,
-    SlidersHorizontal,
   } from '@lucide/svelte';
   import ClearableInput from '$lib/components/ClearableInput.svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
@@ -27,7 +26,6 @@
   import LoadingState from '$lib/components/LoadingState.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
   import Pager from '$lib/components/Pager.svelte';
-  import RankingEditor from '$lib/components/RankingEditor.svelte';
   import SearchGroupedResults from '$lib/components/search/SearchGroupedResults.svelte';
   import SearchSessionTabs from '$lib/components/search/SearchSessionTabs.svelte';
   import { unwrap } from '$lib/api/client';
@@ -110,10 +108,7 @@
   });
 
   let showHistory = $state(false);
-  let showRankPopover = $state(false);
   let mobileFiltersOpen = $state(false);
-  let rankBox = $state<HTMLElement | undefined>();
-  let rankToggleBtn = $state<HTMLButtonElement | undefined>();
   let hasPendingUpdates = $state(false);
   let hoveringResults = $state(false);
   let resultsAtTop = $state(true);
@@ -139,22 +134,9 @@
 
   let pageLimit = $derived(uiPrefs.searchLayout === 'grouped' ? 30 : 100);
 
-  onClickOutside(
-    () => rankBox,
-    (event) => {
-      if (rankToggleBtn && event.target instanceof Node && rankToggleBtn.contains(event.target)) {
-        return;
-      }
-      showRankPopover = false;
-    },
-  );
-
   const keys = new PressedKeys();
   keys.onKeys(['Escape'], () => {
-    if (showRankPopover) {
-      showRankPopover = false;
-      rankToggleBtn?.focus();
-    } else if (mobileFiltersOpen) {
+    if (mobileFiltersOpen) {
       mobileFiltersOpen = false;
     }
   });
@@ -717,19 +699,6 @@
               {/if}
             </button>
           {/if}
-          <button
-            type="button"
-            bind:this={rankToggleBtn}
-            class="btn btn-sm btn-ghost btn-icon"
-            class:rank-btn-active={showRankPopover}
-            title="Configure ranking priority"
-            aria-label="Configure ranking priority"
-            aria-expanded={showRankPopover}
-            aria-controls="rank-popover"
-            onclick={() => (showRankPopover = !showRankPopover)}
-          >
-            <SlidersHorizontal size={13} />
-          </button>
         </div>
 
         {#if uiPrefs.searchLayout === 'grouped' && userGroups.length > 0 && !layout.isMobile}
@@ -755,30 +724,6 @@
               {allUsersCollapsed ? 'Expand all' : 'Collapse all'}
             </button>
           {/if}
-        </div>
-      {/if}
-
-      {#if showRankPopover}
-        <div
-          id="rank-popover"
-          class="rank-popover panel"
-          bind:this={rankBox}
-          transition:fly={{ y: -6, duration: 150 }}
-        >
-          <div class="rank-popover-head">
-            <strong>Search Ranking Rules</strong>
-            <button
-              type="button"
-              class="btn btn-sm btn-ghost"
-              onclick={() => {
-                showRankPopover = false;
-                router.navigate('settings');
-              }}
-            >
-              All display settings
-            </button>
-          </div>
-          <RankingEditor compact />
         </div>
       {/if}
     </div>
@@ -1030,33 +975,6 @@
 
   .refresh-pill:hover {
     background-color: var(--color-accent-soft-hover);
-  }
-
-  .rank-btn-active {
-    background-color: var(--color-accent-soft);
-    color: var(--color-accent);
-  }
-
-  .rank-popover {
-    position: absolute;
-    top: calc(100% + 0.35rem);
-    right: 0.875rem;
-    z-index: 30;
-    width: min(30rem, calc(100vw - 1.5rem));
-    padding: 0.75rem;
-    box-shadow: var(--shadow-popover);
-  }
-
-  .rank-popover-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.5rem;
-    margin-bottom: 0.5rem;
-  }
-
-  .rank-popover-head strong {
-    font-size: 13px;
   }
 
   .sort-pair {

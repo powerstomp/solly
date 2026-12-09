@@ -16,10 +16,13 @@ export interface SearchRankConfig {
   rules: RankRule[];
 }
 
-export interface UiPreferences {
+export interface LocalUiPreferences {
   theme: ThemeMode;
   searchLayout: SearchLayout;
   transfersLayout: TransfersLayout;
+}
+
+export interface UiPreferences extends LocalUiPreferences {
   searchRank: SearchRankConfig;
 }
 
@@ -44,11 +47,17 @@ export function createDefaultRankConfig(): SearchRankConfig {
   };
 }
 
-export function createDefaultUiPreferences(): UiPreferences {
+export function createDefaultLocalUiPreferences(): LocalUiPreferences {
   return {
     theme: 'dark',
     searchLayout: 'grouped',
     transfersLayout: 'grouped',
+  };
+}
+
+export function createDefaultUiPreferences(): UiPreferences {
+  return {
+    ...createDefaultLocalUiPreferences(),
     searchRank: createDefaultRankConfig(),
   };
 }
@@ -178,8 +187,10 @@ export function parseRankSpec(spec: string, matchCutoff = 1): SearchRankConfig {
   });
 }
 
-export function normalizeUiPreferences(raw?: Partial<UiPreferences> | null): UiPreferences {
-  const defaults = createDefaultUiPreferences();
+export function normalizeLocalUiPreferences(
+  raw?: Partial<LocalUiPreferences> | null,
+): LocalUiPreferences {
+  const defaults = createDefaultLocalUiPreferences();
   if (!raw || typeof raw !== 'object') {
     return defaults;
   }
@@ -189,8 +200,52 @@ export function normalizeUiPreferences(raw?: Partial<UiPreferences> | null): UiP
     theme,
     searchLayout: raw.searchLayout === 'flat' ? 'flat' : 'grouped',
     transfersLayout: raw.transfersLayout === 'flat' ? 'flat' : 'grouped',
-    searchRank: normalizeRankConfig(raw.searchRank),
   };
+}
+
+export function normalizeUiPreferences(raw?: Partial<UiPreferences> | null): UiPreferences {
+  const local = normalizeLocalUiPreferences(raw);
+  return {
+    ...local,
+    searchRank:
+      raw && typeof raw === 'object'
+        ? normalizeRankConfig(raw.searchRank)
+        : createDefaultRankConfig(),
+  };
+}
+
+/**
+ * Resolves raw daemon rank inputs into canonical (spec, clampedCutoff) form.
+ */
+export function canonicalizeServerRank(
+  spec?: string,
+  cutoff?: number,
+): { spec: string; cutoff: number } {
+  const rawCutoff = typeof cutoff === 'number' && Number.isFinite(cutoff) ? cutoff : 1;
+  const parsed = parseRankSpec(spec ?? '', rawCutoff);
+  return {
+    spec: serializeRankSpec(parsed),
+    cutoff: parsed.matchCutoff,
+  };
+}
+
+/**
+ * Returns true when a rank config differs from the daemon default.
+ */
+export function isCustomSearchRank(cfg: SearchRankConfig): boolean {
+  const def = canonicalizeServerRank('', 1);
+  const norm = normalizeRankConfig(cfg);
+  return serializeRankSpec(norm) !== def.spec || norm.matchCutoff !== def.cutoff;
+}
+
+/**
+ * Extracts legacy v0.3 searchRank stored inside solly.ui_prefs for one-time server migration.
+ */
+export function extractLegacySearchRank(raw: unknown): SearchRankConfig | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = (raw as { searchRank?: unknown }).searchRank;
+  if (!candidate || typeof candidate !== 'object') return null;
+  return normalizeRankConfig(candidate as Partial<SearchRankConfig>);
 }
 
 export function parsePreferredFormats(raw: string): string[] {
