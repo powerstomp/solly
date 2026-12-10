@@ -5,6 +5,8 @@ An **experimental** Soulseek client that's decently lightweight. Heavily referen
 > [!NOTE]
 > I run this myself but please make an issue/PR if you find any unintuitive UI/UX or performance issues. Thanks.
 
+<img width="1269" height="436" alt="Search screen" src="https://github.com/user-attachments/assets/a72482f3-bdec-4501-b7ff-65654188304d" />
+
 ## Quickstart
 
 Download a release binary for your OS/arch from [GitHub Releases](https://github.com/powerstomp/solly/releases) and verify `SHA256SUMS.txt`.
