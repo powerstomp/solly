@@ -286,6 +286,8 @@ type HistoryQuery struct {
 	State     *State
 	UserQuery string
 	Grouped   bool
+	Sort      string
+	Dir       string
 	Limit     int
 	Offset    int
 }
@@ -1015,6 +1017,8 @@ func snapshotFromRecord(r PersistenceRecord) Snapshot {
 		LocalPath: r.LocalPath,
 		Size:      r.Size,
 		BytesDone: r.BytesDone,
+		SpeedBps:  0,
+		QueuePos:  0,
 		Err:       r.Err,
 		CreatedAt: r.CreatedAt,
 		UpdatedAt: r.UpdatedAt,

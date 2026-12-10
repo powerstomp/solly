@@ -1,5 +1,6 @@
 <script lang="ts">
   import { resource, watch } from 'runed';
+  import { SvelteSet } from 'svelte/reactivity';
   import { FolderOpen, Info, LoaderCircle, MessageSquare, Trash2, UserPlus } from '@lucide/svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
@@ -18,8 +19,10 @@
   let filter = $state<PeerFilter>('');
   let fetchingInfoUser = $state('');
   let usernameInput = $state('');
+  let addingBuddy = $state(false);
   let editingNoteUser = $state('');
   let noteDraft = $state('');
+  const busyPeers = new SvelteSet<string>();
 
   const peersRes = resource(
     () => filter,
@@ -58,7 +61,8 @@
   async function addBuddy(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     const u = usernameInput.trim();
-    if (!u) return;
+    if (!u || addingBuddy) return;
+    addingBuddy = true;
     try {
       await unwrap(updatePeer({ path: { username: u }, body: { is_buddy: true } }));
       usernameInput = '';
@@ -66,6 +70,8 @@
       toasts.success(`Added ${u} as buddy`);
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to add peer');
+    } finally {
+      addingBuddy = false;
     }
   }
 
@@ -73,6 +79,9 @@
     peer: PeerDto,
     field: 'is_buddy' | 'is_banned' | 'is_ignored',
   ): Promise<void> {
+    const key = `flag:${peer.username}`;
+    if (busyPeers.has(key)) return;
+    busyPeers.add(key);
     try {
       const body =
         field === 'is_buddy'
@@ -84,16 +93,23 @@
       peersRes.mutate(peersRes.current.map((p) => (p.username === updated.username ? updated : p)));
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to update peer');
+    } finally {
+      busyPeers.delete(key);
     }
   }
 
   async function saveNote(username: string): Promise<void> {
+    const key = `note:${username}`;
+    if (busyPeers.has(key)) return;
+    busyPeers.add(key);
     try {
       const updated = await unwrap(updatePeer({ path: { username }, body: { note: noteDraft } }));
       peersRes.mutate(peersRes.current.map((p) => (p.username === updated.username ? updated : p)));
       editingNoteUser = '';
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to save note');
+    } finally {
+      busyPeers.delete(key);
     }
   }
 
@@ -112,11 +128,16 @@
   }
 
   async function removePeer(username: string): Promise<void> {
+    const key = `del:${username}`;
+    if (busyPeers.has(key)) return;
+    busyPeers.add(key);
     try {
       await unwrap(deletePeer({ path: { username } }));
       peersRes.mutate(peersRes.current.filter((p) => p.username !== username));
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to delete peer');
+    } finally {
+      busyPeers.delete(key);
     }
   }
 </script>
@@ -133,11 +154,13 @@
 {/snippet}
 
 {#snippet flagsCell(p: PeerDto)}
+  {@const flagsBusy = busyPeers.has(`flag:${p.username}`) || busyPeers.has(`del:${p.username}`)}
   <div class="flag-btns">
     <button
       type="button"
       class="btn btn-sm"
       class:btn-primary={p.is_buddy}
+      disabled={flagsBusy}
       aria-pressed={p.is_buddy}
       onclick={() => toggleFlag(p, 'is_buddy')}
     >
@@ -147,6 +170,7 @@
       type="button"
       class="btn btn-sm"
       class:btn-danger={p.is_banned}
+      disabled={flagsBusy}
       aria-pressed={p.is_banned}
       onclick={() => toggleFlag(p, 'is_banned')}
     >
@@ -156,6 +180,7 @@
       type="button"
       class="btn btn-sm"
       class:badge-warn={p.is_ignored}
+      disabled={flagsBusy}
       aria-pressed={p.is_ignored}
       onclick={() => toggleFlag(p, 'is_ignored')}
     >
@@ -191,9 +216,16 @@
         class="field field-sm note-input"
         type="text"
         bind:value={noteDraft}
+        disabled={busyPeers.has(`note:${p.username}`)}
         aria-label="Note for {p.username}"
       />
-      <button type="submit" class="btn btn-sm btn-primary">Save</button>
+      <button
+        type="submit"
+        class="btn btn-sm btn-primary"
+        disabled={busyPeers.has(`note:${p.username}`)}
+      >
+        {busyPeers.has(`note:${p.username}`) ? 'Saving...' : 'Save'}
+      </button>
     </form>
   {:else}
     <button
@@ -249,9 +281,14 @@
       class="btn btn-sm btn-danger btn-icon"
       title="Remove peer"
       aria-label="Remove {p.username}"
+      disabled={busyPeers.has(`del:${p.username}`)}
       onclick={() => removePeer(p.username)}
     >
-      <Trash2 size={12} />
+      {#if busyPeers.has(`del:${p.username}`)}
+        <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+      {:else}
+        <Trash2 size={12} />
+      {/if}
     </button>
   </div>
 {/snippet}
@@ -295,8 +332,12 @@
         placeholder="Add buddy username..."
         aria-label="Add buddy username"
       />
-      <button type="submit" class="btn btn-primary" disabled={!usernameInput.trim()}>
-        <UserPlus size={14} />
+      <button type="submit" class="btn btn-primary" disabled={!usernameInput.trim() || addingBuddy}>
+        {#if addingBuddy}
+          <span class="spin" aria-hidden="true"><LoaderCircle size={14} /></span>
+        {:else}
+          <UserPlus size={14} />
+        {/if}
         Add Buddy
       </button>
     </form>

@@ -113,6 +113,18 @@ type wishlistIDInput struct {
 	ID string `path:"id" minLength:"1"`
 }
 
+type deleteWishlistInput struct {
+	ID            string `path:"id" minLength:"1"`
+	DemoteSession bool   `query:"demote_session"`
+}
+
+type deleteWishlistOutput struct {
+	Body struct {
+		Status         string            `json:"status"`
+		DemotedSession *SearchSessionDTO `json:"demoted_session,omitempty"`
+	}
+}
+
 type listHistoryInput struct {
 	Limit int `query:"limit" minimum:"1" maximum:"500" default:"100"`
 }
@@ -341,14 +353,18 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 		Path:        "/api/v1/wishlists/{id}",
 		Summary:     "Delete a wishlist query",
 		Tags:        []string{"Search"},
-	}, func(ctx context.Context, in *wishlistIDInput) (*statusMessageOutput, error) {
+	}, func(ctx context.Context, in *deleteWishlistInput) (*deleteWishlistOutput, error) {
 		if deps.Search == nil {
 			return nil, mapErr(ErrUnavailable)
 		}
-		if err := deps.Search.DeleteWishlist(ctx, in.ID); err != nil {
+		demoted, err := deps.Search.DeleteWishlist(ctx, in.ID, in.DemoteSession)
+		if err != nil {
 			return nil, mapErr(err)
 		}
-		return okStatus(), nil
+		var out deleteWishlistOutput
+		out.Body.Status = "ok"
+		out.Body.DemotedSession = demoted
+		return &out, nil
 	})
 
 	huma.Register(api, huma.Operation{

@@ -309,6 +309,29 @@ func TestTransferHistoryPagingAndUserFilter(t *testing.T) {
 	if _, ok, _ := db.GetTransfer(ctx, "dl-1"); !ok {
 		t.Fatal("expected carol dl-1 preserved")
 	}
+
+	// Verify flat & grouped sorting across created / recent / user orders.
+	byCreatedAsc, err := db.QueryTransfersPage(ctx, TransferPageQuery{Direction: 0, Grouped: false, Sort: "created", Dir: "asc", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(byCreatedAsc.Items) != 4 || byCreatedAsc.Items[0].ID != "dl-1" || byCreatedAsc.Items[3].ID != "dl-5" {
+		t.Fatalf("unexpected created asc order: %+v", byCreatedAsc.Items)
+	}
+	byRecentDesc, err := db.QueryTransfersPage(ctx, TransferPageQuery{Direction: 0, Grouped: false, Sort: "recent", Dir: "desc", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(byRecentDesc.Items) != 4 || byRecentDesc.Items[0].ID != "dl-1" || byRecentDesc.Items[1].ID != "dl-2" {
+		t.Fatalf("unexpected recent desc order: %+v", byRecentDesc.Items)
+	}
+	byUserGrouped, err := db.QueryTransfersPage(ctx, TransferPageQuery{Direction: 0, Grouped: true, Sort: "user", Dir: "desc", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(byUserGrouped.Items) != 4 || byUserGrouped.Items[0].Username != "carol" || byUserGrouped.Items[3].Username != "alice" {
+		t.Fatalf("unexpected user desc grouped order: %+v", byUserGrouped.Items)
+	}
 }
 
 func TestChatMessagesPaginationAndFTS5Triggers(t *testing.T) {
@@ -734,15 +757,15 @@ func TestSchemaMigrationsAndUpgrades(t *testing.T) {
 	}
 	_ = legacy.Close()
 
-	// Opening via store.Open must upgrade user_version to latest (2) while preserving existing rows.
+	// Opening via store.Open must upgrade user_version to latest (3) while preserving existing rows.
 	db, err := Open(ctx, dbPath)
 	if err != nil {
 		t.Fatalf("Open legacy DB failed: %v", err)
 	}
 	ver, err := db.SchemaVersion(ctx)
-	if err != nil || ver != 2 {
+	if err != nil || ver != 3 {
 		_ = db.Close()
-		t.Fatalf("SchemaVersion = (%d, %v), want (2, nil)", ver, err)
+		t.Fatalf("SchemaVersion = (%d, %v), want (3, nil)", ver, err)
 	}
 	history, err := db.ListSearchHistory(ctx, 10)
 	if err != nil || len(history) != 1 || history[0].Query != "boards of canada" {
@@ -755,28 +778,34 @@ func TestSchemaMigrationsAndUpgrades(t *testing.T) {
 		_ = db.Close()
 		t.Fatal(err)
 	}
+	v3SQL, err := migrationsFS.ReadFile("migrations/0003_transfer_created_idx.sql")
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
 
-	// Simulate applying a v3 migration on top of v2.
+	// Simulate applying a v4 migration on top of v3.
 	fsys := fstest.MapFS{
-		"migrations/0001_init.sql":             {Data: initSQL},
-		"migrations/0002_wishlist_results.sql": {Data: v2SQL},
-		"migrations/0003_add_note.sql":         {Data: []byte(`ALTER TABLE search_history ADD COLUMN tag TEXT NOT NULL DEFAULT '';`)},
+		"migrations/0001_init.sql":                 {Data: initSQL},
+		"migrations/0002_wishlist_results.sql":     {Data: v2SQL},
+		"migrations/0003_transfer_created_idx.sql": {Data: v3SQL},
+		"migrations/0004_add_note.sql":             {Data: []byte(`ALTER TABLE search_history ADD COLUMN tag TEXT NOT NULL DEFAULT '';`)},
 	}
 	if err := applyMigrationsFromFS(ctx, db.writer, fsys, "migrations"); err != nil {
 		_ = db.Close()
-		t.Fatalf("applyMigrationsFromFS v3 failed: %v", err)
+		t.Fatalf("applyMigrationsFromFS v4 failed: %v", err)
 	}
 	if err := applyMigrationsFromFS(ctx, db.writer, fsys, "migrations"); err != nil {
 		_ = db.Close()
-		t.Fatalf("idempotent re-apply v3 failed: %v", err)
+		t.Fatalf("idempotent re-apply v4 failed: %v", err)
 	}
 	ver, err = db.SchemaVersion(ctx)
-	if err != nil || ver != 3 {
+	if err != nil || ver != 4 {
 		_ = db.Close()
-		t.Fatalf("SchemaVersion after v3 = (%d, %v), want (3, nil)", ver, err)
+		t.Fatalf("SchemaVersion after v4 = (%d, %v), want (4, nil)", ver, err)
 	}
 
-	// Opening with an older binary (only v2 known) against a v3 DB must fail safely.
+	// Opening with an older binary (only v3 known) against a v4 DB must fail safely.
 	_ = db.Close()
 	if _, err := Open(ctx, dbPath); err == nil {
 		t.Fatal("expected Open to fail when DB schema version is newer than binary")

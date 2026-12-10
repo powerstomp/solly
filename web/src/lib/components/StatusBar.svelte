@@ -219,10 +219,6 @@
                 </dd>
               </div>
               <div>
-                <dt>Search queues</dt>
-                <dd>eval {d.search_eval_queue} · send {d.search_send_queue}</dd>
-              </div>
-              <div>
                 <dt>Distrib tree</dt>
                 <dd>
                   {#if d.is_server_parent}
@@ -253,10 +249,6 @@
                     Off
                   {/if}
                 </dd>
-              </div>
-              <div>
-                <dt>Runtime</dt>
-                <dd>{d.goroutines} goroutines · {formatBytes(d.heap_alloc_bytes)}</dd>
               </div>
             </dl>
           {:else if diagRes.error}

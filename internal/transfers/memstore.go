@@ -159,17 +159,9 @@ func queryPersistenceRecords(all []PersistenceRecord, q HistoryQuery) ([]Persist
 		filtered = append(filtered, r)
 	}
 
+	sortKey, asc := normalizeHistorySort(q.Sort, q.Dir)
 	slices.SortFunc(filtered, func(a, b PersistenceRecord) int {
-		if pa, pb := transferStatePriority(a.State), transferStatePriority(b.State); pa != pb {
-			return cmp.Compare(pb, pa)
-		}
-		if !a.UpdatedAt.Equal(b.UpdatedAt) {
-			if a.UpdatedAt.After(b.UpdatedAt) {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a.ID, b.ID)
+		return comparePersistenceRecords(a, b, sortKey, asc)
 	})
 
 	total := len(filtered)
@@ -184,6 +176,9 @@ func queryPersistenceRecords(all []PersistenceRecord, q HistoryQuery) ([]Persist
 	type userBucket struct {
 		username   string
 		maxPrio    int
+		minCreated time.Time
+		maxCreated time.Time
+		minUpdated time.Time
 		maxUpdated time.Time
 		items      []PersistenceRecord
 	}
@@ -192,12 +187,27 @@ func queryPersistenceRecords(all []PersistenceRecord, q HistoryQuery) ([]Persist
 	for _, r := range filtered {
 		ub, ok := byUser[r.Username]
 		if !ok {
-			ub = &userBucket{username: r.Username, maxUpdated: r.UpdatedAt}
+			ub = &userBucket{
+				username:   r.Username,
+				minCreated: r.CreatedAt,
+				maxCreated: r.CreatedAt,
+				minUpdated: r.UpdatedAt,
+				maxUpdated: r.UpdatedAt,
+			}
 			byUser[r.Username] = ub
 			buckets = append(buckets, ub)
 		}
 		if p := transferStatePriority(r.State); p > ub.maxPrio {
 			ub.maxPrio = p
+		}
+		if r.CreatedAt.Before(ub.minCreated) {
+			ub.minCreated = r.CreatedAt
+		}
+		if r.CreatedAt.After(ub.maxCreated) {
+			ub.maxCreated = r.CreatedAt
+		}
+		if r.UpdatedAt.Before(ub.minUpdated) {
+			ub.minUpdated = r.UpdatedAt
 		}
 		if r.UpdatedAt.After(ub.maxUpdated) {
 			ub.maxUpdated = r.UpdatedAt
@@ -206,14 +216,41 @@ func queryPersistenceRecords(all []PersistenceRecord, q HistoryQuery) ([]Persist
 	}
 
 	slices.SortFunc(buckets, func(a, b *userBucket) int {
-		if a.maxPrio != b.maxPrio {
-			return cmp.Compare(b.maxPrio, a.maxPrio)
-		}
-		if !a.maxUpdated.Equal(b.maxUpdated) {
-			if a.maxUpdated.After(b.maxUpdated) {
-				return -1
+		var res int
+		switch sortKey {
+		case "created":
+			if asc {
+				res = a.minCreated.Compare(b.minCreated)
+			} else {
+				res = b.maxCreated.Compare(a.maxCreated)
 			}
-			return 1
+		case "recent":
+			if asc {
+				res = a.minUpdated.Compare(b.minUpdated)
+			} else {
+				res = b.maxUpdated.Compare(a.maxUpdated)
+			}
+		case "user":
+			la, lb := strings.ToLower(a.username), strings.ToLower(b.username)
+			if asc {
+				res = strings.Compare(la, lb)
+			} else {
+				res = strings.Compare(lb, la)
+			}
+		default:
+			switch {
+			case a.maxPrio != b.maxPrio && asc:
+				res = cmp.Compare(a.maxPrio, b.maxPrio)
+			case a.maxPrio != b.maxPrio:
+				res = cmp.Compare(b.maxPrio, a.maxPrio)
+			case asc:
+				res = a.maxCreated.Compare(b.maxCreated)
+			default:
+				res = b.maxCreated.Compare(a.maxCreated)
+			}
+		}
+		if res != 0 {
+			return res
 		}
 		return strings.Compare(a.username, b.username)
 	})
@@ -228,6 +265,67 @@ func queryPersistenceRecords(all []PersistenceRecord, q HistoryQuery) ([]Persist
 		items = append(items, ub.items...)
 	}
 	return items, total, totalUsers, counts
+}
+
+func normalizeHistorySort(sortBy, dir string) (key string, asc bool) {
+	switch strings.ToLower(strings.TrimSpace(sortBy)) {
+	case "created", "recent", "user":
+		key = strings.ToLower(strings.TrimSpace(sortBy))
+	default:
+		key = "status"
+	}
+	switch strings.ToLower(strings.TrimSpace(dir)) {
+	case "asc":
+		return key, true
+	case "desc":
+		return key, false
+	default:
+		return key, key == "user"
+	}
+}
+
+func comparePersistenceRecords(a, b PersistenceRecord, sortKey string, asc bool) int {
+	var res int
+	switch sortKey {
+	case "created":
+		if asc {
+			res = a.CreatedAt.Compare(b.CreatedAt)
+		} else {
+			res = b.CreatedAt.Compare(a.CreatedAt)
+		}
+	case "recent":
+		if asc {
+			res = a.UpdatedAt.Compare(b.UpdatedAt)
+		} else {
+			res = b.UpdatedAt.Compare(a.UpdatedAt)
+		}
+	case "user":
+		la, lb := strings.ToLower(a.Username), strings.ToLower(b.Username)
+		if asc {
+			res = strings.Compare(la, lb)
+		} else {
+			res = strings.Compare(lb, la)
+		}
+		if res == 0 {
+			res = b.CreatedAt.Compare(a.CreatedAt)
+		}
+	default:
+		if pa, pb := transferStatePriority(a.State), transferStatePriority(b.State); pa != pb {
+			if asc {
+				res = cmp.Compare(pa, pb)
+			} else {
+				res = cmp.Compare(pb, pa)
+			}
+		} else if asc {
+			res = a.CreatedAt.Compare(b.CreatedAt)
+		} else {
+			res = b.CreatedAt.Compare(a.CreatedAt)
+		}
+	}
+	if res != 0 {
+		return res
+	}
+	return strings.Compare(a.ID, b.ID)
 }
 
 func transferStatePriority(st State) int {

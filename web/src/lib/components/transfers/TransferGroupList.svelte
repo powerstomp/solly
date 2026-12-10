@@ -3,6 +3,7 @@
   import {
     ArrowDownUp,
     FolderSearch,
+    LoaderCircle,
     Pause,
     Play,
     RotateCcw,
@@ -145,11 +146,14 @@
             {ug.speedBps > 0 ? formatSpeed(ug.speedBps) : '—'}
           </span>
 
+          {@const userAllIds = userItems.map((i) => i.id)}
+          {@const userBusy = transfersStore.anyBusy(userAllIds)}
           <span class="col-act row-actions">
             {#if userPausable.length > 0}
               <button
                 type="button"
                 class="btn btn-sm btn-ghost btn-icon"
+                disabled={transfersStore.anyBusy(userPausable)}
                 title="Pause all for peer"
                 aria-label="Pause all for {ug.username}"
                 onclick={() => void transfersStore.batchAction(direction, userPausable, 'pause')}
@@ -161,6 +165,7 @@
               <button
                 type="button"
                 class="btn btn-sm btn-ghost btn-icon"
+                disabled={transfersStore.anyBusy(userResumable)}
                 title="Resume all for peer"
                 aria-label="Resume all for {ug.username}"
                 onclick={() => void transfersStore.batchAction(direction, userResumable, 'resume')}
@@ -172,6 +177,7 @@
               <button
                 type="button"
                 class="btn btn-sm btn-ghost btn-icon"
+                disabled={transfersStore.anyBusy(userRetryable)}
                 title="Retry errored for peer"
                 aria-label="Retry errored for {ug.username}"
                 onclick={() => void transfersStore.batchAction(direction, userRetryable, 'retry')}
@@ -182,17 +188,16 @@
             <button
               type="button"
               class="btn btn-sm btn-danger btn-icon"
+              disabled={userBusy}
               title="Remove all for peer"
               aria-label="Remove all for {ug.username}"
-              onclick={() =>
-                void transfersStore.batchAction(
-                  direction,
-                  userItems.map((i) => i.id),
-                  'remove',
-                  true,
-                )}
+              onclick={() => void transfersStore.batchAction(direction, userAllIds, 'remove', true)}
             >
-              <Trash2 size={12} />
+              {#if userBusy}
+                <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+              {:else}
+                <Trash2 size={12} />
+              {/if}
             </button>
           </span>
         {/snippet}
@@ -233,6 +238,8 @@
                 {fg.speedBps > 0 ? formatSpeed(fg.speedBps) : '—'}
               </span>
 
+              {@const folderAllIds = fg.items.map((i) => i.id)}
+              {@const folderBusy = transfersStore.anyBusy(folderAllIds)}
               <span class="col-act row-actions">
                 <button
                   type="button"
@@ -251,6 +258,7 @@
                   <button
                     type="button"
                     class="btn btn-sm btn-ghost btn-icon"
+                    disabled={transfersStore.anyBusy(folderPausable)}
                     title="Pause folder"
                     aria-label="Pause folder"
                     onclick={() =>
@@ -263,6 +271,7 @@
                   <button
                     type="button"
                     class="btn btn-sm btn-ghost btn-icon"
+                    disabled={transfersStore.anyBusy(folderResumable)}
                     title="Resume folder"
                     aria-label="Resume folder"
                     onclick={() =>
@@ -275,6 +284,7 @@
                   <button
                     type="button"
                     class="btn btn-sm btn-ghost btn-icon"
+                    disabled={transfersStore.anyBusy(folderRetryable)}
                     title="Retry errored in folder"
                     aria-label="Retry errored in folder"
                     onclick={() =>
@@ -286,17 +296,17 @@
                 <button
                   type="button"
                   class="btn btn-sm btn-danger btn-icon"
+                  disabled={folderBusy}
                   title="Remove folder"
                   aria-label="Remove folder"
                   onclick={() =>
-                    void transfersStore.batchAction(
-                      direction,
-                      fg.items.map((i) => i.id),
-                      'remove',
-                      true,
-                    )}
+                    void transfersStore.batchAction(direction, folderAllIds, 'remove', true)}
                 >
-                  <Trash2 size={12} />
+                  {#if folderBusy}
+                    <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+                  {:else}
+                    <Trash2 size={12} />
+                  {/if}
                 </button>
               </span>
             {/snippet}

@@ -355,13 +355,38 @@
     return dir.endsWith(sep) ? `${dir}${filename}` : `${dir}${sep}${filename}`;
   }
 
+  const downloadingFiles = new SvelteSet<string>();
+
   async function downloadFile(file: RemoteFileDto): Promise<void> {
     if (!activeUser) return;
-    await transfersStore.enqueue({
-      username: activeUser,
-      virt_path: joinVirtPath(currentPath, file.name),
-      size: file.size,
-    });
+    const key = `${currentPath}\0${file.name}`;
+    if (downloadingFiles.has(key)) return;
+    downloadingFiles.add(key);
+    try {
+      await transfersStore.enqueue({
+        username: activeUser,
+        virt_path: joinVirtPath(currentPath, file.name),
+        size: file.size,
+      });
+    } finally {
+      downloadingFiles.delete(key);
+    }
+  }
+
+  async function downloadMatchedFile(m: BrowseSearchHitDto): Promise<void> {
+    if (!activeUser) return;
+    const key = `${m.folder_path}\0${m.file.name}`;
+    if (downloadingFiles.has(key)) return;
+    downloadingFiles.add(key);
+    try {
+      await transfersStore.enqueue({
+        username: activeUser,
+        virt_path: joinVirtPath(m.folder_path, m.file.name),
+        size: m.file.size,
+      });
+    } finally {
+      downloadingFiles.delete(key);
+    }
   }
 
   async function downloadFolder(folderPath: string): Promise<void> {
@@ -650,16 +675,12 @@
             {currentFolderBytes}
             childrenLoading={childrenRes.loading}
             hasTreeRows={treeRows.length > 0}
+            downloadingKeys={downloadingFiles}
             onOpenSearchFolder={(p) => {
               treeSearchInput = '';
               enterFolder(p);
             }}
-            onDownloadSearchHit={(m: BrowseSearchHitDto) =>
-              void transfersStore.enqueue({
-                username: activeUser,
-                virt_path: joinVirtPath(m.folder_path, m.file.name),
-                size: m.file.size,
-              })}
+            onDownloadSearchHit={downloadMatchedFile}
             onDownloadFile={downloadFile}
           />
         </div>

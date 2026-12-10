@@ -1140,3 +1140,118 @@ func TestConfigServicePublishesConfigUpdatedEvent(t *testing.T) {
 		}
 	}
 }
+
+func TestWishlistPromoteDemoteAndNestedRecursiveDownload(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.ListenPort = 0
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DownloadDir = filepath.Join(tmp, "dl")
+	cfg.IncompleteDir = filepath.Join(tmp, "inc")
+	cfg.AutoConnect = false
+	cfg.RescanOnStartup = false
+	cfg.Shares = []config.ShareDir{}
+
+	ctx := t.Context()
+	d, err := New(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	d.Start(ctx, true, true)
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = d.Shutdown(shutCtx)
+	}()
+
+	svc := searchService{d: d}
+	started, err := svc.StartSearch(ctx, api.StartSearchRequest{
+		Query: "boards of canada",
+		Mode:  "global",
+	})
+	if err != nil {
+		t.Fatalf("StartSearch: %v", err)
+	}
+	d.searchMgr.AddResponse(started.Token, search.PeerResponse{
+		Username: "peer1",
+		Files: []search.ResponseFile{
+			{VirtPath: `Music\BoC\01.flac`, Size: 100},
+			{VirtPath: `Music\BoC\02.flac`, Size: 200},
+		},
+	})
+
+	// Promote manual search session to wishlist while preserving hits and token.
+	wDTO, err := svc.UpsertWishlist(ctx, api.CreateWishlistRequest{
+		Query:        "boards of canada",
+		FromSearchID: started.ID,
+	})
+	if err != nil {
+		t.Fatalf("UpsertWishlist promote: %v", err)
+	}
+	wantSessID := wishlistSessionPrefix + wDTO.ID
+	if wDTO.SessionID != wantSessID || wDTO.HitCount != 2 {
+		t.Fatalf("expected promoted wishlist session %s with 2 hits, got %+v", wantSessID, wDTO)
+	}
+	if _, ok := d.searchMgr.Get(started.ID); ok {
+		t.Fatalf("expected old search ID %s to be replaced by %s", started.ID, wantSessID)
+	}
+
+	// Demote wishlist back to a manual search session cleanly.
+	demoted, err := svc.DeleteWishlist(ctx, wDTO.ID, true)
+	if err != nil {
+		t.Fatalf("DeleteWishlist demote: %v", err)
+	}
+	if demoted == nil || !strings.HasPrefix(demoted.ID, "search-") || demoted.HitCount != 2 || demoted.Mode != "global" {
+		t.Fatalf("unexpected demoted session: %+v", demoted)
+	}
+	if _, ok := d.searchMgr.Get(wantSessID); ok {
+		t.Fatalf("expected wishlist session %s removed after demotion", wantSessID)
+	}
+
+	// Recursive browse download preserves nested relative subfolder hierarchy.
+	d.browseMgr.Set(browse.NewTree("nestedpeer", []browse.Folder{
+		{
+			Path: `Music\Album`,
+			Files: []browse.RemoteFile{
+				{Name: "01.flac", Size: 100},
+			},
+		},
+		{
+			Path: `Music\Album\Scans`,
+			Files: []browse.RemoteFile{
+				{Name: "cover.jpg", Size: 50},
+			},
+		},
+		{
+			Path: `Music\Album\Disc 2\Bonus`,
+			Files: []browse.RemoteFile{
+				{Name: "02.flac", Size: 120},
+			},
+		},
+	}))
+
+	bsvc := browseService{d: d}
+	snaps, err := bsvc.DownloadFolder(ctx, "nestedpeer", api.DownloadFolderRequest{
+		FolderPath: `Music\Album`,
+		Recursive:  true,
+	})
+	if err != nil {
+		t.Fatalf("DownloadFolder recursive: %v", err)
+	}
+	if len(snaps) != 3 {
+		t.Fatalf("expected 3 recursive snaps, got %d", len(snaps))
+	}
+	gotLocal := make(map[string]bool, len(snaps))
+	for _, snap := range snaps {
+		rel, relErr := filepath.Rel(cfg.DownloadDir, snap.LocalPath)
+		if relErr != nil {
+			t.Fatalf("filepath.Rel(%q, %q): %v", cfg.DownloadDir, snap.LocalPath, relErr)
+		}
+		gotLocal[filepath.ToSlash(rel)] = true
+	}
+	for _, wantRel := range []string{"Album/01.flac", "Album/Scans/cover.jpg", "Album/Disc 2/Bonus/02.flac"} {
+		if !gotLocal[wantRel] {
+			t.Fatalf("missing expected nested output path %q in %+v", wantRel, gotLocal)
+		}
+	}
+}

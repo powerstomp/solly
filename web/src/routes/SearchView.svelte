@@ -39,6 +39,7 @@
     SearchGroupedResultsPage,
     SearchHitDto,
     SearchResultsPage,
+    SearchSessionDto,
     SearchUserGroupDto,
     StartSearchRequest,
   } from '$lib/api/generated/types.gen';
@@ -100,11 +101,15 @@
     username: string;
     folderPath: string;
     fallbackFiles: SearchHitDto[];
+    childFolders: SearchFolderGroupDto[];
+    initialDestSubdir: string;
   }>({
     open: false,
     username: '',
     folderPath: '',
     fallbackFiles: [],
+    childFolders: [],
+    initialDestSubdir: '',
   });
 
   let showHistory = $state(false);
@@ -333,10 +338,19 @@
     }
   }
 
+  const closingSessionIds = new SvelteSet<string>();
+  const wishlistBusyIds = new SvelteSet<string>();
+
   async function handleCloseTab(id: string): Promise<void> {
-    const ok = await searchState.closeSession(id);
-    if (ok && activeId === id) {
-      selectTab(searchState.sessions[0]?.id ?? '');
+    if (closingSessionIds.has(id)) return;
+    closingSessionIds.add(id);
+    try {
+      const ok = await searchState.closeSession(id);
+      if (ok && activeId === id) {
+        selectTab(searchState.sessions[0]?.id ?? '');
+      }
+    } finally {
+      closingSessionIds.delete(id);
     }
   }
 
@@ -355,8 +369,17 @@
     router.navigate('search', id ? { id } : undefined, true);
   }
 
-  async function handleToggleWishlist(query: string): Promise<void> {
-    await searchState.toggleWishlistQuery(query);
+  async function handleToggleWishlist(sess: SearchSessionDto): Promise<void> {
+    if (wishlistBusyIds.has(sess.id)) return;
+    wishlistBusyIds.add(sess.id);
+    try {
+      const res = await searchState.toggleWishlistQuery(sess.query, sess);
+      if (res.newActiveId) {
+        selectTab(res.newActiveId);
+      }
+    } finally {
+      wishlistBusyIds.delete(sess.id);
+    }
   }
 
   function handleSort(col: string): void {
@@ -370,21 +393,36 @@
     offset = 0;
   }
 
+  const downloadingHits = new SvelteSet<string>();
+
   async function downloadHit(hit: SearchHitDto): Promise<void> {
-    await transfersStore.enqueue({
-      username: hit.username,
-      virt_path: hit.virt_path,
-      size: hit.size,
-    });
+    const key = `${hit.username}\0${hit.virt_path}`;
+    if (downloadingHits.has(key)) return;
+    downloadingHits.add(key);
+    try {
+      await transfersStore.enqueue({
+        username: hit.username,
+        virt_path: hit.virt_path,
+        size: hit.size,
+      });
+    } finally {
+      downloadingHits.delete(key);
+    }
   }
 
-  function openSearchFolderModal(username: string, folder: SearchFolderGroupDto): void {
+  function openSearchFolderModal(
+    username: string,
+    folder: SearchFolderGroupDto,
+    opts?: { childFolders?: SearchFolderGroupDto[]; initialDestSubdir?: string },
+  ): void {
     if (!username || !folder.dir) return;
     folderModal = {
       open: true,
       username,
       folderPath: folder.dir,
       fallbackFiles: folder.files ?? [],
+      childFolders: opts?.childFolders ?? [],
+      initialDestSubdir: opts?.initialDestSubdir ?? '',
     };
   }
 
@@ -577,6 +615,8 @@
     historyTotal={searchState.history.length}
     {sessions}
     {activeId}
+    closingIds={closingSessionIds}
+    {wishlistBusyIds}
     isWishlisted={(q) => searchState.isWishlistedQuery(q)}
     unseenHits={(s) => searchState.unseenHitsFor(s)}
     hasPreferredAlert={(s) => searchState.hasUnseenPreferred(s)}
@@ -782,15 +822,21 @@
     {/snippet}
 
     {#snippet actionsCell(hit: SearchHitDto)}
+      {@const dlBusy = downloadingHits.has(`${hit.username}\0${hit.virt_path}`)}
       <span class="row-actions">
         <button
           type="button"
           class="btn btn-sm btn-ghost btn-icon row-dl-btn"
+          disabled={dlBusy}
           title="Download file"
           aria-label="Download {hit.filename}"
           onclick={() => downloadHit(hit)}
         >
-          <Download size={13} />
+          {#if dlBusy}
+            <span class="spin" aria-hidden="true"><LoaderCircle size={13} /></span>
+          {:else}
+            <Download size={13} />
+          {/if}
         </button>
         <button
           type="button"
@@ -831,6 +877,7 @@
         {userGroups}
         loading={groupedRes.loading}
         {hasActiveFilters}
+        {downloadingHits}
         isUserCollapsed={(u) => collapsedUsers.has(u)}
         {isFolderCollapsed}
         {folderGroupKey}
@@ -909,6 +956,8 @@
   folderPath={folderModal.folderPath}
   preferredExts={filterFormat ? filterFormat.split(',') : []}
   fallbackFiles={folderModal.fallbackFiles}
+  childFolders={folderModal.childFolders}
+  initialDestSubdir={folderModal.initialDestSubdir}
   onClose={() => {
     folderModal = { ...folderModal, open: false };
   }}

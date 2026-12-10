@@ -1,7 +1,7 @@
 <script lang="ts">
   import { cubicOut } from 'svelte/easing';
   import { slide } from 'svelte/transition';
-  import { Heart, X } from '@lucide/svelte';
+  import { Heart, LoaderCircle, X } from '@lucide/svelte';
   import type { SearchHistoryDto, SearchSessionDto } from '$lib/api/generated/types.gen';
   import { isWishlistSession } from '$lib/stores/searchState.svelte';
 
@@ -11,6 +11,8 @@
     historyTotal: number;
     sessions: SearchSessionDto[];
     activeId: string;
+    closingIds?: ReadonlySet<string>;
+    wishlistBusyIds?: ReadonlySet<string>;
     isWishlisted: (query: string) => boolean;
     unseenHits: (sess: SearchSessionDto) => number;
     hasPreferredAlert: (sess: SearchSessionDto) => boolean;
@@ -18,7 +20,7 @@
     onOpenAllHistory: () => void;
     onSelectTab: (id: string) => void;
     onCloseTab: (id: string) => void;
-    onToggleWishlist: (query: string) => void;
+    onToggleWishlist: (sess: SearchSessionDto) => void;
   }
 
   let {
@@ -27,6 +29,8 @@
     historyTotal,
     sessions,
     activeId,
+    closingIds,
+    wishlistBusyIds,
     isWishlisted,
     unseenHits,
     hasPreferredAlert,
@@ -78,23 +82,31 @@
   {@const saved = wishlistTab || isWishlisted(sess.query)}
   {@const unseen = selected ? 0 : unseenHits(sess)}
   {@const prefAlert = !selected && hasPreferredAlert(sess)}
+  {@const closing = closingIds?.has(sess.id) ?? false}
+  {@const heartBusy = wishlistBusyIds?.has(sess.id) ?? false}
   <div
     class="tab-item"
     class:selected
     class:wishlist-tab={wishlistTab}
     class:has-unseen={unseen > 0}
     class:preferred-alert={prefAlert}
+    class:is-closing={closing}
   >
     <button
       type="button"
       class="tab-heart"
       class:saved
+      disabled={closing || heartBusy}
       title={saved ? 'Remove from wishlists' : 'Save query as auto-searching wishlist'}
       aria-label={saved ? `Remove ${sess.query} from wishlists` : `Save ${sess.query} to wishlists`}
       aria-pressed={saved}
-      onclick={() => onToggleWishlist(sess.query)}
+      onclick={() => onToggleWishlist(sess)}
     >
-      <Heart size={12} fill={saved ? 'currentColor' : 'none'} />
+      {#if heartBusy}
+        <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+      {:else}
+        <Heart size={12} fill={saved ? 'currentColor' : 'none'} />
+      {/if}
     </button>
     <button
       type="button"
@@ -122,13 +134,18 @@
     <button
       type="button"
       class="tab-close"
+      disabled={closing}
       title={wishlistTab ? 'Clear wishlist results and close tab' : `Close search ${sess.query}`}
       aria-label={wishlistTab
         ? `Clear results for wishlist ${sess.query}`
         : `Close search ${sess.query}`}
       onclick={() => onCloseTab(sess.id)}
     >
-      <X size={12} />
+      {#if closing}
+        <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+      {:else}
+        <X size={12} />
+      {/if}
     </button>
   </div>
 {/snippet}
@@ -221,22 +238,40 @@
     flex-shrink: 0;
     transition:
       background-color var(--dur-fast) var(--ease-out),
-      border-color var(--dur-fast) var(--ease-out);
+      border-color var(--dur-fast) var(--ease-out),
+      box-shadow var(--dur-fast) var(--ease-out);
   }
 
   .tab-item.wishlist-tab {
-    background-color: color-mix(in srgb, var(--color-accent) 7%, var(--color-surface));
+    background-color: color-mix(in srgb, var(--color-accent) 6%, var(--color-surface));
   }
 
-  .tab-item.preferred-alert {
-    border-top-color: var(--color-accent);
+  .tab-item.has-unseen:not(.selected) {
+    border-color: var(--color-accent-border);
+  }
+
+  .tab-item.preferred-alert:not(.selected) {
+    border-color: var(--color-accent-border-strong);
+    box-shadow: inset 2px 0 0 var(--color-accent);
     background-color: var(--color-accent-soft);
+  }
+
+  .tab-item.wishlist-tab.preferred-alert:not(.selected) {
+    background-color: color-mix(in srgb, var(--color-accent) 16%, var(--color-surface));
+  }
+
+  .tab-item.is-closing {
+    opacity: 0.55;
   }
 
   .tab-item.selected {
     border-color: var(--color-border-strong);
     border-top-color: var(--color-accent);
     background-color: var(--color-surface-elevated);
+  }
+
+  .tab-item.wishlist-tab.selected {
+    background-color: color-mix(in srgb, var(--color-accent) 6%, var(--color-surface-elevated));
   }
 
   .tab-heart {

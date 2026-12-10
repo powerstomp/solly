@@ -189,6 +189,8 @@ func (a transferStoreAdapter) QueryTransfersPage(
 		State:     statePtr,
 		UserQuery: q.UserQuery,
 		Grouped:   q.Grouped,
+		Sort:      q.Sort,
+		Dir:       q.Dir,
 		Limit:     q.Limit,
 		Offset:    q.Offset,
 	})

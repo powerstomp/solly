@@ -258,14 +258,27 @@ func (s *stubSearch) UpsertWishlist(_ context.Context, req CreateWishlistRequest
 	return w, nil
 }
 
-func (s *stubSearch) DeleteWishlist(_ context.Context, id string) error {
+func (s *stubSearch) DeleteWishlist(_ context.Context, id string, demoteSession bool) (*SearchSessionDTO, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.wishes[id]; !ok {
-		return ErrNotFound
+	w, ok := s.wishes[id]
+	if !ok {
+		return nil, ErrNotFound
 	}
 	delete(s.wishes, id)
-	return nil
+	if demoteSession {
+		delete(s.searches, "wishlist-"+id)
+		sess := SearchSessionDTO{
+			ID:        "search-demoted-" + id,
+			Token:     21,
+			Query:     w.Query,
+			Mode:      "global",
+			CreatedAt: time.Now(),
+		}
+		s.searches[sess.ID] = sess
+		return &sess, nil
+	}
+	return nil, nil
 }
 
 func (s *stubSearch) OpenWishlistSearch(_ context.Context, id string) (SearchSessionDTO, error) {

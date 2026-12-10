@@ -4,6 +4,7 @@
     Download,
     FolderDown,
     FolderSearch,
+    LoaderCircle,
     RotateCcw,
     Search as SearchIcon,
   } from '@lucide/svelte';
@@ -20,6 +21,7 @@
   } from '$lib/api/generated/types.gen';
   import { layout } from '$lib/stores/layout.svelte';
   import { router } from '$lib/stores/router.svelte';
+  import { buildSearchFolderNodes, suggestedNestedDestSubdir } from '$lib/stores/searchFolderTree';
   import { formatAudioQuality, formatBytes, formatDuration, formatSpeed } from '$lib/utils/format';
 
   interface Props {
@@ -27,6 +29,7 @@
     userGroups: SearchUserGroupDto[];
     loading: boolean;
     hasActiveFilters: boolean;
+    downloadingHits?: ReadonlySet<string>;
     isUserCollapsed: (username: string) => boolean;
     isFolderCollapsed: (ug: SearchUserGroupDto, key: string) => boolean;
     folderGroupKey: (username: string, dir: string) => string;
@@ -34,7 +37,11 @@
     onToggleFolder: (ug: SearchUserGroupDto, key: string) => void;
     onClearFilters: () => void;
     onDownloadHit: (hit: SearchHitDto) => void;
-    onOpenFolderModal: (username: string, fg: SearchFolderGroupDto) => void;
+    onOpenFolderModal: (
+      username: string,
+      fg: SearchFolderGroupDto,
+      opts?: { childFolders?: SearchFolderGroupDto[]; initialDestSubdir?: string },
+    ) => void;
     onPointerHoverChange: (hovering: boolean) => void;
     onScrollTopChange: (atTop: boolean) => void;
   }
@@ -44,6 +51,7 @@
     userGroups,
     loading,
     hasActiveFilters,
+    downloadingHits,
     isUserCollapsed,
     isFolderCollapsed,
     folderGroupKey,
@@ -159,12 +167,16 @@
             </button>
           {/snippet}
 
-          {#each ug.folders ?? [] as fg (fg.dir)}
+          {#each buildSearchFolderNodes(ug.folders ?? []) as node (node.folder.dir)}
+            {@const fg = node.folder}
             {@const fKey = folderGroupKey(ug.username, fg.dir)}
             {@const folderCollapsed = isFolderCollapsed(ug, fKey)}
             {@const folderQual = formatAudioQuality(fg)}
+            {@const nestedDestSubdir = suggestedNestedDestSubdir(node.rootParentDir, fg.dir)}
             <FolderGroupBlock
               dir={fg.dir}
+              displayDir={node.relativePath || fg.dir}
+              depth={node.depth}
               collapsed={folderCollapsed}
               preferred={Boolean(fg.is_preferred)}
               triggerClass="group-summary-trigger folder-trigger"
@@ -194,6 +206,15 @@
                   </span>
                   <span class="group-meta-sep" aria-hidden="true">·</span>
                 {/if}
+                {#if node.descendants.length > 0}
+                  <span
+                    class="badge"
+                    title="Includes {node.descendants.length} matched subfolder(s)"
+                  >
+                    +{node.descendants.length} sub
+                  </span>
+                  <span class="group-meta-sep" aria-hidden="true">·</span>
+                {/if}
                 <span class="muted">
                   {fg.file_count} file{fg.file_count === 1 ? '' : 's'} · {formatBytes(
                     fg.total_size,
@@ -207,7 +228,11 @@
                     type="button"
                     class="btn btn-sm btn-accent-soft"
                     title="Inspect folder contents and pick files to download"
-                    onclick={() => onOpenFolderModal(ug.username, fg)}
+                    onclick={() =>
+                      onOpenFolderModal(ug.username, fg, {
+                        childFolders: node.descendants,
+                        initialDestSubdir: nestedDestSubdir,
+                      })}
                   >
                     <FolderDown size={13} />
                     {layout.isMobile ? 'Folder' : 'Download Folder'}
@@ -242,11 +267,17 @@
                       <button
                         type="button"
                         class="btn btn-sm btn-accent-soft btn-icon"
+                        disabled={downloadingHits?.has(`${hit.username}\0${hit.virt_path}`) ??
+                          false}
                         title="Download file"
                         aria-label="Download {hit.filename}"
                         onclick={() => onDownloadHit(hit)}
                       >
-                        <Download size={14} />
+                        {#if downloadingHits?.has(`${hit.username}\0${hit.virt_path}`)}
+                          <span class="spin" aria-hidden="true"><LoaderCircle size={14} /></span>
+                        {:else}
+                          <Download size={14} />
+                        {/if}
                       </button>
                     </div>
                   {/each}
@@ -255,6 +286,8 @@
                 <table class="nested-table">
                   <tbody>
                     {#each fg.files ?? [] as hit, idx (`${hit.virt_path}\0${idx}`)}
+                      {@const busy =
+                        downloadingHits?.has(`${hit.username}\0${hit.virt_path}`) ?? false}
                       <tr
                         class:preferred-match={hit.is_preferred}
                         ondblclick={() => onDownloadHit(hit)}
@@ -272,11 +305,17 @@
                           <button
                             type="button"
                             class="btn btn-sm btn-ghost btn-icon row-dl-btn"
+                            disabled={busy}
                             title="Download file"
                             aria-label="Download {hit.filename}"
                             onclick={() => onDownloadHit(hit)}
                           >
-                            <Download size={13} />
+                            {#if busy}
+                              <span class="spin" aria-hidden="true"><LoaderCircle size={13} /></span
+                              >
+                            {:else}
+                              <Download size={13} />
+                            {/if}
                           </button>
                         </td>
                       </tr>

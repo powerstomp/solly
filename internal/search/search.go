@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -223,6 +224,39 @@ func (s *Session) PreferredMatchCount(spec string, cutoff int, isBuddy func(stri
 	s.prefCount = count
 	s.prefMu.Unlock()
 	return count
+}
+
+// cloneWith returns a deep copy of s assigned to newID and newMode.
+func (s *Session) cloneWith(newID string, newMode Mode) *Session {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	peerByUser := maps.Clone(s.PeerByUser)
+	if peerByUser == nil {
+		peerByUser = make(map[string]uint32)
+	}
+	return &Session{
+		ID:         newID,
+		Token:      s.Token,
+		Query:      s.Query,
+		Mode:       newMode,
+		Idle:       s.Idle,
+		Revision:   s.Revision,
+		Dirty:      s.Dirty,
+		CreatedAt:  s.CreatedAt,
+		LastHitAt:  s.LastHitAt,
+		Peers:      slices.Clone(s.Peers),
+		PeerByUser: peerByUser,
+		Folders:    slices.Clone(s.Folders),
+		folderHash: maps.Clone(s.folderHash),
+		dirArena:   slices.Clone(s.dirArena),
+		nameArena:  slices.Clone(s.nameArena),
+		exts:       slices.Clone(s.exts),
+		extByName:  maps.Clone(s.extByName),
+		Hits:       slices.Clone(s.Hits),
+		hitHash:    maps.Clone(s.hitHash),
+		hitNext:    slices.Clone(s.hitNext),
+	}
 }
 
 // Summary returns a point-in-time snapshot of the session's metadata.
@@ -647,6 +681,16 @@ func (m *Manager) allocTokenLocked() uint32 {
 	}
 }
 
+func (m *Manager) allocManualIDLocked() string {
+	for {
+		seq := m.nextID.Add(1)
+		id := fmt.Sprintf("search-%d", seq)
+		if _, exists := m.byID[id]; !exists {
+			return id
+		}
+	}
+}
+
 // StartSession allocates a new search session with a unique ID and token.
 func (m *Manager) StartSession(query string, mode Mode) (*Session, error) {
 	trimmed := strings.TrimSpace(query)
@@ -658,15 +702,7 @@ func (m *Manager) StartSession(query string, mode Mode) (*Session, error) {
 	defer m.mu.Unlock()
 
 	token := m.allocTokenLocked()
-
-	var id string
-	for {
-		seq := m.nextID.Add(1)
-		id = fmt.Sprintf("search-%d", seq)
-		if _, exists := m.byID[id]; !exists {
-			break
-		}
-	}
+	id := m.allocManualIDLocked()
 
 	now := time.Now().UTC()
 	sess := &Session{
@@ -751,6 +787,68 @@ func (m *Manager) RegisterSession(id string, token uint32, query string, mode Mo
 	m.byID[id] = sess
 	m.byToken[token] = sess
 	return sess, nil
+}
+
+// PromoteToWishlist promotes a manual search session (fromID) into a ModeWishlist session (toID),
+// merging into any pre-existing session with toID if one is already active.
+// If fromID's token was retired due to merging into an existing target, retiredToken is non-zero.
+func (m *Manager) PromoteToWishlist(fromID, toID, query string) (sess *Session, retiredToken uint32, ok bool) {
+	trimmed := strings.TrimSpace(query)
+	if fromID == "" || toID == "" || trimmed == "" {
+		return nil, 0, false
+	}
+
+	m.mu.Lock()
+	src, hasSrc := m.byID[fromID]
+	if !hasSrc || !strings.EqualFold(strings.TrimSpace(src.Query), trimmed) {
+		m.mu.Unlock()
+		return nil, 0, false
+	}
+	if fromID == toID {
+		m.mu.Unlock()
+		return src, 0, true
+	}
+
+	if existing, hasExisting := m.byID[toID]; hasExisting {
+		resps, _, _ := src.ExportResponses(0)
+		retiredToken = src.Token
+		delete(m.byID, fromID)
+		delete(m.byToken, retiredToken)
+		m.mu.Unlock()
+		for _, r := range resps {
+			existing.AddResponse(r)
+		}
+		return existing, retiredToken, true
+	}
+
+	dst := src.cloneWith(toID, ModeWishlist)
+	delete(m.byID, fromID)
+	m.byID[toID] = dst
+	m.byToken[dst.Token] = dst
+	m.mu.Unlock()
+	return dst, 0, true
+}
+
+// DemoteWishlistSession converts an active wishlist session into a manual ModeGlobal session,
+// keeping all hits and the Soulseek search token intact.
+func (m *Manager) DemoteWishlistSession(wishlistSessID string) (*Session, bool) {
+	if wishlistSessID == "" {
+		return nil, false
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	src, ok := m.byID[wishlistSessID]
+	if !ok {
+		return nil, false
+	}
+	manualID := m.allocManualIDLocked()
+	dst := src.cloneWith(manualID, ModeGlobal)
+	delete(m.byID, wishlistSessID)
+	m.byID[manualID] = dst
+	m.byToken[dst.Token] = dst
+	return dst, true
 }
 
 // Get retrieves an active session by ID.

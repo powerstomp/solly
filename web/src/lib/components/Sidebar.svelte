@@ -83,8 +83,6 @@
             <span class="badge badge-accent tabular-nums">{activeTransferCount}</span>
           {:else if item.id === 'chat' && chatNotify.totalUnread > 0}
             <span class="badge badge-accent tabular-nums">{chatNotify.totalUnread}</span>
-          {:else if item.id === 'wishlists' && searchState.wishlistUnseenCount > 0}
-            <span class="badge badge-accent tabular-nums">{searchState.wishlistUnseenCount}</span>
           {:else if item.id === 'shares' && daemonStatus.data.shares_scanning}
             <span class="pulse-dot scan-dot" title="Scanning shares">
               <span class="sr-only">Scanning shares</span>

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Debounced, watch } from 'runed';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-  import { Pause, Play, RotateCcw, Trash2 } from '@lucide/svelte';
+  import { ArrowDown, ArrowUp, LoaderCircle, Pause, Play, RotateCcw, Trash2 } from '@lucide/svelte';
   import ClearableInput from '$lib/components/ClearableInput.svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
@@ -14,7 +14,7 @@
   import type { Snapshot } from '$lib/api/generated/types.gen';
   import { uiPrefs } from '$lib/stores/preferences.svelte';
   import { isAllCompletedGroup, type TransferFolderGroup } from '$lib/stores/transferGrouping';
-  import { transfersStore } from '$lib/stores/transfers.svelte';
+  import { transfersStore, type TransferSortCol } from '$lib/stores/transfers.svelte';
   import { userInfoModal } from '$lib/stores/userInfo.svelte';
   import { basenameVirtPath, formatBytes, formatPercent, formatSpeed } from '$lib/utils/format';
   import { groupTransfersByUserAndFolder } from '$lib/stores/transferGrouping';
@@ -30,6 +30,8 @@
 
   let direction = $state<'download' | 'upload'>('download');
   let stateFilter = $state<string>('all');
+  let sortBy = $state<TransferSortCol>('status');
+  let sortDir = $state<'asc' | 'desc'>('desc');
   let userInput = $state<string>('');
   let offset = $state<number>(0);
 
@@ -67,7 +69,7 @@
   let activeTotal = $derived(grouped ? totalUsers : totalItems);
 
   watch(
-    () => [grouped, userQuery] as const,
+    () => [grouped, userQuery, sortBy, sortDir] as const,
     () => {
       offset = 0;
     },
@@ -75,14 +77,16 @@
   );
 
   watch(
-    () => [direction, stateFilter, userQuery, grouped, pageLimit, offset] as const,
-    ([dir, state, q, isGrouped, limit, off]) => {
+    () => [direction, stateFilter, userQuery, grouped, sortBy, sortDir, pageLimit, offset] as const,
+    ([dir, state, q, isGrouped, sort, sDir, limit, off]) => {
       void transfersStore
         .loadPage({
           direction: dir,
           state,
           q,
           grouped: isGrouped,
+          sort,
+          dir: sDir,
           limit,
           offset: off,
         })
@@ -226,11 +230,13 @@
 {/snippet}
 
 {#snippet actionsCell(t: Snapshot)}
+  {@const rowBusy = transfersStore.isBusy(t.id)}
   <span class="row-actions">
     {#if t.state === 'transferring' || t.state === 'queued'}
       <button
         type="button"
         class="btn btn-sm btn-ghost btn-icon"
+        disabled={rowBusy}
         title="Pause"
         aria-label="Pause transfer"
         onclick={() => transfersStore.action(direction, t.id, 'pause')}
@@ -241,6 +247,7 @@
       <button
         type="button"
         class="btn btn-sm btn-ghost btn-icon"
+        disabled={rowBusy}
         title="Resume"
         aria-label="Resume transfer"
         onclick={() => transfersStore.action(direction, t.id, 'resume')}
@@ -251,6 +258,7 @@
       <button
         type="button"
         class="btn btn-sm btn-ghost btn-icon"
+        disabled={rowBusy}
         title="Retry"
         aria-label="Retry transfer"
         onclick={() => transfersStore.action(direction, t.id, 'retry')}
@@ -261,11 +269,16 @@
     <button
       type="button"
       class="btn btn-sm btn-danger btn-icon"
+      disabled={rowBusy}
       title="Remove"
       aria-label="Remove transfer"
       onclick={() => transfersStore.action(direction, t.id, 'remove', true)}
     >
-      <Trash2 size={12} />
+      {#if rowBusy}
+        <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+      {:else}
+        <Trash2 size={12} />
+      {/if}
     </button>
   </span>
 {/snippet}
@@ -364,6 +377,39 @@
       }}
     />
 
+    <div class="sort-controls">
+      <select
+        class="field field-sm"
+        value={sortBy}
+        aria-label="Sort transfers by"
+        onchange={(e) => {
+          const nextSort = e.currentTarget.value as TransferSortCol;
+          sortBy = nextSort;
+          sortDir = nextSort === 'user' ? 'asc' : 'desc';
+        }}
+      >
+        <option value="status">Sort: Status</option>
+        <option value="created">Sort: Queue order</option>
+        <option value="recent">Sort: Recent</option>
+        <option value="user">Sort: User</option>
+      </select>
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost btn-icon"
+        title={sortDir === 'asc'
+          ? 'Ascending order (click to reverse)'
+          : 'Descending order (click to reverse)'}
+        aria-label="Toggle sort direction"
+        onclick={() => (sortDir = sortDir === 'asc' ? 'desc' : 'asc')}
+      >
+        {#if sortDir === 'asc'}
+          <ArrowUp size={13} />
+        {:else}
+          <ArrowDown size={13} />
+        {/if}
+      </button>
+    </div>
+
     <div class="spacer"></div>
 
     {#if uiPrefs.transfersLayout === 'grouped' && userGroups.length > 0}
@@ -379,17 +425,25 @@
     <button
       type="button"
       class="btn btn-ghost"
-      disabled={(stateCounts.completed ?? 0) === 0}
+      disabled={(stateCounts.completed ?? 0) === 0 ||
+        transfersStore.clearingKeys.has(`${direction}:completed`)}
       onclick={() => transfersStore.clear(direction, ['completed'], userQuery)}
     >
+      {#if transfersStore.clearingKeys.has(`${direction}:completed`)}
+        <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+      {/if}
       Clear Completed
     </button>
     <button
       type="button"
       class="btn btn-ghost"
-      disabled={(stateCounts.errored ?? 0) === 0}
+      disabled={(stateCounts.errored ?? 0) === 0 ||
+        transfersStore.clearingKeys.has(`${direction}:errored`)}
       onclick={() => transfersStore.clear(direction, ['errored'], userQuery)}
     >
+      {#if transfersStore.clearingKeys.has(`${direction}:errored`)}
+        <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+      {/if}
       Clear Errored
     </button>
   {/snippet}
@@ -446,6 +500,12 @@
 <style>
   :global(.user-filter-input) {
     width: 12rem;
+  }
+
+  .sort-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
   }
 
   .file-cell {

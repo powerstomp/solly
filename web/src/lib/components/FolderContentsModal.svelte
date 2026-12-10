@@ -2,13 +2,23 @@
   import { untrack } from 'svelte';
   import { resource, watch } from 'runed';
   import { SvelteSet } from 'svelte/reactivity';
-  import { FolderDown, FolderOpen, LoaderCircle, RefreshCw, X } from '@lucide/svelte';
+  import { FolderDown, FolderOpen, FolderPlus, LoaderCircle, RefreshCw, X } from '@lucide/svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import ModalDialog from '$lib/components/ModalDialog.svelte';
   import { unwrap } from '$lib/api/client';
-  import { browseUserFolder, downloadBrowseFolder } from '$lib/api/generated/sdk.gen';
-  import type { RemoteFileDto, SearchHitDto } from '$lib/api/generated/types.gen';
+  import {
+    browseUserChildren,
+    browseUserFolder,
+    downloadBrowseFolder,
+    enqueueDownload,
+  } from '$lib/api/generated/sdk.gen';
+  import type {
+    RemoteFileDto,
+    SearchFolderGroupDto,
+    SearchHitDto,
+  } from '$lib/api/generated/types.gen';
   import { router } from '$lib/stores/router.svelte';
+  import { relativeSubfolderPath } from '$lib/stores/searchFolderTree';
   import { toasts } from '$lib/stores/toast.svelte';
   import { transfersStore } from '$lib/stores/transfers.svelte';
   import { folderLeaf, formatAudioQuality, formatBytes, formatDuration } from '$lib/utils/format';
@@ -19,8 +29,20 @@
     folderPath: string;
     preferredExts?: string[];
     fallbackFiles?: SearchHitDto[];
+    childFolders?: SearchFolderGroupDto[];
+    initialDestSubdir?: string;
     onClose: () => void;
     onQueued?: (count: number) => void;
+  }
+
+  interface FolderSection {
+    path: string;
+    relativePath: string;
+    isRoot: boolean;
+    files: RemoteFileDto[];
+    fallbackHits: SearchHitDto[];
+    usingFallback: boolean;
+    loadError: string;
   }
 
   const AUDIO_EXTS = new Set([
@@ -52,84 +74,149 @@
     folderPath,
     preferredExts = [],
     fallbackFiles = [],
+    childFolders = [],
+    initialDestSubdir = '',
     onClose,
     onQueued,
   }: Props = $props();
 
   let queueing = $state(false);
+  let loadingChildren = $state(false);
+  let loadedFullChildren = $state(false);
+  let extraSections = $state.raw<FolderSection[]>([]);
   let destSubdir = $state('');
   let reloadSeq = $state(0);
 
-  const selectedNames = new SvelteSet<string>();
+  const selectedKeys = new SvelteSet<string>();
 
-  function applyDefaultSelection(list: RemoteFileDto[], prefExts: string[]): void {
-    selectedNames.clear();
+  function selKey(sectionPath: string, filename: string): string {
+    return `${sectionPath}\0${filename}`;
+  }
+
+  function hitsToRemoteFiles(hits: SearchHitDto[]): RemoteFileDto[] {
+    return hits.map((h) => ({
+      name: h.filename,
+      ext: h.ext,
+      size: h.size,
+      duration: h.duration,
+      bitrate: h.bitrate,
+      sample_rate: h.sample_rate,
+      bit_depth: h.bit_depth,
+      is_vbr: h.is_vbr,
+    }));
+  }
+
+  function applyDefaultSelection(list: FolderSection[], prefExts: string[]): void {
+    selectedKeys.clear();
     const pref = new Set(prefExts.map((e) => e.trim().toLowerCase()).filter(Boolean));
-    for (const f of list) {
-      const ext = f.ext.toLowerCase();
-      if (pref.size === 0 || !AUDIO_EXTS.has(ext) || pref.has(ext)) {
-        selectedNames.add(f.name);
+    for (const sec of list) {
+      for (const f of sec.files) {
+        const ext = f.ext.toLowerCase();
+        if (pref.size === 0 || !AUDIO_EXTS.has(ext) || pref.has(ext)) {
+          selectedKeys.add(selKey(sec.path, f.name));
+        }
       }
     }
   }
 
   interface FolderLoadState {
     resolvedPath: string;
-    files: RemoteFileDto[];
+    sections: FolderSection[];
     loadError: string;
-    usingFallback: boolean;
+  }
+
+  async function fetchOneFolderSection(
+    user: string,
+    path: string,
+    relativePath: string,
+    isRoot: boolean,
+    fbHits: SearchHitDto[],
+    signal?: AbortSignal,
+  ): Promise<FolderSection> {
+    try {
+      const res = await unwrap(
+        browseUserFolder({
+          path: { username: user },
+          query: { path },
+          signal,
+        }),
+      );
+      return {
+        path: res.path || path,
+        relativePath,
+        isRoot,
+        files: res.files ?? [],
+        fallbackHits: fbHits,
+        usingFallback: false,
+        loadError: '',
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load folder contents';
+      if (fbHits.length > 0) {
+        return {
+          path,
+          relativePath,
+          isRoot,
+          files: hitsToRemoteFiles(fbHits),
+          fallbackHits: fbHits,
+          usingFallback: true,
+          loadError: msg,
+        };
+      }
+      return {
+        path,
+        relativePath,
+        isRoot,
+        files: [],
+        fallbackHits: fbHits,
+        usingFallback: false,
+        loadError: msg,
+      };
+    }
   }
 
   const folderRes = resource(
     () => (open && username && folderPath ? { username, folderPath, reloadSeq } : null),
     async (req, _prev, { signal }): Promise<FolderLoadState> => {
       if (!req) {
-        return { resolvedPath: '', files: [], loadError: '', usingFallback: false };
+        return { resolvedPath: '', sections: [], loadError: '' };
       }
-      try {
-        const res = await unwrap(
-          browseUserFolder({
-            path: { username: req.username },
-            query: { path: req.folderPath },
+      const rootFb = untrack(() => fallbackFiles);
+      const children = untrack(() => childFolders);
+      const rootPromise = fetchOneFolderSection(
+        req.username,
+        req.folderPath,
+        '',
+        true,
+        rootFb,
+        signal,
+      );
+      const childPromises = children
+        .slice(0, 12)
+        .map((cf) =>
+          fetchOneFolderSection(
+            req.username,
+            cf.dir,
+            relativeSubfolderPath(req.folderPath, cf.dir) || leafName(cf.dir),
+            false,
+            cf.files ?? [],
             signal,
-          }),
+          ),
         );
-        return {
-          resolvedPath: res.path || req.folderPath,
-          files: res.files ?? [],
-          loadError: '',
-          usingFallback: false,
-        };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Failed to load folder contents';
-        const fb = untrack(() => fallbackFiles);
-        if (fb.length > 0) {
-          return {
-            resolvedPath: req.folderPath,
-            files: fb.map((h) => ({
-              name: h.filename,
-              ext: h.ext,
-              size: h.size,
-              duration: h.duration,
-              bitrate: h.bitrate,
-              sample_rate: h.sample_rate,
-              bit_depth: h.bit_depth,
-              is_vbr: h.is_vbr,
-            })),
-            loadError: msg,
-            usingFallback: true,
-          };
-        }
-        return {
-          resolvedPath: req.folderPath,
-          files: [],
-          loadError: msg,
-          usingFallback: false,
-        };
-      }
+
+      const [rootSec, ...childSecs] = await Promise.all([rootPromise, ...childPromises]);
+      const validChildren = childSecs.filter((s) => s.files.length > 0);
+      const resolvedRoot = rootSec.path || req.folderPath;
+      const sections = [rootSec, ...validChildren];
+      const rootErr = rootSec.files.length === 0 ? rootSec.loadError : '';
+      return {
+        resolvedPath: resolvedRoot,
+        sections,
+        loadError: rootErr,
+      };
     },
     {
-      initialValue: { resolvedPath: '', files: [], loadError: '', usingFallback: false },
+      initialValue: { resolvedPath: '', sections: [], loadError: '' },
     },
   );
 
@@ -137,22 +224,24 @@
     () => [open, username, folderPath, reloadSeq] as const,
     ([isOpen]) => {
       if (isOpen) {
-        destSubdir = '';
-        selectedNames.clear();
+        destSubdir = untrack(() => initialDestSubdir);
+        extraSections = [];
+        loadedFullChildren = false;
+        selectedKeys.clear();
       }
     },
   );
 
   watch(
-    () => folderRes.current.files,
-    (nextFiles) => {
-      if (nextFiles.length > 0) {
+    () => folderRes.current.sections,
+    (nextSections) => {
+      if (nextSections.length > 0) {
         applyDefaultSelection(
-          nextFiles,
+          nextSections,
           untrack(() => preferredExts),
         );
       } else {
-        selectedNames.clear();
+        selectedKeys.clear();
       }
     },
     { lazy: true },
@@ -160,13 +249,20 @@
 
   let loading = $derived(folderRes.loading);
   let resolvedPath = $derived(folderRes.current.resolvedPath || folderPath);
-  let files = $derived(folderRes.current.files);
+  let sections = $derived.by(() => {
+    const base = folderRes.current.sections;
+    if (extraSections.length === 0) return base;
+    const seen = new Set(base.map((s) => s.path.toLowerCase()));
+    return [...base, ...extraSections.filter((s) => !seen.has(s.path.toLowerCase()))];
+  });
+  let rootSection = $derived(sections.find((s) => s.isRoot));
+  let allFiles = $derived(sections.flatMap((s) => s.files));
   let loadError = $derived(folderRes.current.loadError);
-  let usingFallback = $derived(folderRes.current.usingFallback);
+  let rootSectionErr = $derived(rootSection?.usingFallback ? rootSection.loadError : '');
 
   let audioFormats = $derived.by(() => {
     const set = new SvelteSet<string>();
-    for (const f of files) {
+    for (const f of allFiles) {
       const ext = f.ext.toLowerCase();
       if (AUDIO_EXTS.has(ext)) {
         set.add(ext);
@@ -178,41 +274,134 @@
   let selectedStats = $derived.by(() => {
     let count = 0;
     let bytes = 0;
-    for (const f of files) {
-      if (selectedNames.has(f.name)) {
-        count += 1;
-        bytes += f.size;
+    for (const sec of sections) {
+      for (const f of sec.files) {
+        if (selectedKeys.has(selKey(sec.path, f.name))) {
+          count += 1;
+          bytes += f.size;
+        }
       }
     }
     return { count, bytes };
   });
 
-  function toggleFile(name: string): void {
-    if (selectedNames.has(name)) {
-      selectedNames.delete(name);
+  function toggleFile(secPath: string, name: string): void {
+    const k = selKey(secPath, name);
+    if (selectedKeys.has(k)) {
+      selectedKeys.delete(k);
     } else {
-      selectedNames.add(name);
+      selectedKeys.add(k);
+    }
+  }
+
+  function isSectionSelected(sec: FolderSection): boolean {
+    return (
+      sec.files.length > 0 && sec.files.every((f) => selectedKeys.has(selKey(sec.path, f.name)))
+    );
+  }
+
+  function toggleSection(sec: FolderSection): void {
+    const allChecked = isSectionSelected(sec);
+    for (const f of sec.files) {
+      const k = selKey(sec.path, f.name);
+      if (allChecked) selectedKeys.delete(k);
+      else selectedKeys.add(k);
     }
   }
 
   function selectAll(): void {
-    for (const f of files) {
-      selectedNames.add(f.name);
+    for (const sec of sections) {
+      for (const f of sec.files) {
+        selectedKeys.add(selKey(sec.path, f.name));
+      }
     }
   }
 
   function selectNone(): void {
-    selectedNames.clear();
+    selectedKeys.clear();
   }
 
   function selectFormatOnly(extTarget: string): void {
-    selectedNames.clear();
-    for (const f of files) {
-      const ext = f.ext.toLowerCase();
-      if (!AUDIO_EXTS.has(ext) || ext === extTarget) {
-        selectedNames.add(f.name);
+    selectedKeys.clear();
+    for (const sec of sections) {
+      for (const f of sec.files) {
+        const ext = f.ext.toLowerCase();
+        if (!AUDIO_EXTS.has(ext) || ext === extTarget) {
+          selectedKeys.add(selKey(sec.path, f.name));
+        }
       }
     }
+  }
+
+  async function loadAllSubfolders(): Promise<void> {
+    if (loadingChildren || !username || !resolvedPath) return;
+    loadingChildren = true;
+    try {
+      const res = await unwrap(
+        browseUserChildren({
+          path: { username },
+          query: { path: resolvedPath },
+        }),
+      );
+      const seen = new Set(sections.map((s) => s.path.toLowerCase()));
+      const candidates = (res.subfolders ?? []).filter((p) => p && !seen.has(p.toLowerCase()));
+      const fetched = await Promise.all(
+        candidates
+          .slice(0, 20)
+          .map((subPath) =>
+            fetchOneFolderSection(
+              username,
+              subPath,
+              relativeSubfolderPath(resolvedPath, subPath) || leafName(subPath),
+              false,
+              [],
+            ),
+          ),
+      );
+      const added = fetched.filter((s) => s.files.length > 0);
+      if (added.length > 0) {
+        const pref = new Set(preferredExts.map((e) => e.trim().toLowerCase()).filter(Boolean));
+        for (const sec of added) {
+          for (const f of sec.files) {
+            const ext = f.ext.toLowerCase();
+            if (pref.size === 0 || !AUDIO_EXTS.has(ext) || pref.has(ext)) {
+              selectedKeys.add(selKey(sec.path, f.name));
+            }
+          }
+        }
+        extraSections = [...extraSections, ...added];
+      }
+      loadedFullChildren = true;
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to browse subfolders');
+    } finally {
+      loadingChildren = false;
+    }
+  }
+
+  function sectionDestSubdir(sec: FolderSection): string | undefined {
+    const manual = destSubdir.trim().replaceAll('\\', '/').replace(/\/+$/, '');
+    if (sec.isRoot) {
+      return manual || undefined;
+    }
+    const rootFolder = manual || leafName(resolvedPath);
+    const rel = sec.relativePath.replaceAll('\\', '/').replace(/^\/+|\/+$/g, '');
+    if (!rootFolder) return rel || undefined;
+    return rel ? `${rootFolder}/${rel}` : rootFolder;
+  }
+
+  function destPreviewText(): string {
+    const manual = destSubdir.trim().replaceAll('\\', '/').replace(/\/+$/, '');
+    const rootName = manual || leafName(resolvedPath);
+    const childSecs = sections.filter(
+      (s) => !s.isRoot && s.files.some((f) => selectedKeys.has(selKey(s.path, f.name))),
+    );
+    if (childSecs.length === 0) {
+      return manual ? `Saves into ${manual}/` : 'Saves using default download path template';
+    }
+    const previewParts = childSecs.slice(0, 2).map((s) => `${rootName}/${s.relativePath}/`);
+    const suffix = childSecs.length > 2 ? ` (+${childSecs.length - 2} more)` : '';
+    return `Saves into ${rootName}/ and ${previewParts.join(', ')}${suffix}`;
   }
 
   function joinVirtPath(dir: string, filename: string): string {
@@ -225,34 +414,42 @@
     if (queueing || selectedStats.count === 0) return;
     queueing = true;
     try {
-      const chosen = files.filter((f) => selectedNames.has(f.name));
       let queuedCount = 0;
-      if (!usingFallback) {
-        const res = await unwrap(
-          downloadBrowseFolder({
-            path: { username },
-            body: {
-              folder_path: resolvedPath,
-              recursive: false,
-              files: chosen.map((f) => f.name),
-              ...(destSubdir.trim() ? { dest_subdir: destSubdir.trim() } : {}),
-            },
-          }),
-        );
-        await transfersStore.refresh();
-        queuedCount = (res.items ?? []).length;
-      } else {
-        for (const f of chosen) {
-          const hit = fallbackFiles.find((h) => h.filename === f.name);
-          await transfersStore.enqueue({
-            username,
-            virt_path: hit?.virt_path || joinVirtPath(resolvedPath, f.name),
-            size: f.size,
-            ...(destSubdir.trim() ? { dest_subdir: destSubdir.trim() } : {}),
-          });
-          queuedCount += 1;
+      for (const sec of sections) {
+        const chosen = sec.files.filter((f) => selectedKeys.has(selKey(sec.path, f.name)));
+        if (chosen.length === 0) continue;
+        const secDest = sectionDestSubdir(sec);
+        if (!sec.usingFallback) {
+          const res = await unwrap(
+            downloadBrowseFolder({
+              path: { username },
+              body: {
+                folder_path: sec.path,
+                recursive: false,
+                files: chosen.map((f) => f.name),
+                ...(secDest ? { dest_subdir: secDest } : {}),
+              },
+            }),
+          );
+          queuedCount += (res.items ?? []).length;
+        } else {
+          for (const f of chosen) {
+            const hit = sec.fallbackHits.find((h) => h.filename === f.name);
+            await unwrap(
+              enqueueDownload({
+                body: {
+                  username,
+                  virt_path: hit?.virt_path || joinVirtPath(sec.path, f.name),
+                  size: f.size,
+                  ...(secDest ? { dest_subdir: secDest } : {}),
+                },
+              }),
+            );
+            queuedCount += 1;
+          }
         }
       }
+      await transfersStore.refreshDirection('download');
       toasts.success(
         `Queued ${queuedCount} file${queuedCount === 1 ? '' : 's'} from ${leafName(resolvedPath)}`,
       );
@@ -321,7 +518,7 @@
       <span class="spin" aria-hidden="true"><LoaderCircle size={15} /></span>
       <span>Querying folder contents from {username}...</span>
     </div>
-  {:else if loadError && !usingFallback}
+  {:else if loadError && allFiles.length === 0}
     <div class="error-box" role="alert">
       <p class="modal-error">{loadError}</p>
       <button type="button" class="btn btn-sm" onclick={() => (reloadSeq += 1)}>
@@ -330,9 +527,9 @@
       </button>
     </div>
   {:else}
-    {#if usingFallback && loadError}
+    {#if rootSectionErr}
       <p class="warn-note">
-        Live folder lookup failed ({loadError}); showing files returned by search.
+        Live folder lookup failed ({rootSectionErr}); showing files returned by search.
       </p>
     {/if}
 
@@ -359,41 +556,88 @@
             </button>
           {/each}
         {/if}
+        {#if !loadedFullChildren}
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            disabled={loadingChildren}
+            title="Fetch full peer share tree to discover any additional subfolders"
+            onclick={() => void loadAllSubfolders()}
+          >
+            {#if loadingChildren}
+              <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+              Loading subfolders...
+            {:else}
+              <FolderPlus size={12} />
+              Load subfolders
+            {/if}
+          </button>
+        {/if}
       </div>
       <span class="muted tabular-nums">
-        {selectedStats.count}/{files.length} selected · {formatBytes(selectedStats.bytes)}
+        {selectedStats.count}/{allFiles.length} selected · {formatBytes(selectedStats.bytes)}
       </span>
     </div>
 
     <div class="files-scroll">
-      {#if files.length === 0}
+      {#if allFiles.length === 0}
         <p class="muted pad">No files in folder.</p>
       {:else}
         <table class="folder-files-table">
           <tbody>
-            {#each files as f (f.name)}
-              {@const checked = selectedNames.has(f.name)}
-              <tr class:unchecked={!checked}>
-                <td class="col-chk">
-                  <input
-                    type="checkbox"
-                    {checked}
-                    aria-label="Select {f.name}"
-                    onchange={() => toggleFile(f.name)}
-                  />
-                </td>
-                <td class="col-name" title={f.name}>
-                  <button type="button" class="name-toggle" onclick={() => toggleFile(f.name)}>
-                    <span class="name-cell">
-                      <FileTypeIcon ext={f.ext} name={f.name} />
-                      <span class="file-text">{f.name}</span>
-                    </span>
-                  </button>
-                </td>
-                <td class="col-qual tabular-nums">{formatAudioQuality(f)}</td>
-                <td class="col-size tabular-nums">{formatBytes(f.size)}</td>
-                <td class="col-dur tabular-nums">{formatDuration(f.duration)}</td>
-              </tr>
+            {#each sections as sec (sec.path)}
+              {#if sections.length > 1 && sec.files.length > 0}
+                <tr class="section-row">
+                  <td class="col-chk">
+                    <input
+                      type="checkbox"
+                      checked={isSectionSelected(sec)}
+                      aria-label="Select all in {sec.isRoot
+                        ? leafName(sec.path)
+                        : sec.relativePath}"
+                      onchange={() => toggleSection(sec)}
+                    />
+                  </td>
+                  <td colspan="4">
+                    <div class="section-cell">
+                      <span class="section-title">
+                        {sec.isRoot ? leafName(sec.path) : `↳ ${sec.relativePath}`}
+                      </span>
+                      <span class="section-dest muted">
+                        → {sectionDestSubdir(sec) || leafName(resolvedPath)}/
+                      </span>
+                    </div>
+                  </td>
+                </tr>
+              {/if}
+              {#each sec.files as f (selKey(sec.path, f.name))}
+                {@const checked = selectedKeys.has(selKey(sec.path, f.name))}
+                <tr class:unchecked={!checked}>
+                  <td class="col-chk">
+                    <input
+                      type="checkbox"
+                      {checked}
+                      aria-label="Select {f.name}"
+                      onchange={() => toggleFile(sec.path, f.name)}
+                    />
+                  </td>
+                  <td class="col-name" title={f.name}>
+                    <button
+                      type="button"
+                      class="name-toggle"
+                      onclick={() => toggleFile(sec.path, f.name)}
+                    >
+                      <span class="name-cell">
+                        <FileTypeIcon ext={f.ext} name={f.name} />
+                        <span class="file-text">{f.name}</span>
+                      </span>
+                    </button>
+                  </td>
+                  <td class="col-qual tabular-nums">{formatAudioQuality(f)}</td>
+                  <td class="col-size tabular-nums">{formatBytes(f.size)}</td>
+                  <td class="col-dur tabular-nums">{formatDuration(f.duration)}</td>
+                </tr>
+              {/each}
             {/each}
           </tbody>
         </table>
@@ -410,6 +654,7 @@
           placeholder="Use default download path template"
         />
       </label>
+      <p class="dest-preview muted">{destPreviewText()}</p>
     </div>
   {/if}
 
@@ -581,6 +826,33 @@
   .pad {
     padding: 0.85rem;
     margin: 0;
+  }
+
+  .section-row {
+    background-color: var(--color-surface);
+  }
+
+  .section-cell {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    font-size: 11.5px;
+  }
+
+  .section-title {
+    font-weight: 600;
+    color: var(--color-text);
+  }
+
+  .section-dest {
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+
+  .dest-preview {
+    margin: 0.25rem 0 0;
+    font-size: 11.5px;
   }
 
   @media (max-width: 600px) {

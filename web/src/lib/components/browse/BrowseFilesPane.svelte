@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Download } from '@lucide/svelte';
+  import { Download, LoaderCircle } from '@lucide/svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import type { BrowseSearchHitDto, RemoteFileDto } from '$lib/api/generated/types.gen';
@@ -15,6 +15,7 @@
     currentFolderBytes: number;
     childrenLoading: boolean;
     hasTreeRows: boolean;
+    downloadingKeys?: ReadonlySet<string>;
     onOpenSearchFolder: (folderPath: string) => void;
     onDownloadSearchHit: (hit: BrowseSearchHitDto) => void;
     onDownloadFile: (file: RemoteFileDto) => void;
@@ -30,6 +31,7 @@
     currentFolderBytes,
     childrenLoading,
     hasTreeRows,
+    downloadingKeys,
     onOpenSearchFolder,
     onDownloadSearchHit,
     onDownloadFile,
@@ -70,14 +72,20 @@
     {/snippet}
 
     {#snippet matchDlCell(m: BrowseSearchHitDto)}
+      {@const dlBusy = downloadingKeys?.has(`${m.folder_path}\0${m.file.name}`) ?? false}
       <button
         type="button"
         class="btn btn-sm btn-ghost btn-icon row-dl-btn"
+        disabled={dlBusy}
         title="Download file"
         aria-label="Download {m.file.name}"
         onclick={() => onDownloadSearchHit(m)}
       >
-        <Download size={13} />
+        {#if dlBusy}
+          <span class="spin" aria-hidden="true"><LoaderCircle size={13} /></span>
+        {:else}
+          <Download size={13} />
+        {/if}
       </button>
     {/snippet}
 
@@ -148,14 +156,20 @@
     {/snippet}
 
     {#snippet dlCell(f: RemoteFileDto)}
+      {@const dlBusy = downloadingKeys?.has(`${currentPath}\0${f.name}`) ?? false}
       <button
         type="button"
         class="btn btn-sm btn-ghost btn-icon row-dl-btn"
+        disabled={dlBusy}
         title="Download file"
         aria-label="Download {f.name}"
         onclick={() => onDownloadFile(f)}
       >
-        <Download size={13} />
+        {#if dlBusy}
+          <span class="spin" aria-hidden="true"><LoaderCircle size={13} /></span>
+        {:else}
+          <Download size={13} />
+        {/if}
       </button>
     {/snippet}
 

@@ -1704,3 +1704,31 @@ func TestRateLimiterFIFOFairnessPacingCancelAndZeroAlloc(t *testing.T) {
 		}
 	})
 }
+
+func TestMemoryStoreQueryTransfersPageSorting(t *testing.T) {
+	st := NewMemoryStore()
+	ctx := context.Background()
+	recs := []PersistenceRecord{
+		{ID: "dl-a", Dir: DirDownload, State: StateCompleted, Username: "carol", VirtPath: `x\1.flac`, CreatedAt: time.UnixMilli(1000), UpdatedAt: time.UnixMilli(4000)},
+		{ID: "dl-b", Dir: DirDownload, State: StateTransferring, Username: "alice", VirtPath: `x\2.flac`, CreatedAt: time.UnixMilli(2000), UpdatedAt: time.UnixMilli(2000)},
+		{ID: "dl-c", Dir: DirDownload, State: StateQueued, Username: "bob", VirtPath: `x\3.flac`, CreatedAt: time.UnixMilli(3000), UpdatedAt: time.UnixMilli(3000)},
+	}
+	for _, r := range recs {
+		if err := st.UpsertTransfer(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	createdAsc, _, _, _, err := st.QueryTransfersPage(ctx, DirDownload, HistoryQuery{Sort: "created", Dir: "asc", Limit: 10})
+	if err != nil || len(createdAsc) != 3 || createdAsc[0].ID != "dl-a" || createdAsc[2].ID != "dl-c" {
+		t.Fatalf("unexpected created asc: %+v err=%v", createdAsc, err)
+	}
+	recentDesc, _, _, _, err := st.QueryTransfersPage(ctx, DirDownload, HistoryQuery{Sort: "recent", Dir: "desc", Limit: 10})
+	if err != nil || len(recentDesc) != 3 || recentDesc[0].ID != "dl-a" || recentDesc[2].ID != "dl-b" {
+		t.Fatalf("unexpected recent desc: %+v err=%v", recentDesc, err)
+	}
+	groupedUserDesc, _, _, _, err := st.QueryTransfersPage(ctx, DirDownload, HistoryQuery{Grouped: true, Sort: "user", Dir: "desc", Limit: 10})
+	if err != nil || len(groupedUserDesc) != 3 || groupedUserDesc[0].Username != "carol" || groupedUserDesc[2].Username != "alice" {
+		t.Fatalf("unexpected grouped user desc: %+v err=%v", groupedUserDesc, err)
+	}
+}

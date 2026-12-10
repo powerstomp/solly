@@ -73,6 +73,8 @@ type TransferPageQuery struct {
 	State     *uint8
 	UserQuery string
 	Grouped   bool
+	Sort      string
+	Dir       string
 	Limit     int
 	Offset    int
 }
@@ -846,6 +848,7 @@ func (d *DB) QueryTransfersPage(ctx context.Context, q TransferPageQuery) (Trans
 	}
 
 	const priorityExpr = `CASE state WHEN 1 THEN 3 WHEN 0 THEN 2 WHEN 2 THEN 1 WHEN 4 THEN 1 ELSE 0 END`
+	itemOrder, userOrderExpr := transferSortOrders(q.Sort, q.Dir, priorityExpr)
 
 	if !q.Grouped {
 		if offset >= total {
@@ -862,7 +865,7 @@ func (d *DB) QueryTransfersPage(ctx context.Context, q TransferPageQuery) (Trans
 			b.WriteString(` AND instr(lower(username), ?) > 0`)
 			args = append(args, userNeedle)
 		}
-		b.WriteString(` ORDER BY ` + priorityExpr + ` DESC, updated_at DESC, id ASC LIMIT ? OFFSET ?`)
+		b.WriteString(` ORDER BY ` + itemOrder + ` LIMIT ? OFFSET ?`)
 		args = append(args, limit, offset)
 
 		rows, err := d.reader.QueryContext(ctx, b.String(), args...)
@@ -910,7 +913,7 @@ func (d *DB) QueryTransfersPage(ctx context.Context, q TransferPageQuery) (Trans
 		ub.WriteString(` AND instr(lower(username), ?) > 0`)
 		uArgs = append(uArgs, userNeedle)
 	}
-	ub.WriteString(` GROUP BY username ORDER BY MAX(` + priorityExpr + `) DESC, MAX(updated_at) DESC, username ASC LIMIT ? OFFSET ?`)
+	ub.WriteString(` GROUP BY username ORDER BY ` + userOrderExpr + ` LIMIT ? OFFSET ?`)
 	uArgs = append(uArgs, limit, offset)
 
 	uRows, err := d.reader.QueryContext(ctx, ub.String(), uArgs...)
@@ -942,7 +945,7 @@ func (d *DB) QueryTransfersPage(ctx context.Context, q TransferPageQuery) (Trans
 		fb.WriteString(`?`)
 		fArgs = append(fArgs, u)
 	}
-	fb.WriteString(`) ORDER BY ` + priorityExpr + ` DESC, updated_at DESC, id ASC`)
+	fb.WriteString(`) ORDER BY ` + itemOrder)
 
 	rows, err := d.reader.QueryContext(ctx, fb.String(), fArgs...)
 	if err != nil {
@@ -965,6 +968,51 @@ func (d *DB) QueryTransfersPage(ctx context.Context, q TransferPageQuery) (Trans
 	}
 	res.Items = items
 	return res, nil
+}
+
+func transferSortOrders(sortBy, dir, priorityExpr string) (itemOrder, userOrder string) {
+	key := strings.ToLower(strings.TrimSpace(sortBy))
+	switch key {
+	case "created", "recent", "user":
+	default:
+		key = "status"
+	}
+
+	order := "DESC"
+	switch strings.ToLower(strings.TrimSpace(dir)) {
+	case "asc":
+		order = "ASC"
+	case "desc":
+		order = "DESC"
+	default:
+		if key == "user" {
+			order = "ASC"
+		}
+	}
+
+	switch key {
+	case "created":
+		itemOrder = "created_at " + order + ", id ASC"
+		if order == "ASC" {
+			userOrder = "MIN(created_at) ASC, username ASC"
+		} else {
+			userOrder = "MAX(created_at) DESC, username ASC"
+		}
+	case "recent":
+		itemOrder = "updated_at " + order + ", id ASC"
+		if order == "ASC" {
+			userOrder = "MIN(updated_at) ASC, username ASC"
+		} else {
+			userOrder = "MAX(updated_at) DESC, username ASC"
+		}
+	case "user":
+		itemOrder = "lower(username) " + order + ", created_at DESC, id ASC"
+		userOrder = "lower(username) " + order + ", username ASC"
+	default:
+		itemOrder = priorityExpr + " " + order + ", created_at " + order + ", id ASC"
+		userOrder = "MAX(" + priorityExpr + ") " + order + ", MAX(created_at) " + order + ", username ASC"
+	}
+	return itemOrder, userOrder
 }
 
 func (d *DB) countTransferStates(ctx context.Context, direction uint8, userNeedle string) (TransferStateCounts, error) {

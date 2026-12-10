@@ -53,6 +53,8 @@
   let listEl = $state<HTMLDivElement | null>(null);
   let dragIndex = $state<number | null>(null);
   let dropIndex = $state<number | null>(null);
+  let draggingCutoff = $state(false);
+  let dropCutoff = $state<number | null>(null);
 
   const history = new StateHistory(
     () => value,
@@ -74,6 +76,20 @@
       }
     }
     return Math.max(0, rows.length - 1);
+  }
+
+  function cutoffForY(clientY: number): number {
+    if (!listEl) return value.matchCutoff;
+    const rows = listEl.querySelectorAll<HTMLElement>('.rank-row');
+    let enabledSeen = 0;
+    for (let idx = 0; idx < rows.length && idx < value.rules.length; idx++) {
+      if (!value.rules[idx]?.enabled) continue;
+      const rect = rows[idx]!.getBoundingClientRect();
+      if (clientY >= rect.top + rect.height / 2) {
+        enabledSeen++;
+      }
+    }
+    return enabledSeen;
   }
 
   function handleHandlePointerDown(event: PointerEvent, index: number): void {
@@ -105,7 +121,69 @@
     window.addEventListener('pointercancel', finish);
   }
 
+  function handleCutoffPointerDown(event: PointerEvent): void {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const pointerId = event.pointerId;
+    draggingCutoff = true;
+    dropCutoff = value.matchCutoff;
+
+    const onMove = (moveEv: PointerEvent) => {
+      if (moveEv.pointerId !== pointerId) return;
+      dropCutoff = cutoffForY(moveEv.clientY);
+    };
+
+    const finish = (endEv: PointerEvent) => {
+      if (endEv.pointerId !== pointerId) return;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      const nextCutoff = dropCutoff;
+      draggingCutoff = false;
+      dropCutoff = null;
+      if (nextCutoff !== null && nextCutoff !== value.matchCutoff) {
+        updateRank({ matchCutoff: nextCutoff });
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+  }
+
   let enabledRulesCount = $derived(value.rules.filter((r) => r.enabled).length);
+  let committedCutoff = $derived(Math.min(enabledRulesCount, Math.max(0, value.matchCutoff)));
+  let previewCutoff = $derived(
+    Math.min(enabledRulesCount, Math.max(0, dropCutoff ?? value.matchCutoff)),
+  );
+
+  type DisplayItem =
+    | { kind: 'cutoff'; key: '__cutoff__' }
+    | { kind: 'rule'; key: RankRuleId; rule: SearchRankConfig['rules'][number]; index: number };
+
+  let displayItems = $derived.by((): DisplayItem[] => {
+    const items: DisplayItem[] = [];
+    if (committedCutoff === 0) {
+      items.push({ kind: 'cutoff', key: '__cutoff__' });
+    }
+    let enabledSeen = 0;
+    let inserted = committedCutoff === 0;
+    for (let i = 0; i < value.rules.length; i++) {
+      const rule = value.rules[i]!;
+      items.push({ kind: 'rule', key: rule.id, rule, index: i });
+      if (rule.enabled) {
+        enabledSeen++;
+        if (!inserted && enabledSeen === committedCutoff) {
+          items.push({ kind: 'cutoff', key: '__cutoff__' });
+          inserted = true;
+        }
+      }
+    }
+    if (!inserted) {
+      items.push({ kind: 'cutoff', key: '__cutoff__' });
+    }
+    return items;
+  });
 
   function enabledPositionAt(index: number): number {
     let pos = 0;
@@ -124,26 +202,38 @@
       updateRank({ rules: moveRankRule(value.rules, index, 1) });
     }
   }
+
+  function handleCutoffKeyDown(event: KeyboardEvent): void {
+    if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      updateRank({ matchCutoff: Math.max(0, value.matchCutoff - 1) });
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      updateRank({ matchCutoff: Math.min(enabledRulesCount, value.matchCutoff + 1) });
+    }
+  }
 </script>
 
-<div class="rank-editor" class:dragging-active={dragIndex !== null}>
+<div class="rank-editor" class:dragging-active={dragIndex !== null || draggingCutoff}>
   <div class="rank-head">
     <span class="rank-caption">
       Drag handles to set priority when <strong>Recommended</strong> sort is active.
     </span>
     <div class="rank-head-actions">
-      <select
-        class="field field-sm cutoff-select"
-        value={String(value.matchCutoff)}
-        onchange={(e) => updateRank({ matchCutoff: Number(e.currentTarget.value) })}
-        aria-label="Highlight cutoff"
-        title="Highlight results matching the top N enabled rules"
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost"
+        class:cutoff-header-active={value.matchCutoff > 0}
+        disabled={enabledRulesCount === 0}
+        onclick={() =>
+          updateRank({ matchCutoff: value.matchCutoff > 0 ? 0 : Math.min(2, enabledRulesCount) })}
+        title={value.matchCutoff > 0
+          ? 'Turn off result highlighting'
+          : 'Highlight results matching top rules'}
       >
-        <option value="0">Highlight: Off</option>
-        {#each Array.from({ length: enabledRulesCount }, (_, idx) => idx + 1) as n (n)}
-          <option value={String(n)}>Highlight: Top {n}</option>
-        {/each}
-      </select>
+        <Sparkles size={12} />
+        {value.matchCutoff > 0 ? 'Highlight: Off' : 'Highlight'}
+      </button>
       <button
         type="button"
         class="btn btn-sm btn-ghost btn-icon"
@@ -177,96 +267,125 @@
   </div>
 
   <div class="rank-list" role="list" bind:this={listEl}>
-    {#each value.rules as rule, i (rule.id)}
-      {@const meta = RULE_LABELS[rule.id]}
-      {@const isDragging = dragIndex === i}
-      {@const dropBefore = dragIndex !== null && dropIndex === i && dragIndex > i}
-      {@const dropAfter = dragIndex !== null && dropIndex === i && dragIndex < i}
-      {@const enabledPos = enabledPositionAt(i)}
-      {@const aboveCutoff =
-        enabledPos > 0 && value.matchCutoff > 0 && enabledPos <= value.matchCutoff}
-      {@const isCutoffEdge = enabledPos > 0 && enabledPos === value.matchCutoff}
-      <div
-        class="rank-row"
-        role="listitem"
-        class:disabled={!rule.enabled}
-        class:above-cutoff={aboveCutoff}
-        class:cutoff-edge={isCutoffEdge}
-        class:is-dragging={isDragging}
-        class:drop-before={dropBefore}
-        class:drop-after={dropAfter}
-        animate:flip={{ duration: 150 }}
-      >
-        <div class="rank-main">
-          <button
-            type="button"
-            class="drag-handle"
-            aria-label="Reorder {meta.title} (drag or use Up/Down arrow keys)"
-            title="Drag to reorder"
-            onpointerdown={(e) => handleHandlePointerDown(e, i)}
-            onkeydown={(e) => handleHandleKeyDown(e, i)}
+    {#each displayItems as item (item.key)}
+      <div class="rank-slot" role="listitem" animate:flip={{ duration: 150 }}>
+        {#if item.kind === 'cutoff'}
+          <div
+            class="cutoff-divider"
+            class:is-off={previewCutoff === 0}
+            class:is-dragging={draggingCutoff}
           >
-            <GripVertical size={14} />
-          </button>
-
-          <label class="rank-toggle">
-            <input
-              type="checkbox"
-              checked={rule.enabled}
-              onchange={() =>
-                updateRank({
-                  rules: value.rules.map((r) =>
-                    r.id === rule.id ? { ...r, enabled: !r.enabled } : r,
-                  ),
-                })}
-            />
-            <span class="rank-info">
-              <span class="rank-title">{meta.title}</span>
-              <span class="rank-hint">{meta.hint}</span>
-            </span>
-          </label>
-        </div>
-
-        <div class="rank-controls">
-          {#if rule.id === 'format'}
-            <input
-              type="text"
-              class="field field-sm format-input"
-              value={value.formats}
-              oninput={(e) => updateRank({ formats: e.currentTarget.value })}
-              placeholder="flac, lossless"
-              aria-label="Preferred formats in priority order"
-              disabled={!rule.enabled}
-            />
-          {:else if rule.id === 'bitdepth'}
-            <select
-              class="field field-sm depth-select"
-              value={value.bitDepth}
-              onchange={(e) =>
-                updateRank({ bitDepth: e.currentTarget.value as BitDepthPreference })}
-              aria-label="Preferred bit depth"
-              disabled={!rule.enabled}
-            >
-              <option value="16">16-bit first</option>
-              <option value="24">24-bit first</option>
-            </select>
-          {/if}
-          {#if rule.enabled}
             <button
               type="button"
-              class="btn btn-sm btn-ghost btn-icon cutoff-pin"
-              class:active={aboveCutoff}
-              title={isCutoffEdge
-                ? 'Highlight cutoff here (click to turn off)'
-                : `Highlight if top ${enabledPos} rule${enabledPos === 1 ? '' : 's'} match`}
-              aria-label="Set highlight cutoff after {meta.title}"
-              aria-pressed={aboveCutoff}
-              onclick={() => updateRank({ matchCutoff: isCutoffEdge ? 0 : enabledPos })}
+              class="drag-handle cutoff-handle"
+              aria-label="Move highlight cutoff (drag or use Up/Down arrow keys)"
+              title="Drag or use Up/Down arrow keys to adjust highlight cutoff"
+              onpointerdown={handleCutoffPointerDown}
+              onkeydown={handleCutoffKeyDown}
             >
-              <Sparkles size={12} />
+              <GripVertical size={13} />
             </button>
-          {/if}
-        </div>
+            <Sparkles size={12} class="cutoff-ico" />
+            <span class="cutoff-label">
+              {#if previewCutoff > 0}
+                Highlight cutoff · top {previewCutoff} enabled rule{previewCutoff === 1 ? '' : 's'}
+              {:else}
+                Highlight cutoff · Off — drag down or press ↓ to highlight top rules
+              {/if}
+            </span>
+            {#if value.matchCutoff > 0 && !draggingCutoff}
+              <button
+                type="button"
+                class="btn btn-sm btn-ghost cutoff-clear"
+                onclick={() => updateRank({ matchCutoff: 0 })}
+                title="Turn off highlight cutoff"
+              >
+                Off
+              </button>
+            {/if}
+          </div>
+        {:else}
+          {@const rule = item.rule}
+          {@const i = item.index}
+          {@const meta = RULE_LABELS[rule.id]}
+          {@const isDragging = dragIndex === i}
+          {@const dropBefore =
+            (dragIndex !== null && dropIndex === i && dragIndex > i) ||
+            (draggingCutoff && dropCutoff === 0 && committedCutoff !== 0 && i === 0)}
+          {@const enabledPos = enabledPositionAt(i)}
+          {@const dropAfter =
+            (dragIndex !== null && dropIndex === i && dragIndex < i) ||
+            (draggingCutoff &&
+              dropCutoff !== null &&
+              dropCutoff > 0 &&
+              dropCutoff !== committedCutoff &&
+              enabledPos === dropCutoff)}
+          {@const aboveCutoff = enabledPos > 0 && previewCutoff > 0 && enabledPos <= previewCutoff}
+          <div
+            class="rank-row"
+            class:disabled={!rule.enabled}
+            class:above-cutoff={aboveCutoff}
+            class:is-dragging={isDragging}
+            class:drop-before={dropBefore}
+            class:drop-after={dropAfter}
+          >
+            <div class="rank-main">
+              <button
+                type="button"
+                class="drag-handle"
+                aria-label="Reorder {meta.title} (drag or use Up/Down arrow keys)"
+                title="Drag to reorder"
+                onpointerdown={(e) => handleHandlePointerDown(e, i)}
+                onkeydown={(e) => handleHandleKeyDown(e, i)}
+              >
+                <GripVertical size={14} />
+              </button>
+
+              <label class="rank-toggle">
+                <input
+                  type="checkbox"
+                  checked={rule.enabled}
+                  onchange={() =>
+                    updateRank({
+                      rules: value.rules.map((r) =>
+                        r.id === rule.id ? { ...r, enabled: !r.enabled } : r,
+                      ),
+                    })}
+                />
+                <span class="rank-info">
+                  <span class="rank-title">{meta.title}</span>
+                  <span class="rank-hint">{meta.hint}</span>
+                </span>
+              </label>
+            </div>
+
+            <div class="rank-controls">
+              {#if rule.id === 'format'}
+                <input
+                  type="text"
+                  class="field field-sm format-input"
+                  value={value.formats}
+                  oninput={(e) => updateRank({ formats: e.currentTarget.value })}
+                  placeholder="flac, lossless"
+                  aria-label="Preferred formats in priority order"
+                  disabled={!rule.enabled}
+                />
+              {:else if rule.id === 'bitdepth'}
+                <select
+                  class="field field-sm depth-select"
+                  value={value.bitDepth}
+                  onchange={(e) =>
+                    updateRank({ bitDepth: e.currentTarget.value as BitDepthPreference })}
+                  aria-label="Preferred bit depth"
+                  disabled={!rule.enabled}
+                >
+                  <option value="16">16-bit first</option>
+                  <option value="24">24-bit first</option>
+                </select>
+              {/if}
+            </div>
+          </div>
+        {/if}
       </div>
     {/each}
   </div>
@@ -330,7 +449,7 @@
       opacity var(--dur-fast) var(--ease-out);
   }
 
-  .rank-row:last-child {
+  .rank-slot:last-child .rank-row {
     border-bottom: none;
   }
 
@@ -346,21 +465,54 @@
     box-shadow: inset 2px 0 0 var(--color-accent);
   }
 
-  .rank-row.cutoff-edge {
-    border-bottom: 2px dashed var(--color-accent-border-strong);
+  .cutoff-header-active {
+    color: var(--color-accent);
+    background-color: var(--color-accent-soft);
   }
 
-  .cutoff-select {
-    font-size: 11.5px;
+  .cutoff-divider {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.25rem 0.6rem 0.25rem 0.4rem;
+    border-top: 1px dashed var(--color-accent-border-strong);
+    border-bottom: 1px dashed var(--color-accent-border-strong);
+    background-color: var(--color-accent-soft);
+    color: var(--color-accent);
+    font-size: 11px;
+    font-weight: 500;
+    transition:
+      background-color var(--dur-fast) var(--ease-out),
+      border-color var(--dur-fast) var(--ease-out),
+      opacity var(--dur-fast) var(--ease-out);
   }
 
-  .cutoff-pin {
+  .cutoff-divider.is-off {
+    background-color: var(--color-surface-elevated);
+    border-top: none;
+    border-bottom: 1px dashed var(--color-border-strong);
     color: var(--color-text-dim);
   }
 
-  .cutoff-pin.active {
-    color: var(--color-accent);
+  .cutoff-divider.is-dragging {
+    opacity: 0.4;
     background-color: var(--color-accent-soft);
+  }
+
+  .cutoff-handle {
+    color: inherit;
+    min-height: 1.35rem;
+  }
+
+  .cutoff-label {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .cutoff-clear {
+    font-size: 11px;
+    padding: 0.1rem 0.4rem;
+    min-height: 1.35rem;
   }
 
   .rank-row.is-dragging {
@@ -374,6 +526,18 @@
 
   .rank-row.drop-after {
     box-shadow: inset 0 -2px 0 var(--color-accent);
+  }
+
+  .rank-row.above-cutoff.drop-before {
+    box-shadow:
+      inset 2px 0 0 var(--color-accent),
+      inset 0 2px 0 var(--color-accent);
+  }
+
+  .rank-row.above-cutoff.drop-after {
+    box-shadow:
+      inset 2px 0 0 var(--color-accent),
+      inset 0 -2px 0 var(--color-accent);
   }
 
   .rank-main {

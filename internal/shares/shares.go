@@ -1026,7 +1026,7 @@ func equalFoldBytes(b []byte, s string) bool {
 	if len(b) != len(s) {
 		return strings.EqualFold(string(b), s)
 	}
-	for i := range len(b) {
+	for i := range b {
 		ba, bb := b[i], s[i]
 		if ba >= utf8.RuneSelf || bb >= utf8.RuneSelf {
 			return strings.EqualFold(string(b), s)
@@ -1048,7 +1048,7 @@ func equalFoldBytes(b []byte, s string) bool {
 // whose simple Unicode lowercase folds to ASCII (< 0x80): U+0130 ('İ') or U+212A ('K').
 // All other UTF-8 multi-byte sequences never share bytes with ASCII needle matches.
 func hasASCIIFoldCollision(b []byte) bool {
-	for i := range len(b) {
+	for i := range b {
 		switch b[i] {
 		case 0xC4:
 			if i+1 < len(b) && b[i+1] == 0xB0 {

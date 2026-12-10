@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import { unwrap } from '../api/client';
 import {
   clearDownloads,
@@ -26,11 +27,15 @@ import { daemonStatus } from './status.svelte';
 import { toasts } from './toast.svelte';
 import { applyTickPayloads, upsertTransferPayload } from './transferHelpers';
 
+export type TransferSortCol = 'status' | 'created' | 'recent' | 'user';
+
 export interface TransferPageQuery {
   direction: 'download' | 'upload';
   state?: string;
   q?: string;
   grouped?: boolean;
+  sort?: TransferSortCol;
+  dir?: 'asc' | 'desc';
   limit?: number;
   offset?: number;
 }
@@ -64,17 +69,34 @@ class TransfersStore {
   uploadTotal = $state<number>(0);
   uploadTotalUsers = $state<number>(0);
   loading = $state<boolean>(false);
+  readonly busyIds = new SvelteSet<string>();
+  readonly clearingKeys = new SvelteSet<string>();
 
   private activeQuery: TransferPageQuery = {
     direction: 'download',
     state: '',
     q: '',
     grouped: true,
+    sort: 'status',
+    dir: 'desc',
     limit: 30,
     offset: 0,
   };
   private fetchSeq = 0;
   private bound = false;
+  private oppositeCountsLoaded = false;
+  private lastCountUser = '';
+
+  isBusy(id: string): boolean {
+    return this.busyIds.has(id);
+  }
+
+  anyBusy(ids: ReadonlyArray<string>): boolean {
+    for (const id of ids) {
+      if (this.busyIds.has(id)) return true;
+    }
+    return false;
+  }
 
   private canPrependPayload(dir: 'download' | 'upload', payload: TransferPayload): boolean {
     if (this.activeQuery.direction !== dir) {
@@ -167,23 +189,32 @@ class TransfersStore {
     });
   }
 
+  private buildMainQuery(opts: TransferPageQuery) {
+    const normalizedState =
+      opts.state && opts.state !== 'all'
+        ? (opts.state as 'queued' | 'transferring' | 'paused' | 'completed' | 'errored')
+        : undefined;
+    const trimmedUser = opts.q?.trim() || undefined;
+    return {
+      ...(normalizedState ? { state: normalizedState } : {}),
+      ...(trimmedUser ? { q: trimmedUser } : {}),
+      grouped: opts.grouped ?? true,
+      ...(opts.sort ? { sort: opts.sort } : {}),
+      ...(opts.dir ? { dir: opts.dir } : {}),
+      limit: opts.limit ?? (opts.grouped === false ? 100 : 30),
+      offset: opts.offset ?? 0,
+    };
+  }
+
   async loadPage(opts: TransferPageQuery): Promise<void> {
     this.activeQuery = { ...opts };
     const seq = ++this.fetchSeq;
     this.loading = true;
     try {
-      const normalizedState =
-        opts.state && opts.state !== 'all'
-          ? (opts.state as 'queued' | 'transferring' | 'paused' | 'completed' | 'errored')
-          : undefined;
       const trimmedUser = opts.q?.trim() || undefined;
-      const mainQuery = {
-        ...(normalizedState ? { state: normalizedState } : {}),
-        ...(trimmedUser ? { q: trimmedUser } : {}),
-        grouped: opts.grouped ?? true,
-        limit: opts.limit ?? (opts.grouped === false ? 100 : 30),
-        offset: opts.offset ?? 0,
-      };
+      const userFilterKey = trimmedUser ?? '';
+      const needOpposite = !this.oppositeCountsLoaded || this.lastCountUser !== userFilterKey;
+      const mainQuery = this.buildMainQuery(opts);
       const countQuery = {
         ...(trimmedUser ? { q: trimmedUser } : {}),
         grouped: false,
@@ -191,32 +222,65 @@ class TransfersStore {
         offset: 0,
       };
 
-      const [dlRes, ulRes] = await Promise.all([
-        unwrap(
-          listDownloads({
-            query: opts.direction === 'download' ? mainQuery : countQuery,
-          }),
-        ),
-        unwrap(
-          listUploads({
-            query: opts.direction === 'upload' ? mainQuery : countQuery,
-          }),
-        ),
-      ]);
-      if (seq !== this.fetchSeq) {
-        return;
-      }
-      if (opts.direction === 'download') {
+      if (needOpposite) {
+        const [dlRes, ulRes] = await Promise.all([
+          unwrap(
+            listDownloads({
+              query: opts.direction === 'download' ? mainQuery : countQuery,
+            }),
+          ),
+          unwrap(
+            listUploads({
+              query: opts.direction === 'upload' ? mainQuery : countQuery,
+            }),
+          ),
+        ]);
+        if (seq !== this.fetchSeq) return;
+        this.oppositeCountsLoaded = true;
+        this.lastCountUser = userFilterKey;
+        if (opts.direction === 'download') {
+          this.applyPageResult('download', dlRes);
+          this.uploadCounts = ulRes.counts ?? emptyStateCounts();
+        } else {
+          this.applyPageResult('upload', ulRes);
+          this.downloadCounts = dlRes.counts ?? emptyStateCounts();
+        }
+      } else if (opts.direction === 'download') {
+        const dlRes = await unwrap(listDownloads({ query: mainQuery }));
+        if (seq !== this.fetchSeq) return;
         this.applyPageResult('download', dlRes);
-        this.uploadCounts = ulRes.counts ?? emptyStateCounts();
       } else {
+        const ulRes = await unwrap(listUploads({ query: mainQuery }));
+        if (seq !== this.fetchSeq) return;
         this.applyPageResult('upload', ulRes);
-        this.downloadCounts = dlRes.counts ?? emptyStateCounts();
       }
     } finally {
       if (seq === this.fetchSeq) {
         this.loading = false;
       }
+    }
+  }
+
+  async refreshDirection(direction: 'download' | 'upload'): Promise<void> {
+    if (this.activeQuery.direction === direction) {
+      await this.loadPage(this.activeQuery);
+      return;
+    }
+    const trimmedUser = this.activeQuery.q?.trim() || undefined;
+    const countQuery = {
+      ...(trimmedUser ? { q: trimmedUser } : {}),
+      grouped: false,
+      limit: 1,
+      offset: 0,
+    };
+    const res =
+      direction === 'download'
+        ? await unwrap(listDownloads({ query: countQuery }))
+        : await unwrap(listUploads({ query: countQuery }));
+    if (direction === 'download') {
+      this.downloadCounts = res.counts ?? emptyStateCounts();
+    } else {
+      this.uploadCounts = res.counts ?? emptyStateCounts();
     }
   }
 
@@ -228,7 +292,7 @@ class TransfersStore {
     try {
       const snap = await unwrap(enqueueDownload({ body: req }));
       void daemonStatus.refresh().catch(() => {});
-      await this.refresh();
+      await this.refreshDirection('download');
       toasts.success(`Queued download: ${req.virt_path.split(/[\\/]/).pop() ?? req.virt_path}`);
       return snap;
     } catch (err) {
@@ -243,7 +307,7 @@ class TransfersStore {
     const queued = results.filter((r) => r.status === 'fulfilled').length;
     const failed = results.length - queued;
     void daemonStatus.refresh().catch(() => {});
-    await this.refresh();
+    await this.refreshDirection('download');
     if (queued > 0) {
       const target = label ? ` from ${label}` : '';
       toasts.success(`Queued ${queued} file${queued === 1 ? '' : 's'}${target}`);
@@ -282,12 +346,16 @@ class TransfersStore {
     op: 'pause' | 'resume' | 'retry' | 'remove',
     deleteIncomplete = false,
   ): Promise<void> {
+    if (this.busyIds.has(id)) return;
+    this.busyIds.add(id);
     try {
       await this.runTransferOp(direction, id, op, deleteIncomplete);
       void daemonStatus.refresh().catch(() => {});
-      await this.refresh();
+      await this.refreshDirection(direction);
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : `Transfer ${op} failed`);
+    } finally {
+      this.busyIds.delete(id);
     }
   }
 
@@ -297,15 +365,21 @@ class TransfersStore {
     op: 'pause' | 'resume' | 'retry' | 'remove',
     deleteIncomplete = false,
   ): Promise<void> {
-    if (ids.length === 0) return;
-    const results = await Promise.allSettled(
-      ids.map((id) => this.runTransferOp(direction, id, op, deleteIncomplete)),
-    );
-    void daemonStatus.refresh().catch(() => {});
-    await this.refresh();
-    const failed = results.filter((r) => r.status === 'rejected').length;
-    if (failed > 0) {
-      toasts.error(`${failed} transfer ${op} action(s) failed`);
+    const todo = ids.filter((id) => !this.busyIds.has(id));
+    if (todo.length === 0) return;
+    for (const id of todo) this.busyIds.add(id);
+    try {
+      const results = await Promise.allSettled(
+        todo.map((id) => this.runTransferOp(direction, id, op, deleteIncomplete)),
+      );
+      void daemonStatus.refresh().catch(() => {});
+      await this.refreshDirection(direction);
+      const failed = results.filter((r) => r.status === 'rejected').length;
+      if (failed > 0) {
+        toasts.error(`${failed} transfer ${op} action(s) failed`);
+      }
+    } finally {
+      for (const id of todo) this.busyIds.delete(id);
     }
   }
 
@@ -314,6 +388,9 @@ class TransfersStore {
     states?: string[],
     userQuery?: string,
   ): Promise<void> {
+    const clearKey = `${direction}:${(states ?? []).join(',')}`;
+    if (this.clearingKeys.has(clearKey)) return;
+    this.clearingKeys.add(clearKey);
     try {
       const user = userQuery?.trim() || undefined;
       const body = {
@@ -326,10 +403,12 @@ class TransfersStore {
         await unwrap(clearUploads({ body }));
       }
       void daemonStatus.refresh().catch(() => {});
-      await this.refresh();
+      await this.refreshDirection(direction);
       toasts.success(`Cleared ${direction}s`);
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Clear failed');
+    } finally {
+      this.clearingKeys.delete(clearKey);
     }
   }
 }

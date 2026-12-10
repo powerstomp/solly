@@ -13,6 +13,8 @@ type listTransfersInput struct {
 	State   string `query:"state" enum:",queued,transferring,paused,completed,errored"`
 	User    string `query:"q"`
 	Grouped bool   `query:"grouped"`
+	Sort    string `query:"sort" enum:",status,created,recent,user"`
+	Dir     string `query:"dir" enum:",asc,desc"`
 	Limit   int    `query:"limit" minimum:"0" maximum:"500"`
 	Offset  int    `query:"offset" minimum:"0" default:"0"`
 }
@@ -648,6 +650,8 @@ func handleListTransfers(
 		State:     statePtr,
 		UserQuery: in.User,
 		Grouped:   in.Grouped,
+		Sort:      in.Sort,
+		Dir:       in.Dir,
 		Limit:     in.Limit,
 		Offset:    in.Offset,
 	}

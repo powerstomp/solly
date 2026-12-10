@@ -509,10 +509,11 @@ type WishlistListMeta struct {
 
 // CreateWishlistRequest creates or updates a wishlist entry.
 type CreateWishlistRequest struct {
-	ID         string `json:"id,omitempty"`
-	Query      string `json:"query" minLength:"1"`
-	AutoSearch *bool  `json:"auto_search,omitempty"`
-	FilterJSON string `json:"filter_json,omitempty"`
+	ID           string `json:"id,omitempty"`
+	Query        string `json:"query" minLength:"1"`
+	AutoSearch   *bool  `json:"auto_search,omitempty"`
+	FilterJSON   string `json:"filter_json,omitempty"`
+	FromSearchID string `json:"from_search_id,omitempty"`
 }
 
 // SearchHistoryDTO represents a past outbound search timestamp.
@@ -676,7 +677,7 @@ type SearchService interface {
 
 	ListWishlists(ctx context.Context) ([]WishlistDTO, error)
 	UpsertWishlist(ctx context.Context, req CreateWishlistRequest) (WishlistDTO, error)
-	DeleteWishlist(ctx context.Context, id string) error
+	DeleteWishlist(ctx context.Context, id string, demoteSession bool) (*SearchSessionDTO, error)
 	OpenWishlistSearch(ctx context.Context, id string) (SearchSessionDTO, error)
 
 	ListHistory(ctx context.Context, limit int) ([]SearchHistoryDTO, error)

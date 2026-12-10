@@ -176,7 +176,7 @@ func TestParseMPEG(t *testing.T) {
 		// MP1 (MPEG1 Layer 1): 384 samples/frame, 384 kbps (brID=12), 48000 Hz (srID=1).
 		mp1Frame := makeMPEGFrame(3, 3, 12, 1, 0, 0, nil)
 		var buf bytes.Buffer
-		buf.Write([]byte("junk_bytes_before_sync"))
+		buf.WriteString("junk_bytes_before_sync")
 		for range 3 { // fewer than CBRDetectionCount (5) -> hits EOF path
 			buf.Write(mp1Frame)
 		}

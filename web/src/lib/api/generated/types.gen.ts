@@ -254,8 +254,18 @@ export type CreateWishlistRequest = {
     readonly $schema?: string;
     auto_search?: boolean;
     filter_json?: string;
+    from_search_id?: string;
     id?: string;
     query: string;
+};
+
+export type DeleteWishlistOutputBody = {
+    /**
+     * A URL to the JSON Schema for this object.
+     */
+    readonly $schema?: string;
+    demoted_session?: SearchSessionDto;
+    status: string;
 };
 
 export type DownloadFolderOutputBody = {
@@ -942,8 +952,14 @@ export type ConfigViewWritable = {
 export type CreateWishlistRequestWritable = {
     auto_search?: boolean;
     filter_json?: string;
+    from_search_id?: string;
     id?: string;
     query: string;
+};
+
+export type DeleteWishlistOutputBodyWritable = {
+    demoted_session?: SearchSessionDtoWritable;
+    status: string;
 };
 
 export type DownloadFolderOutputBodyWritable = {
@@ -1613,6 +1629,8 @@ export type ListDownloadsData = {
         state?: '' | 'queued' | 'transferring' | 'paused' | 'completed' | 'errored';
         q?: string;
         grouped?: boolean;
+        sort?: '' | 'status' | 'created' | 'recent' | 'user';
+        dir?: '' | 'asc' | 'desc';
         limit?: number;
         offset?: number;
     };
@@ -2660,6 +2678,8 @@ export type ListUploadsData = {
         state?: '' | 'queued' | 'transferring' | 'paused' | 'completed' | 'errored';
         q?: string;
         grouped?: boolean;
+        sort?: '' | 'status' | 'created' | 'recent' | 'user';
+        dir?: '' | 'asc' | 'desc';
         limit?: number;
         offset?: number;
     };
@@ -2872,7 +2892,9 @@ export type DeleteWishlistData = {
     path: {
         id: string;
     };
-    query?: never;
+    query?: {
+        demote_session?: boolean;
+    };
     url: '/api/v1/wishlists/{id}';
 };
 
@@ -2889,7 +2911,7 @@ export type DeleteWishlistResponses = {
     /**
      * OK
      */
-    200: StatusMessageOutputBody;
+    200: DeleteWishlistOutputBody;
 };
 
 export type DeleteWishlistResponse = DeleteWishlistResponses[keyof DeleteWishlistResponses];

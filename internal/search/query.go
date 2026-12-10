@@ -581,7 +581,7 @@ func containsFoldBytes(s []byte, needleLower string) bool {
 			return strings.Contains(strings.ToLower(bytesStringRO(s)), needleLower)
 		}
 	}
-	for i := range len(s) {
+	for i := range s {
 		if s[i] >= utf8.RuneSelf {
 			return strings.Contains(strings.ToLower(bytesStringRO(s)), needleLower)
 		}
@@ -619,12 +619,12 @@ func containsFoldJoined(a []byte, sep byte, b []byte, needleLower string) bool {
 			return strings.Contains(strings.ToLower(string(a)+string(sep)+string(b)), needleLower)
 		}
 	}
-	for i := range len(a) {
+	for i := range a {
 		if a[i] >= utf8.RuneSelf {
 			return strings.Contains(strings.ToLower(string(a)+string(sep)+string(b)), needleLower)
 		}
 	}
-	for i := range len(b) {
+	for i := range b {
 		if b[i] >= utf8.RuneSelf {
 			return strings.Contains(strings.ToLower(string(a)+string(sep)+string(b)), needleLower)
 		}

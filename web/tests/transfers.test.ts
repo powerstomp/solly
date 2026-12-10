@@ -126,8 +126,8 @@ describe('transfer store helpers', () => {
       },
     ];
     const grouped = groupTransfersByUserAndFolder(list);
-    expect(grouped.map((u) => u.username)).toEqual(['alice', 'bob']);
-    const alice = grouped[0]!;
+    expect(grouped.map((u) => u.username)).toEqual(['bob', 'alice']);
+    const alice = grouped[1]!;
     expect(alice.fileCount).toBe(3);
     expect(alice.bytesDone).toBe(1400);
     expect(alice.totalSize).toBe(2500);
@@ -135,6 +135,6 @@ describe('transfer store helpers', () => {
     expect(alice.folders.map((f) => f.folder)).toEqual(['Music\\LP', 'Other']);
     expect(alice.folders[0]?.items.map((i) => i.id)).toEqual(['a1', 'a2']);
     expect(isAllCompletedGroup(alice.counts)).toBe(false);
-    expect(isAllCompletedGroup(grouped[1]!.counts)).toBe(true);
+    expect(isAllCompletedGroup(grouped[0]!.counts)).toBe(true);
   });
 });

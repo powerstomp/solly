@@ -5,7 +5,6 @@ run:
 
 formatters:
   enable:
-    - gofmt
     - gofumpt
     - goimports
 
@@ -14,23 +13,44 @@ linters:
   enable:
     - bodyclose
     - copyloopvar
+    - durationcheck
     - errcheck
+    - errorlint
+    - exhaustruct_v5
+    - exptostd
+    - fatcontext
     - gocritic
     - govet
     - ineffassign
+    - intrange
+    - mirror
     - misspell
     - modernize
+    - nilnesserr
     - noctx
+    - nolintlint
     - perfsprint
     - revive
     - rowserrcheck
     - sqlclosecheck
     - staticcheck
+    - unconvert
     - unused
+    - usestdlibvars
+    - usetesting
   exclusions:
-    paths:
-      - nicotine-plus
+    rules:
+      - path: _test\.go
+        linters:
+          - exhaustruct_v5
   settings:
+    exhaustruct_v5:
+      explicit-mode: true
+      allow-empty: true
+      allow-empty-returns: true
+      allow-empty-declarations: true
+      enforce-patterns:
+        - '^github\.com/powerstomp/solly/internal/.*\.(.*DTO|ConfigView|SharesSummary|Snapshot|PersistenceRecord|TransferPayload)$'
     revive:
       rules:
         - name: exported

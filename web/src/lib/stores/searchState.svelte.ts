@@ -95,19 +95,6 @@ export class SearchStateStore {
     return map;
   });
 
-  readonly wishlistUnseenCount = $derived.by(() => {
-    let total = 0;
-    for (const w of this.wishlists) {
-      const sid = `wishlist-${w.id}`;
-      if (this.onSearchRoute && this.activeSearchId === sid) continue;
-      const seen = this.seenHits.current[sid] ?? 0;
-      if (w.hit_count > seen) {
-        total += 1;
-      }
-    }
-    return total;
-  });
-
   readonly backgroundSearchAlertCount = $derived.by(() => {
     let count = 0;
     for (const s of this.sessions) {
@@ -256,40 +243,90 @@ export class SearchStateStore {
     }
   }
 
-  async removeWishlist(id: string): Promise<boolean> {
+  async removeWishlist(
+    id: string,
+    opts?: { demoteSession?: boolean },
+  ): Promise<{ ok: boolean; demotedSession?: SearchSessionDto }> {
     try {
-      await unwrap(deleteWishlist({ path: { id } }));
+      const res = await unwrap(
+        deleteWishlist({
+          path: { id },
+          query: opts?.demoteSession ? { demote_session: true } : undefined,
+        }),
+      );
       const curBundle = this.wishlistsRes.current;
       this.wishlistsRes.mutate({
         ...curBundle,
         items: curBundle.items.filter((w) => w.id !== id),
       });
       const sid = `wishlist-${id}`;
+      const demoted = res.demoted_session;
+      if (demoted) {
+        const nextSeen = { ...this.seenHits.current };
+        if (nextSeen[sid] !== undefined) {
+          nextSeen[demoted.id] = nextSeen[sid];
+          delete nextSeen[sid];
+          this.seenHits.current = nextSeen;
+        }
+        const replaced = this.sessions.some((s) => s.id === sid)
+          ? this.sessions.map((s) => (s.id === sid ? demoted : s))
+          : [demoted, ...this.sessions];
+        this.sessionsRes.mutate(replaced);
+        return { ok: true, demotedSession: demoted };
+      }
       if (this.sessions.some((s) => s.id === sid)) {
         this.sessionsRes.mutate(this.sessions.filter((s) => s.id !== sid));
       }
-      return true;
+      return { ok: true };
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to delete wishlist');
-      return false;
+      return { ok: false };
     }
   }
 
-  async toggleWishlistQuery(query: string): Promise<void> {
+  async toggleWishlistQuery(
+    query: string,
+    sess?: SearchSessionDto,
+  ): Promise<{ newActiveId?: string }> {
     const trimmed = query.trim();
-    if (!trimmed) return;
+    if (!trimmed) return {};
     const existing = this.wishlistForQuery(trimmed);
     if (existing) {
-      const ok = await this.removeWishlist(existing.id);
-      if (ok) {
+      const demoteSession = Boolean(sess && sess.id === `wishlist-${existing.id}`);
+      const res = await this.removeWishlist(existing.id, { demoteSession });
+      if (res.ok) {
         toasts.push(`Removed "${existing.query}" from wishlists`, 'info');
+        if (res.demotedSession && sess && this.activeSearchId === sess.id) {
+          return { newActiveId: res.demotedSession.id };
+        }
       }
-      return;
+      return {};
     }
-    const created = await this.saveWishlist({ query: trimmed, auto_search: true });
+    const created = await this.saveWishlist({
+      query: trimmed,
+      auto_search: true,
+      ...(sess ? { from_search_id: sess.id } : {}),
+    });
     if (created) {
       toasts.success(`Saved "${created.query}" to wishlists`);
+      if (sess) {
+        await this.sessionsRes.refetch();
+        if (created.session_id) {
+          const nextSeen = { ...this.seenHits.current };
+          const oldSeen = nextSeen[sess.id];
+          if (oldSeen !== undefined) {
+            nextSeen[created.session_id] = oldSeen;
+            delete nextSeen[sess.id];
+            this.seenHits.current = nextSeen;
+          }
+          if (this.activeSearchId === sess.id) {
+            this.markSessionSeen(created.session_id, created.hit_count);
+            return { newActiveId: created.session_id };
+          }
+        }
+      }
     }
+    return {};
   }
 
   async openWishlistTab(id: string): Promise<SearchSessionDto | null> {

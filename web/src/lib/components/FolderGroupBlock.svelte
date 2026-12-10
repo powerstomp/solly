@@ -7,6 +7,8 @@
 
   interface Props {
     dir: string;
+    displayDir?: string;
+    depth?: number;
     collapsed: boolean;
     preferred?: boolean;
     onToggle: () => void;
@@ -19,6 +21,8 @@
 
   let {
     dir,
+    displayDir,
+    depth = 0,
     collapsed,
     preferred = false,
     onToggle,
@@ -29,10 +33,10 @@
     children,
   }: Props = $props();
 
-  let parts = $derived(folderParts(dir));
+  let parts = $derived(folderParts(displayDir || dir));
 </script>
 
-<div class="group-folder-block">
+<div class="group-folder-block" class:is-nested={depth > 0} style:--nest-depth={depth}>
   <div class={headerClass} class:preferred-match={preferred}>
     <button type="button" class={triggerClass} aria-expanded={!collapsed} onclick={onToggle}>
       <span class="group-toggle-btn" aria-hidden="true">
@@ -75,6 +79,15 @@
     align-items: center;
     gap: 0.5rem;
     padding: 0.45rem 0.625rem 0.45rem 1.35rem;
+  }
+
+  .group-folder-block.is-nested {
+    margin-left: calc(min(var(--nest-depth, 1), 4) * 1rem);
+    border-left: 1px solid var(--color-border-strong);
+  }
+
+  .group-folder-block.is-nested > .folder-header {
+    padding-left: 0.75rem;
   }
 
   .folder-parent-mono {

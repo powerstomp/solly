@@ -567,11 +567,18 @@ func (s searchService) GroupedResults(_ context.Context, id string, q api.Search
 
 func (s searchService) wishlistDTO(r store.WishlistEntry, cfg config.Config) api.WishlistDTO {
 	dto := api.WishlistDTO{
-		ID:         r.ID,
-		Query:      r.Query,
-		AutoSearch: r.AutoSearch,
-		FilterJSON: r.FilterJSON,
-		CreatedAt:  r.CreatedAt,
+		ID:               r.ID,
+		Query:            r.Query,
+		AutoSearch:       r.AutoSearch,
+		FilterJSON:       r.FilterJSON,
+		CreatedAt:        r.CreatedAt,
+		SessionID:        "",
+		HitCount:         0,
+		PeerCount:        0,
+		PreferredMatches: 0,
+		Revision:         0,
+		LastHitAt:        nil,
+		Deleted:          false,
 	}
 	sessID := wishlistSessionPrefix + r.ID
 	if sess, ok := s.d.searchMgr.Get(sessID); ok {
@@ -642,13 +649,29 @@ func (s searchService) UpsertWishlist(ctx context.Context, req api.CreateWishlis
 		return api.WishlistDTO{}, err
 	}
 	sessID := wishlistSessionPrefix + entry.ID
-	if sess, ok := s.d.searchMgr.Get(sessID); ok && (!entry.AutoSearch || sess.Query != entry.Query) {
-		if nm := s.d.currentNet(); nm != nil {
-			nm.UnregisterSearchToken(sess.Token)
+	promoted := false
+	if fromID := strings.TrimSpace(req.FromSearchID); fromID != "" {
+		if sess, retiredTok, ok := s.d.searchMgr.PromoteToWishlist(fromID, sessID, entry.Query); ok {
+			promoted = true
+			if retiredTok != 0 {
+				if nm := s.d.currentNet(); nm != nil {
+					nm.UnregisterSearchToken(retiredTok)
+				}
+			}
+			if sess != nil && sess.HitCount() > 0 {
+				s.d.wishlist.SchedulePersist(sessID)
+			}
 		}
-		s.d.searchMgr.Remove(sessID)
-		if sess.Query != entry.Query {
-			s.d.wishlist.ClearPersistedResults(ctx, entry.ID)
+	}
+	if !promoted {
+		if sess, ok := s.d.searchMgr.Get(sessID); ok && (!entry.AutoSearch || sess.Query != entry.Query) {
+			if nm := s.d.currentNet(); nm != nil {
+				nm.UnregisterSearchToken(sess.Token)
+			}
+			s.d.searchMgr.Remove(sessID)
+			if sess.Query != entry.Query {
+				s.d.wishlist.ClearPersistedResults(ctx, entry.ID)
+			}
 		}
 	}
 	dto := s.wishlistDTO(entry, s.d.snapshotConfig())
@@ -656,24 +679,43 @@ func (s searchService) UpsertWishlist(ctx context.Context, req api.CreateWishlis
 	return dto, nil
 }
 
-func (s searchService) DeleteWishlist(ctx context.Context, id string) error {
+func (s searchService) DeleteWishlist(ctx context.Context, id string, demoteSession bool) (*api.SearchSessionDTO, error) {
 	err := s.d.db.DeleteWishlist(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
-		return api.ErrNotFound
+		return nil, api.ErrNotFound
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	sessID := wishlistSessionPrefix + id
-	if sess, ok := s.d.searchMgr.Get(sessID); ok {
+	var demoted *api.SearchSessionDTO
+	if demoteSession {
+		if newSess, ok := s.d.searchMgr.DemoteWishlistSession(sessID); ok {
+			dto := s.sessionDTO(newSess, s.d.snapshotConfig())
+			demoted = &dto
+		}
+	} else if sess, ok := s.d.searchMgr.Get(sessID); ok {
 		if nm := s.d.currentNet(); nm != nil {
 			nm.UnregisterSearchToken(sess.Token)
 		}
 		s.d.searchMgr.Remove(sessID)
 	}
 	s.d.wishlist.ForgetPersistedRev(id)
-	s.d.broker.Publish(events.TypeWishlistUpdated, api.WishlistDTO{ID: id, Deleted: true})
-	return nil
+	s.d.broker.Publish(events.TypeWishlistUpdated, api.WishlistDTO{
+		ID:               id,
+		Query:            "",
+		AutoSearch:       false,
+		FilterJSON:       "",
+		CreatedAt:        time.Time{},
+		SessionID:        "",
+		HitCount:         0,
+		PeerCount:        0,
+		PreferredMatches: 0,
+		Revision:         0,
+		LastHitAt:        nil,
+		Deleted:          true,
+	})
+	return demoted, nil
 }
 
 func (s searchService) OpenWishlistSearch(ctx context.Context, id string) (api.SearchSessionDTO, error) {
@@ -1063,6 +1105,18 @@ func normalizeDownloadFileFilter(files []string) map[string]struct{} {
 	return out
 }
 
+func relativeSubfolderPath(baseFolder, targetFolder string) string {
+	normBase := strings.TrimRight(strings.ReplaceAll(baseFolder, `\`, "/"), "/")
+	normTarget := strings.TrimRight(strings.ReplaceAll(targetFolder, `\`, "/"), "/")
+	if normBase == "" || normTarget == "" || strings.EqualFold(normBase, normTarget) {
+		return ""
+	}
+	if len(normTarget) <= len(normBase) || !strings.EqualFold(normTarget[:len(normBase)], normBase) || normTarget[len(normBase)] != '/' {
+		return ""
+	}
+	return strings.TrimLeft(normTarget[len(normBase)+1:], "/")
+}
+
 func (s browseService) enqueueFolders(
 	ctx context.Context,
 	username string,
@@ -1073,17 +1127,27 @@ func (s browseService) enqueueFolders(
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", api.ErrInvalidInput, err)
 	}
+	var fallbackRoot string
+	if baseSubdir == "" && req.Recursive {
+		fallbackRoot = dlpath.BuildVars(username, strings.TrimRight(req.FolderPath, `\/`)+"/x").Folder
+	}
 	extFilter := normalizeDownloadExtFilter(req.Exts)
 	fileFilter := normalizeDownloadFileFilter(req.Files)
 	out := make([]transfers.Snapshot, 0)
 	for _, folder := range folders {
 		destSubdir := baseSubdir
-		if destSubdir != "" && req.Recursive {
-			rel := strings.TrimPrefix(folder.Path, req.FolderPath)
-			rel = strings.TrimPrefix(rel, `\`)
-			if rel != "" {
+		if req.Recursive {
+			if rel := relativeSubfolderPath(req.FolderPath, folder.Path); rel != "" {
 				if relSub, subErr := dlpath.SanitizeSubdir(rel); subErr == nil && relSub != "" {
-					destSubdir = filepath.Join(destSubdir, relSub)
+					root := destSubdir
+					if root == "" {
+						root = fallbackRoot
+					}
+					if root != "" {
+						destSubdir = filepath.Join(root, relSub)
+					} else {
+						destSubdir = relSub
+					}
 				}
 			}
 		}
@@ -1456,13 +1520,19 @@ func (s peerService) GetPeerPicture(_ context.Context, username string) ([]byte,
 
 func (s peerService) enrichPeer(rec store.PeerRecord) api.PeerDTO {
 	dto := api.PeerDTO{
-		Username:  rec.Username,
-		IsBuddy:   rec.IsBuddy,
-		IsBanned:  rec.IsBanned,
-		IsIgnored: rec.IsIgnored,
-		Note:      rec.Note,
-		Online:    s.d.peers.IsOnline(rec.Username),
-		UpdatedAt: rec.UpdatedAt,
+		Username:    rec.Username,
+		IsBuddy:     rec.IsBuddy,
+		IsBanned:    rec.IsBanned,
+		IsIgnored:   rec.IsIgnored,
+		Note:        rec.Note,
+		Online:      s.d.peers.IsOnline(rec.Username),
+		Status:      "",
+		UploadSpeed: 0,
+		FilesCount:  0,
+		DirsCount:   0,
+		Description: "",
+		HasPicture:  false,
+		UpdatedAt:   rec.UpdatedAt,
 	}
 
 	st, ok, info := s.d.peers.Snapshot(rec.Username)

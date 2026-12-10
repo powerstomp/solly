@@ -150,11 +150,5 @@ export function groupTransfersByUserAndFolder(items: ReadonlyArray<Snapshot>): T
     });
   }
 
-  out.sort((a, b) => {
-    const prioDiff = groupPriority(b.counts) - groupPriority(a.counts);
-    if (prioDiff !== 0) return prioDiff;
-    return a.username.localeCompare(b.username);
-  });
-
   return out;
 }

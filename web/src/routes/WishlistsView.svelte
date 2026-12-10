@@ -1,5 +1,6 @@
 <script lang="ts">
   import { useInterval } from 'runed';
+  import { SvelteSet } from 'svelte/reactivity';
   import { LoaderCircle, Play, Plus, Trash2 } from '@lucide/svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
@@ -20,7 +21,9 @@
 
   let newQuery = $state('');
   let autoSearch = $state(true);
-  let busyKey = $state('');
+  const busyKeys = new SvelteSet<string>();
+  let addingWishlist = $state(false);
+  let clearingHistory = $state(false);
   let now = $state(new Date());
 
   useInterval(5000, {
@@ -46,43 +49,64 @@
   async function addWishlist(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     const q = newQuery.trim();
-    if (!q) return;
-    const saved = await searchState.saveWishlist({ query: q, auto_search: autoSearch });
-    if (saved) {
-      newQuery = '';
-      toasts.success(`Added wishlist "${q}"`);
+    if (!q || addingWishlist) return;
+    addingWishlist = true;
+    try {
+      const saved = await searchState.saveWishlist({ query: q, auto_search: autoSearch });
+      if (saved) {
+        newQuery = '';
+        toasts.success(`Added wishlist "${q}"`);
+      }
+    } finally {
+      addingWishlist = false;
     }
   }
 
   async function toggleAuto(w: WishlistDto): Promise<void> {
-    await searchState.saveWishlist({
-      id: w.id,
-      query: w.query,
-      auto_search: !w.auto_search,
-      filter_json: w.filter_json,
-    });
+    const key = `auto:${w.id}`;
+    if (busyKeys.has(key)) return;
+    busyKeys.add(key);
+    try {
+      await searchState.saveWishlist({
+        id: w.id,
+        query: w.query,
+        auto_search: !w.auto_search,
+        filter_json: w.filter_json,
+      });
+    } finally {
+      busyKeys.delete(key);
+    }
   }
 
   async function removeWishlist(id: string): Promise<void> {
-    await searchState.removeWishlist(id);
+    const key = `del:${id}`;
+    if (busyKeys.has(key)) return;
+    busyKeys.add(key);
+    try {
+      await searchState.removeWishlist(id);
+    } finally {
+      busyKeys.delete(key);
+    }
   }
 
   async function openWishlist(w: WishlistDto): Promise<void> {
-    if (busyKey) return;
-    busyKey = `w:${w.id}`;
+    const key = `w:${w.id}`;
+    if (busyKeys.has(key)) return;
+    busyKeys.add(key);
     try {
       const sess = await searchState.openWishlistTab(w.id);
       if (sess) {
         router.navigate('search', { id: sess.id });
       }
     } finally {
-      busyKey = '';
+      busyKeys.delete(key);
     }
   }
 
   async function runHistoryQuery(query: string): Promise<void> {
-    if (busyKey) return;
-    busyKey = `h:${query}`;
+    const key = `h:${query}`;
+    if (busyKeys.has(key)) return;
+    busyKeys.add(key);
     try {
       const sess = await unwrap(startSearch({ body: { query, mode: 'global' } }));
       searchState.upsertSession(sess);
@@ -91,12 +115,29 @@
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to start search');
     } finally {
-      busyKey = '';
+      busyKeys.delete(key);
     }
   }
 
   async function removeHistory(query?: string): Promise<void> {
-    await searchState.removeHistory(query);
+    if (!query) {
+      if (clearingHistory) return;
+      clearingHistory = true;
+      try {
+        await searchState.removeHistory();
+      } finally {
+        clearingHistory = false;
+      }
+      return;
+    }
+    const key = `hdel:${query}`;
+    if (busyKeys.has(key)) return;
+    busyKeys.add(key);
+    try {
+      await searchState.removeHistory(query);
+    } finally {
+      busyKeys.delete(key);
+    }
   }
 </script>
 
@@ -113,8 +154,12 @@
       <input type="checkbox" bind:checked={autoSearch} />
       Auto-search
     </label>
-    <button type="submit" class="btn btn-primary" disabled={!newQuery.trim()}>
-      <Plus size={14} />
+    <button type="submit" class="btn btn-primary" disabled={!newQuery.trim() || addingWishlist}>
+      {#if addingWishlist}
+        <span class="spin" aria-hidden="true"><LoaderCircle size={14} /></span>
+      {:else}
+        <Plus size={14} />
+      {/if}
       Add Wishlist
     </button>
   {/snippet}
@@ -166,6 +211,7 @@
                     type="button"
                     class="btn btn-sm"
                     class:btn-primary={w.auto_search}
+                    disabled={busyKeys.has(`auto:${w.id}`) || busyKeys.has(`del:${w.id}`)}
                     aria-pressed={w.auto_search}
                     onclick={() => toggleAuto(w)}
                   >
@@ -176,10 +222,10 @@
                     class="btn btn-sm btn-primary btn-icon"
                     title={w.hit_count > 0 ? 'View results in Search' : 'Search now'}
                     aria-label="Open wishlist {w.query}"
-                    disabled={busyKey === `w:${w.id}`}
+                    disabled={busyKeys.has(`w:${w.id}`) || busyKeys.has(`del:${w.id}`)}
                     onclick={() => openWishlist(w)}
                   >
-                    {#if busyKey === `w:${w.id}`}
+                    {#if busyKeys.has(`w:${w.id}`)}
                       <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
                     {:else}
                       <Play size={12} />
@@ -190,9 +236,14 @@
                     class="btn btn-sm btn-danger btn-icon"
                     title="Delete wishlist"
                     aria-label="Delete wishlist {w.query}"
+                    disabled={busyKeys.has(`del:${w.id}`)}
                     onclick={() => removeWishlist(w.id)}
                   >
-                    <Trash2 size={12} />
+                    {#if busyKeys.has(`del:${w.id}`)}
+                      <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+                    {:else}
+                      <Trash2 size={12} />
+                    {/if}
                   </button>
                 </div>
               </li>
@@ -206,7 +257,15 @@
       <header class="panel-header">
         <h2>Search History ({history.length})</h2>
         {#if history.length > 0}
-          <button type="button" class="btn btn-sm btn-danger" onclick={() => removeHistory()}>
+          <button
+            type="button"
+            class="btn btn-sm btn-danger"
+            disabled={clearingHistory}
+            onclick={() => removeHistory()}
+          >
+            {#if clearingHistory}
+              <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+            {/if}
             Clear All
           </button>
         {/if}
@@ -236,10 +295,10 @@
                     class="btn btn-sm btn-primary btn-icon"
                     title="Run search"
                     aria-label="Run search for {h.query}"
-                    disabled={busyKey === `h:${h.query}`}
+                    disabled={busyKeys.has(`h:${h.query}`) || busyKeys.has(`hdel:${h.query}`)}
                     onclick={() => runHistoryQuery(h.query)}
                   >
-                    {#if busyKey === `h:${h.query}`}
+                    {#if busyKeys.has(`h:${h.query}`)}
                       <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
                     {:else}
                       <Play size={12} />
@@ -250,9 +309,14 @@
                     class="btn btn-sm btn-icon"
                     title="Remove entry"
                     aria-label="Remove history entry {h.query}"
+                    disabled={busyKeys.has(`hdel:${h.query}`)}
                     onclick={() => removeHistory(h.query)}
                   >
-                    <Trash2 size={12} />
+                    {#if busyKeys.has(`hdel:${h.query}`)}
+                      <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+                    {:else}
+                      <Trash2 size={12} />
+                    {/if}
                   </button>
                 </div>
               </li>
