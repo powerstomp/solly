@@ -222,20 +222,6 @@
     <div class="rank-head-actions">
       <button
         type="button"
-        class="btn btn-sm btn-ghost"
-        class:cutoff-header-active={value.matchCutoff > 0}
-        disabled={enabledRulesCount === 0}
-        onclick={() =>
-          updateRank({ matchCutoff: value.matchCutoff > 0 ? 0 : Math.min(2, enabledRulesCount) })}
-        title={value.matchCutoff > 0
-          ? 'Turn off result highlighting'
-          : 'Highlight results matching top rules'}
-      >
-        <Sparkles size={12} />
-        {value.matchCutoff > 0 ? 'Highlight: Off' : 'Highlight'}
-      </button>
-      <button
-        type="button"
         class="btn btn-sm btn-ghost btn-icon"
         disabled={!history.canUndo}
         onclick={() => history.undo()}
@@ -463,11 +449,6 @@
 
   .rank-row.above-cutoff {
     box-shadow: inset 2px 0 0 var(--color-accent);
-  }
-
-  .cutoff-header-active {
-    color: var(--color-accent);
-    background-color: var(--color-accent-soft);
   }
 
   .cutoff-divider {
