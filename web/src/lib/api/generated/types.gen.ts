@@ -76,7 +76,7 @@ export type ChatMessageDto = {
     channel: string;
     id: number;
     is_outgoing: boolean;
-    kind: string;
+    kind: 'room' | 'pm';
     sender: string;
     timestamp: string;
 };
@@ -201,7 +201,7 @@ export type ConfigView = {
     readonly $schema?: string;
     allowed_origins?: Array<string> | null;
     auto_buddy_note?: string;
-    auto_buddy_on_download: string;
+    auto_buddy_on_download: 'off' | 'enqueue' | 'complete';
     auto_connect: boolean;
     auto_join_rooms?: Array<string> | null;
     buddies_no_limits: boolean;
@@ -243,7 +243,7 @@ export type ConnStatusPayload = {
     error?: string;
     listen_port?: number;
     server_addr?: string;
-    state: string;
+    state: 'disconnected' | 'connecting' | 'handshaking' | 'online' | 'reconnecting' | 'auth_failed' | 'shutting_down' | 'unknown';
     username?: string;
 };
 
@@ -429,7 +429,7 @@ export type PeerDto = {
     is_ignored: boolean;
     note: string;
     online: boolean;
-    status?: string;
+    status: 'online' | 'away' | 'offline' | 'unknown';
     updated_at: string;
     upload_speed?: number;
     username: string;
@@ -500,6 +500,7 @@ export type RuntimeDiagnosticsDto = {
     distrib_branch_level: number;
     distrib_branch_root?: string;
     distrib_children: number;
+    events_dropped_total: number;
     goroutines: number;
     has_distrib_parent: boolean;
     heap_alloc_bytes: number;
@@ -607,23 +608,26 @@ export type SearchSessionDto = {
     id: string;
     idle: boolean;
     last_hit_at: string;
-    mode: string;
+    mode: 'global' | 'room' | 'buddy' | 'user' | 'wishlist';
     peer_count: number;
     preferred_matches: number;
     query: string;
     revision: number;
     token: number;
+    wishlist_id?: string;
 };
 
 export type SearchUpdatedPayload = {
     hit_count: number;
     idle: boolean;
+    mode?: 'global' | 'room' | 'buddy' | 'user' | 'wishlist';
     peer_count: number;
     preferred_matches: number;
     query: string;
     revision: number;
     search_id: string;
     token: number;
+    wishlist_id?: string;
 };
 
 export type SearchUserGroupDto = {
@@ -664,6 +668,7 @@ export type SharesSummary = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
+    error?: string;
     file_count: number;
     last_scan_at?: string;
     last_scan_duration_ms?: number;
@@ -699,7 +704,7 @@ export type StartSearchRequest = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
-    mode?: 'global' | 'room' | 'buddy' | 'user' | 'wishlist';
+    mode?: 'global' | 'room' | 'buddy' | 'user';
     query: string;
     room?: string;
     username?: string;
@@ -728,7 +733,7 @@ export type StatusSnapshot = {
     server_addr?: string;
     shares_count: number;
     shares_scanning: boolean;
-    state: string;
+    state: 'disconnected' | 'connecting' | 'handshaking' | 'online' | 'reconnecting' | 'auth_failed' | 'shutting_down' | 'unknown';
     upload_bps: number;
     username?: string;
 };
@@ -816,7 +821,7 @@ export type ChatMessageDtoWritable = {
     channel: string;
     id: number;
     is_outgoing: boolean;
-    kind: string;
+    kind: 'room' | 'pm';
     sender: string;
     timestamp: string;
 };
@@ -911,7 +916,7 @@ export type ConfigUpdateRequestWritable = {
 export type ConfigViewWritable = {
     allowed_origins?: Array<string> | null;
     auto_buddy_note?: string;
-    auto_buddy_on_download: string;
+    auto_buddy_on_download: 'off' | 'enqueue' | 'complete';
     auto_connect: boolean;
     auto_join_rooms?: Array<string> | null;
     buddies_no_limits: boolean;
@@ -1056,7 +1061,7 @@ export type PeerDtoWritable = {
     is_ignored: boolean;
     note: string;
     online: boolean;
-    status?: string;
+    status: 'online' | 'away' | 'offline' | 'unknown';
     updated_at: string;
     upload_speed?: number;
     username: string;
@@ -1086,6 +1091,7 @@ export type RuntimeDiagnosticsDtoWritable = {
     distrib_branch_level: number;
     distrib_branch_root?: string;
     distrib_children: number;
+    events_dropped_total: number;
     goroutines: number;
     has_distrib_parent: boolean;
     heap_alloc_bytes: number;
@@ -1135,12 +1141,13 @@ export type SearchSessionDtoWritable = {
     id: string;
     idle: boolean;
     last_hit_at: string;
-    mode: string;
+    mode: 'global' | 'room' | 'buddy' | 'user' | 'wishlist';
     peer_count: number;
     preferred_matches: number;
     query: string;
     revision: number;
     token: number;
+    wishlist_id?: string;
 };
 
 export type SendPmInputBodyWritable = {
@@ -1148,6 +1155,7 @@ export type SendPmInputBodyWritable = {
 };
 
 export type SharesSummaryWritable = {
+    error?: string;
     file_count: number;
     last_scan_at?: string;
     last_scan_duration_ms?: number;
@@ -1175,7 +1183,7 @@ export type SnapshotWritable = {
 };
 
 export type StartSearchRequestWritable = {
-    mode?: 'global' | 'room' | 'buddy' | 'user' | 'wishlist';
+    mode?: 'global' | 'room' | 'buddy' | 'user';
     query: string;
     room?: string;
     username?: string;
@@ -1196,7 +1204,7 @@ export type StatusSnapshotWritable = {
     server_addr?: string;
     shares_count: number;
     shares_scanning: boolean;
-    state: string;
+    state: 'disconnected' | 'connecting' | 'handshaking' | 'online' | 'reconnecting' | 'auth_failed' | 'shutting_down' | 'unknown';
     upload_bps: number;
     username?: string;
 };
@@ -1546,6 +1554,79 @@ export type UpdateConfigResponses = {
 };
 
 export type UpdateConfigResponse = UpdateConfigResponses[keyof UpdateConfigResponses];
+
+export type DeleteProfilePictureData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/config/picture';
+};
+
+export type DeleteProfilePictureErrors = {
+    /**
+     * Error
+     */
+    default: ErrorModel;
+};
+
+export type DeleteProfilePictureError = DeleteProfilePictureErrors[keyof DeleteProfilePictureErrors];
+
+export type DeleteProfilePictureResponses = {
+    /**
+     * OK
+     */
+    200: ConfigView;
+};
+
+export type DeleteProfilePictureResponse = DeleteProfilePictureResponses[keyof DeleteProfilePictureResponses];
+
+export type GetProfilePictureData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/config/picture';
+};
+
+export type GetProfilePictureErrors = {
+    /**
+     * Error
+     */
+    default: ErrorModel;
+};
+
+export type GetProfilePictureError = GetProfilePictureErrors[keyof GetProfilePictureErrors];
+
+export type GetProfilePictureResponses = {
+    /**
+     * OK
+     */
+    200: unknown;
+};
+
+export type UploadProfilePictureData = {
+    body: Blob | File;
+    path?: never;
+    query?: never;
+    url: '/api/v1/config/picture';
+};
+
+export type UploadProfilePictureErrors = {
+    /**
+     * Error
+     */
+    default: ErrorModel;
+};
+
+export type UploadProfilePictureError = UploadProfilePictureErrors[keyof UploadProfilePictureErrors];
+
+export type UploadProfilePictureResponses = {
+    /**
+     * OK
+     */
+    200: ConfigView;
+};
+
+export type UploadProfilePictureResponse = UploadProfilePictureResponses[keyof UploadProfilePictureResponses];
 
 export type ConnectData = {
     body?: never;
