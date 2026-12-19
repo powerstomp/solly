@@ -1,5 +1,9 @@
 <script lang="ts">
-  import { Archive, File, FileText, Image, Music } from '@lucide/svelte';
+  import Archive from '@lucide/svelte/icons/archive';
+  import File from '@lucide/svelte/icons/file';
+  import FileText from '@lucide/svelte/icons/file-text';
+  import Image from '@lucide/svelte/icons/image';
+  import Music from '@lucide/svelte/icons/music';
 
   interface Props {
     ext?: string;

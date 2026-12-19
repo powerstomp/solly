@@ -8,18 +8,16 @@
     useInterval,
     watch,
   } from 'runed';
-  import {
-    Activity,
-    ArrowDown,
-    ArrowUp,
-    FolderCheck,
-    KeyRound,
-    LoaderCircle,
-    Menu,
-    Plug,
-    Unplug,
-    Wifi,
-  } from '@lucide/svelte';
+  import Activity from '@lucide/svelte/icons/activity';
+  import ArrowDown from '@lucide/svelte/icons/arrow-down';
+  import ArrowUp from '@lucide/svelte/icons/arrow-up';
+  import FolderCheck from '@lucide/svelte/icons/folder-check';
+  import KeyRound from '@lucide/svelte/icons/key-round';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import Menu from '@lucide/svelte/icons/menu';
+  import Plug from '@lucide/svelte/icons/plug';
+  import Unplug from '@lucide/svelte/icons/unplug';
+  import Wifi from '@lucide/svelte/icons/wifi';
   import StatusBadge from '$lib/components/StatusBadge.svelte';
   import { unwrap } from '$lib/api/client';
   import { getDiagnostics } from '$lib/api/generated/sdk.gen';

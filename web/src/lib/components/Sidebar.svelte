@@ -1,17 +1,15 @@
 <script lang="ts">
   import { PressedKeys } from 'runed';
   import { fade, fly } from 'svelte/transition';
-  import {
-    ArrowDownUp,
-    FolderOpen,
-    HardDrive,
-    Heart,
-    MessageSquare,
-    Search,
-    Settings,
-    Users,
-    X,
-  } from '@lucide/svelte';
+  import ArrowDownUp from '@lucide/svelte/icons/arrow-down-up';
+  import FolderOpen from '@lucide/svelte/icons/folder-open';
+  import HardDrive from '@lucide/svelte/icons/hard-drive';
+  import Heart from '@lucide/svelte/icons/heart';
+  import MessageSquare from '@lucide/svelte/icons/message-square';
+  import Search from '@lucide/svelte/icons/search';
+  import Settings from '@lucide/svelte/icons/settings';
+  import Users from '@lucide/svelte/icons/users';
+  import X from '@lucide/svelte/icons/x';
   import { buildHref, router, type RouteId } from '$lib/stores/router.svelte';
   import { chatNotify } from '$lib/stores/chatNotify.svelte';
   import { layout, ROUTE_NAV_ITEMS } from '$lib/stores/layout.svelte';

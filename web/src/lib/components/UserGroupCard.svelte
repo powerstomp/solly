@@ -2,7 +2,8 @@
   import type { Snippet } from 'svelte';
   import { cubicOut } from 'svelte/easing';
   import { slide } from 'svelte/transition';
-  import { ChevronDown, ChevronRight } from '@lucide/svelte';
+  import ChevronDown from '@lucide/svelte/icons/chevron-down';
+  import ChevronRight from '@lucide/svelte/icons/chevron-right';
   import { userInfoModal } from '$lib/stores/userInfo.svelte';
 
   interface Props {

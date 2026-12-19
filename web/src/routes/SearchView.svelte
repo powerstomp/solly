@@ -4,20 +4,18 @@
   import { slide } from 'svelte/transition';
   import { Debounced, PressedKeys, resource, watch } from 'runed';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-  import {
-    ArrowDown,
-    ArrowUp,
-    Download,
-    Filter,
-    FolderSearch,
-    History,
-    Layers,
-    List,
-    LoaderCircle,
-    RefreshCw,
-    RotateCcw,
-    Search as SearchIcon,
-  } from '@lucide/svelte';
+  import ArrowDown from '@lucide/svelte/icons/arrow-down';
+  import ArrowUp from '@lucide/svelte/icons/arrow-up';
+  import Download from '@lucide/svelte/icons/download';
+  import Filter from '@lucide/svelte/icons/filter';
+  import FolderSearch from '@lucide/svelte/icons/folder-search';
+  import History from '@lucide/svelte/icons/history';
+  import Layers from '@lucide/svelte/icons/layers';
+  import List from '@lucide/svelte/icons/list';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import RefreshCw from '@lucide/svelte/icons/refresh-cw';
+  import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
+  import SearchIcon from '@lucide/svelte/icons/search';
   import ClearableInput from '$lib/components/ClearableInput.svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import EmptyState from '$lib/components/EmptyState.svelte';

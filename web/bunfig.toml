@@ -7,5 +7,11 @@ ignorePatterns = ["openapi.json", "src/lib/api/generated/"]
 [lint]
 ignorePatterns = ["src/lib/api/generated/"]
 
+[lint.rules]
+no-restricted-imports = [
+  "error",
+  { name = "@lucide/svelte", message = "Import icons directly from '@lucide/svelte/icons/<name>' to avoid compiling all 2,199 icons." },
+]
+
 [test]
 root = "./tests"

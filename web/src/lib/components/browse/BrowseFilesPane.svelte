@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Download, LoaderCircle } from '@lucide/svelte';
+  import Download from '@lucide/svelte/icons/download';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import type { BrowseSearchHitDto, RemoteFileDto } from '$lib/api/generated/types.gen';

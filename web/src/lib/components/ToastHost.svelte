@@ -1,7 +1,7 @@
 <script lang="ts">
   import { flip } from 'svelte/animate';
   import { fly } from 'svelte/transition';
-  import { X } from '@lucide/svelte';
+  import X from '@lucide/svelte/icons/x';
   import { layout } from '$lib/stores/layout.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
 </script>

@@ -13,7 +13,9 @@
 
 <script lang="ts" generics="T">
   import { ScrollState } from 'runed';
-  import { ArrowDown, ArrowUp, LoaderCircle } from '@lucide/svelte';
+  import ArrowDown from '@lucide/svelte/icons/arrow-down';
+  import ArrowUp from '@lucide/svelte/icons/arrow-up';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import { layout } from '$lib/stores/layout.svelte';
 
   interface Props {

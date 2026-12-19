@@ -1,15 +1,13 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import {
-    ArrowDownUp,
-    FolderSearch,
-    LoaderCircle,
-    Pause,
-    Play,
-    RotateCcw,
-    Search,
-    Trash2,
-  } from '@lucide/svelte';
+  import ArrowDownUp from '@lucide/svelte/icons/arrow-down-up';
+  import FolderSearch from '@lucide/svelte/icons/folder-search';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import Pause from '@lucide/svelte/icons/pause';
+  import Play from '@lucide/svelte/icons/play';
+  import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
+  import Search from '@lucide/svelte/icons/search';
+  import Trash2 from '@lucide/svelte/icons/trash-2';
   import EmptyState from '$lib/components/EmptyState.svelte';
   import FolderGroupBlock from '$lib/components/FolderGroupBlock.svelte';
   import TransferProgress from '$lib/components/transfers/TransferProgress.svelte';

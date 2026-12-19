@@ -1,18 +1,16 @@
 <script lang="ts">
   import { resource, watch } from 'runed';
-  import {
-    FolderPlus,
-    HardDrive,
-    LoaderCircle,
-    Lock,
-    Plus,
-    RefreshCw,
-    RotateCcw,
-    Save,
-    Trash2,
-    Unlock,
-    X,
-  } from '@lucide/svelte';
+  import FolderPlus from '@lucide/svelte/icons/folder-plus';
+  import HardDrive from '@lucide/svelte/icons/hard-drive';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import Lock from '@lucide/svelte/icons/lock';
+  import Plus from '@lucide/svelte/icons/plus';
+  import RefreshCw from '@lucide/svelte/icons/refresh-cw';
+  import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
+  import Save from '@lucide/svelte/icons/save';
+  import Trash2 from '@lucide/svelte/icons/trash-2';
+  import Unlock from '@lucide/svelte/icons/unlock';
+  import X from '@lucide/svelte/icons/x';
   import EmptyState from '$lib/components/EmptyState.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';

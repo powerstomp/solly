@@ -2,7 +2,9 @@
   import type { Snippet } from 'svelte';
   import { cubicOut } from 'svelte/easing';
   import { slide } from 'svelte/transition';
-  import { ChevronDown, ChevronRight, Folder } from '@lucide/svelte';
+  import ChevronDown from '@lucide/svelte/icons/chevron-down';
+  import ChevronRight from '@lucide/svelte/icons/chevron-right';
+  import Folder from '@lucide/svelte/icons/folder';
   import { folderParts } from '$lib/utils/format';
 
   interface Props {

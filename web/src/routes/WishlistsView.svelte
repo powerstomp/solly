@@ -1,7 +1,10 @@
 <script lang="ts">
   import { useInterval } from 'runed';
   import { SvelteSet } from 'svelte/reactivity';
-  import { LoaderCircle, Play, Plus, Trash2 } from '@lucide/svelte';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import Play from '@lucide/svelte/icons/play';
+  import Plus from '@lucide/svelte/icons/plus';
+  import Trash2 from '@lucide/svelte/icons/trash-2';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
   import { unwrap } from '$lib/api/client';

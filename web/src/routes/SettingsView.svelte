@@ -1,6 +1,9 @@
 <script lang="ts">
   import { resource, TextareaAutosize, watch } from 'runed';
-  import { HardDrive, LoaderCircle, RotateCcw, Save } from '@lucide/svelte';
+  import HardDrive from '@lucide/svelte/icons/hard-drive';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
+  import Save from '@lucide/svelte/icons/save';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
   import RankingEditor from '$lib/components/RankingEditor.svelte';

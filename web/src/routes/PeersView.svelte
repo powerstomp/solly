@@ -1,7 +1,12 @@
 <script lang="ts">
   import { resource, watch } from 'runed';
   import { SvelteSet } from 'svelte/reactivity';
-  import { FolderOpen, Info, LoaderCircle, MessageSquare, Trash2, UserPlus } from '@lucide/svelte';
+  import FolderOpen from '@lucide/svelte/icons/folder-open';
+  import Info from '@lucide/svelte/icons/info';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import MessageSquare from '@lucide/svelte/icons/message-square';
+  import Trash2 from '@lucide/svelte/icons/trash-2';
+  import UserPlus from '@lucide/svelte/icons/user-plus';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
   import StatusBadge from '$lib/components/StatusBadge.svelte';

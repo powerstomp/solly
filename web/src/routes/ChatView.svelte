@@ -3,19 +3,17 @@
   import { cubicOut } from 'svelte/easing';
   import { slide } from 'svelte/transition';
   import { resource, ScrollState, TextareaAutosize, watch } from 'runed';
-  import {
-    ArrowDown,
-    Bell,
-    BellOff,
-    ChevronLeft,
-    FolderOpen,
-    LoaderCircle,
-    LogOut,
-    MessageSquare,
-    Plus,
-    Search,
-    Send,
-  } from '@lucide/svelte';
+  import ArrowDown from '@lucide/svelte/icons/arrow-down';
+  import Bell from '@lucide/svelte/icons/bell';
+  import BellOff from '@lucide/svelte/icons/bell-off';
+  import ChevronLeft from '@lucide/svelte/icons/chevron-left';
+  import FolderOpen from '@lucide/svelte/icons/folder-open';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import LogOut from '@lucide/svelte/icons/log-out';
+  import MessageSquare from '@lucide/svelte/icons/message-square';
+  import Plus from '@lucide/svelte/icons/plus';
+  import Search from '@lucide/svelte/icons/search';
+  import Send from '@lucide/svelte/icons/send';
   import EmptyState from '$lib/components/EmptyState.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import { unwrap } from '$lib/api/client';

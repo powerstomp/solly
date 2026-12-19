@@ -1,6 +1,11 @@
 <script lang="ts">
   import { TextareaAutosize, watch } from 'runed';
-  import { FolderOpen, LoaderCircle, MessageSquare, RefreshCw, User, X } from '@lucide/svelte';
+  import FolderOpen from '@lucide/svelte/icons/folder-open';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import MessageSquare from '@lucide/svelte/icons/message-square';
+  import RefreshCw from '@lucide/svelte/icons/refresh-cw';
+  import User from '@lucide/svelte/icons/user';
+  import X from '@lucide/svelte/icons/x';
   import ModalDialog from '$lib/components/ModalDialog.svelte';
   import StatusBadge from '$lib/components/StatusBadge.svelte';
   import { userInfoModal } from '$lib/stores/userInfo.svelte';

@@ -1,7 +1,9 @@
 <script lang="ts">
   import { cubicOut } from 'svelte/easing';
   import { slide } from 'svelte/transition';
-  import { Heart, LoaderCircle, X } from '@lucide/svelte';
+  import Heart from '@lucide/svelte/icons/heart';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import X from '@lucide/svelte/icons/x';
   import type { SearchHistoryDto, SearchSessionDto } from '$lib/api/generated/types.gen';
   import { isWishlistSession } from '$lib/stores/searchState.svelte';
 

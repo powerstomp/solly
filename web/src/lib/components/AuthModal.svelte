@@ -1,6 +1,7 @@
 <script lang="ts">
   import { watch } from 'runed';
-  import { KeyRound, LoaderCircle } from '@lucide/svelte';
+  import KeyRound from '@lucide/svelte/icons/key-round';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import ModalDialog from '$lib/components/ModalDialog.svelte';
   import { auth } from '$lib/stores/auth.svelte';
   import { sse } from '$lib/stores/sse.svelte';

@@ -3,21 +3,19 @@
   import { fade, fly } from 'svelte/transition';
   import { Debounced, PersistedState, PressedKeys, resource, watch } from 'runed';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-  import {
-    AlertCircle,
-    ArrowUp,
-    ChevronRight,
-    FolderDown,
-    FolderOpen,
-    FolderTree,
-    Info,
-    LoaderCircle,
-    MessageSquare,
-    RefreshCw,
-    RotateCcw,
-    Search,
-    X,
-  } from '@lucide/svelte';
+  import AlertCircle from '@lucide/svelte/icons/alert-circle';
+  import ArrowUp from '@lucide/svelte/icons/arrow-up';
+  import ChevronRight from '@lucide/svelte/icons/chevron-right';
+  import FolderDown from '@lucide/svelte/icons/folder-down';
+  import FolderOpen from '@lucide/svelte/icons/folder-open';
+  import FolderTree from '@lucide/svelte/icons/folder-tree';
+  import Info from '@lucide/svelte/icons/info';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import MessageSquare from '@lucide/svelte/icons/message-square';
+  import RefreshCw from '@lucide/svelte/icons/refresh-cw';
+  import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
+  import Search from '@lucide/svelte/icons/search';
+  import X from '@lucide/svelte/icons/x';
   import BrowseFilesPane from '$lib/components/browse/BrowseFilesPane.svelte';
   import BrowseTreePane from '$lib/components/browse/BrowseTreePane.svelte';
   import EmptyState from '$lib/components/EmptyState.svelte';

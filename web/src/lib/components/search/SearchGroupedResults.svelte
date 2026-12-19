@@ -1,13 +1,11 @@
 <script lang="ts">
   import { ScrollState } from 'runed';
-  import {
-    Download,
-    FolderDown,
-    FolderSearch,
-    LoaderCircle,
-    RotateCcw,
-    Search as SearchIcon,
-  } from '@lucide/svelte';
+  import Download from '@lucide/svelte/icons/download';
+  import FolderDown from '@lucide/svelte/icons/folder-down';
+  import FolderSearch from '@lucide/svelte/icons/folder-search';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
+  import SearchIcon from '@lucide/svelte/icons/search';
   import EmptyState from '$lib/components/EmptyState.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import FolderGroupBlock from '$lib/components/FolderGroupBlock.svelte';

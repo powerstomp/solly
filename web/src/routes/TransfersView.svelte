@@ -1,7 +1,13 @@
 <script lang="ts">
   import { Debounced, watch } from 'runed';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-  import { ArrowDown, ArrowUp, LoaderCircle, Pause, Play, RotateCcw, Trash2 } from '@lucide/svelte';
+  import ArrowDown from '@lucide/svelte/icons/arrow-down';
+  import ArrowUp from '@lucide/svelte/icons/arrow-up';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import Pause from '@lucide/svelte/icons/pause';
+  import Play from '@lucide/svelte/icons/play';
+  import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
+  import Trash2 from '@lucide/svelte/icons/trash-2';
   import ClearableInput from '$lib/components/ClearableInput.svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';

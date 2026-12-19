@@ -2,7 +2,12 @@
   import { untrack } from 'svelte';
   import { resource, watch } from 'runed';
   import { SvelteSet } from 'svelte/reactivity';
-  import { FolderDown, FolderOpen, FolderPlus, LoaderCircle, RefreshCw, X } from '@lucide/svelte';
+  import FolderDown from '@lucide/svelte/icons/folder-down';
+  import FolderOpen from '@lucide/svelte/icons/folder-open';
+  import FolderPlus from '@lucide/svelte/icons/folder-plus';
+  import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import RefreshCw from '@lucide/svelte/icons/refresh-cw';
+  import X from '@lucide/svelte/icons/x';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import ModalDialog from '$lib/components/ModalDialog.svelte';
   import { unwrap } from '$lib/api/client';

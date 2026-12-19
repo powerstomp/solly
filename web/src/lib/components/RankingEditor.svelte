@@ -1,7 +1,11 @@
 <script lang="ts">
   import { flip } from 'svelte/animate';
   import { StateHistory } from 'runed';
-  import { GripVertical, Redo2, RotateCcw, Sparkles, Undo2 } from '@lucide/svelte';
+  import GripVertical from '@lucide/svelte/icons/grip-vertical';
+  import Redo2 from '@lucide/svelte/icons/redo-2';
+  import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
+  import Sparkles from '@lucide/svelte/icons/sparkles';
+  import Undo2 from '@lucide/svelte/icons/undo-2';
   import {
     createDefaultRankConfig,
     moveRankRule,
