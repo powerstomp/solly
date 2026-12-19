@@ -1180,7 +1180,7 @@ func TestWishlistPromoteDemoteAndNestedRecursiveDownload(t *testing.T) {
 		},
 	})
 
-	// Promote manual search session to wishlist while preserving hits and token.
+	// Promote manual search session to wishlist while keeping stable session ID, hits, and token.
 	wDTO, err := svc.UpsertWishlist(ctx, api.CreateWishlistRequest{
 		Query:        "boards of canada",
 		FromSearchID: started.ID,
@@ -1188,24 +1188,20 @@ func TestWishlistPromoteDemoteAndNestedRecursiveDownload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertWishlist promote: %v", err)
 	}
-	wantSessID := wishlistSessionPrefix + wDTO.ID
-	if wDTO.SessionID != wantSessID || wDTO.HitCount != 2 {
-		t.Fatalf("expected promoted wishlist session %s with 2 hits, got %+v", wantSessID, wDTO)
+	if wDTO.SessionID != started.ID || wDTO.HitCount != 2 {
+		t.Fatalf("expected promoted wishlist session %s with 2 hits, got %+v", started.ID, wDTO)
 	}
-	if _, ok := d.searchMgr.Get(started.ID); ok {
-		t.Fatalf("expected old search ID %s to be replaced by %s", started.ID, wantSessID)
+	if promoted, ok := d.searchMgr.Get(started.ID); !ok || promoted.Summary().WishlistID != wDTO.ID {
+		t.Fatalf("expected stable search ID %s with wishlist_id=%s", started.ID, wDTO.ID)
 	}
 
-	// Demote wishlist back to a manual search session cleanly.
+	// Demote wishlist back to a manual search session in place.
 	demoted, err := svc.DeleteWishlist(ctx, wDTO.ID, true)
 	if err != nil {
 		t.Fatalf("DeleteWishlist demote: %v", err)
 	}
-	if demoted == nil || !strings.HasPrefix(demoted.ID, "search-") || demoted.HitCount != 2 || demoted.Mode != "global" {
+	if demoted == nil || demoted.ID != started.ID || demoted.HitCount != 2 || demoted.Mode != "global" || demoted.WishlistID != "" {
 		t.Fatalf("unexpected demoted session: %+v", demoted)
-	}
-	if _, ok := d.searchMgr.Get(wantSessID); ok {
-		t.Fatalf("expected wishlist session %s removed after demotion", wantSessID)
 	}
 
 	// Recursive browse download preserves nested relative subfolder hierarchy.

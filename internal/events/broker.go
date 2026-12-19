@@ -50,6 +50,8 @@ type Event struct {
 // SearchUpdatedPayload summarizes an outbound search update.
 type SearchUpdatedPayload struct {
 	SearchID         string `json:"search_id"`
+	WishlistID       string `json:"wishlist_id,omitempty"`
+	Mode             string `json:"mode,omitempty" enum:"global,room,buddy,user,wishlist"`
 	Token            uint32 `json:"token"`
 	Query            string `json:"query"`
 	HitCount         int    `json:"hit_count"`
@@ -107,7 +109,7 @@ type PrivateMessagePayload struct {
 
 // ConnStatusPayload reports daemon connection state changes.
 type ConnStatusPayload struct {
-	State      string `json:"state"`
+	State      string `json:"state" enum:"disconnected,connecting,handshaking,online,reconnecting,auth_failed,shutting_down,unknown"`
 	Username   string `json:"username,omitempty"`
 	ServerAddr string `json:"server_addr,omitempty"`
 	ListenPort uint16 `json:"listen_port,omitempty"`

@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -47,12 +46,14 @@ type EventPublisher interface {
 
 // UpdatedEvent is emitted on events.TypeSearchUpdated when a session has new hits or goes idle.
 type UpdatedEvent struct {
-	SessionID string `json:"session_id"`
-	Token     uint32 `json:"token"`
-	Revision  uint64 `json:"revision"`
-	HitCount  int    `json:"hit_count"`
-	PeerCount int    `json:"peer_count"`
-	Idle      bool   `json:"idle"`
+	SessionID  string `json:"session_id"`
+	WishlistID string `json:"wishlist_id,omitempty"`
+	Mode       Mode   `json:"mode,omitempty"`
+	Token      uint32 `json:"token"`
+	Revision   uint64 `json:"revision"`
+	HitCount   int    `json:"hit_count"`
+	PeerCount  int    `json:"peer_count"`
+	Idle       bool   `json:"idle"`
 }
 
 // Peer summarizes a peer responding to an outbound search.
@@ -122,16 +123,17 @@ type PeerResponse struct {
 
 // SessionSummary provides a lock-free snapshot of a Session's metadata.
 type SessionSummary struct {
-	ID        string    `json:"id"`
-	Token     uint32    `json:"token"`
-	Query     string    `json:"query"`
-	Mode      Mode      `json:"mode"`
-	Idle      bool      `json:"idle"`
-	Revision  uint64    `json:"revision"`
-	HitCount  int       `json:"hit_count"`
-	PeerCount int       `json:"peer_count"`
-	CreatedAt time.Time `json:"created_at"`
-	LastHitAt time.Time `json:"last_hit_at"`
+	ID         string    `json:"id"`
+	Token      uint32    `json:"token"`
+	Query      string    `json:"query"`
+	Mode       Mode      `json:"mode"`
+	WishlistID string    `json:"wishlist_id,omitempty"`
+	Idle       bool      `json:"idle"`
+	Revision   uint64    `json:"revision"`
+	HitCount   int       `json:"hit_count"`
+	PeerCount  int       `json:"peer_count"`
+	CreatedAt  time.Time `json:"created_at"`
+	LastHitAt  time.Time `json:"last_hit_at"`
 }
 
 // Session holds in-memory normalized peers and hits for an active search.
@@ -141,6 +143,7 @@ type Session struct {
 	Token      uint32
 	Query      string
 	Mode       Mode
+	WishlistID string
 	Idle       bool
 	Revision   uint64
 	Dirty      bool
@@ -226,54 +229,22 @@ func (s *Session) PreferredMatchCount(spec string, cutoff int, isBuddy func(stri
 	return count
 }
 
-// cloneWith returns a deep copy of s assigned to newID and newMode.
-func (s *Session) cloneWith(newID string, newMode Mode) *Session {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	peerByUser := maps.Clone(s.PeerByUser)
-	if peerByUser == nil {
-		peerByUser = make(map[string]uint32)
-	}
-	return &Session{
-		ID:         newID,
-		Token:      s.Token,
-		Query:      s.Query,
-		Mode:       newMode,
-		Idle:       s.Idle,
-		Revision:   s.Revision,
-		Dirty:      s.Dirty,
-		CreatedAt:  s.CreatedAt,
-		LastHitAt:  s.LastHitAt,
-		Peers:      slices.Clone(s.Peers),
-		PeerByUser: peerByUser,
-		Folders:    slices.Clone(s.Folders),
-		folderHash: maps.Clone(s.folderHash),
-		dirArena:   slices.Clone(s.dirArena),
-		nameArena:  slices.Clone(s.nameArena),
-		exts:       slices.Clone(s.exts),
-		extByName:  maps.Clone(s.extByName),
-		Hits:       slices.Clone(s.Hits),
-		hitHash:    maps.Clone(s.hitHash),
-		hitNext:    slices.Clone(s.hitNext),
-	}
-}
-
 // Summary returns a point-in-time snapshot of the session's metadata.
 func (s *Session) Summary() SessionSummary {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return SessionSummary{
-		ID:        s.ID,
-		Token:     s.Token,
-		Query:     s.Query,
-		Mode:      s.Mode,
-		Idle:      s.Idle,
-		Revision:  s.Revision,
-		HitCount:  len(s.Hits),
-		PeerCount: len(s.Peers),
-		CreatedAt: s.CreatedAt,
-		LastHitAt: s.LastHitAt,
+		ID:         s.ID,
+		Token:      s.Token,
+		Query:      s.Query,
+		Mode:       s.Mode,
+		WishlistID: s.WishlistID,
+		Idle:       s.Idle,
+		Revision:   s.Revision,
+		HitCount:   len(s.Hits),
+		PeerCount:  len(s.Peers),
+		CreatedAt:  s.CreatedAt,
+		LastHitAt:  s.LastHitAt,
 	}
 }
 
@@ -468,12 +439,14 @@ func (s *Session) checkAndClearDirty(now time.Time, idleTimeout time.Duration) (
 	}
 	s.Dirty = false
 	return UpdatedEvent{
-		SessionID: s.ID,
-		Token:     s.Token,
-		Revision:  s.Revision,
-		HitCount:  len(s.Hits),
-		PeerCount: len(s.Peers),
-		Idle:      s.Idle,
+		SessionID:  s.ID,
+		WishlistID: s.WishlistID,
+		Mode:       s.Mode,
+		Token:      s.Token,
+		Revision:   s.Revision,
+		HitCount:   len(s.Hits),
+		PeerCount:  len(s.Peers),
+		Idle:       s.Idle,
 	}, true
 }
 
@@ -718,7 +691,7 @@ func (m *Manager) StartSession(query string, mode Mode) (*Session, error) {
 	return sess, nil
 }
 
-// EnsureWishlistSession returns an existing wishlist session matching id and query,
+// EnsureWishlistSession returns an existing wishlist session matching id/wishlistID and query,
 // or creates a new ModeWishlist session (replacing any stale session with a different query).
 // When an old session is replaced, prevToken is its former Soulseek search token.
 func (m *Manager) EnsureWishlistSession(id, query string) (sess *Session, prevToken uint32, err error) {
@@ -729,17 +702,42 @@ func (m *Manager) EnsureWishlistSession(id, query string) (sess *Session, prevTo
 	if id == "" {
 		return nil, 0, errors.New("session id is required")
 	}
+	wID := strings.TrimPrefix(id, "wishlist-")
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if existing, ok := m.byID[id]; ok {
-		if existing.Query == trimmed && existing.Mode == ModeWishlist {
+	existing, ok := m.byID[id]
+	if ok && !strings.HasPrefix(id, "wishlist-") {
+		existing.mu.RLock()
+		if existing.WishlistID != "" {
+			wID = existing.WishlistID
+		}
+		existing.mu.RUnlock()
+	}
+	if !ok && wID != "" {
+		for _, cand := range m.byID {
+			cand.mu.RLock()
+			match := cand.WishlistID == wID
+			cand.mu.RUnlock()
+			if match {
+				existing = cand
+				ok = true
+				break
+			}
+		}
+	}
+	if ok {
+		existing.mu.RLock()
+		eq := existing.Query == trimmed && existing.Mode == ModeWishlist && existing.WishlistID == wID
+		existing.mu.RUnlock()
+		if eq {
 			return existing, 0, nil
 		}
 		prevToken = existing.Token
-		delete(m.byID, id)
+		delete(m.byID, existing.ID)
 		delete(m.byToken, existing.Token)
+		id = existing.ID
 	}
 
 	token := m.allocTokenLocked()
@@ -748,6 +746,7 @@ func (m *Manager) EnsureWishlistSession(id, query string) (sess *Session, prevTo
 		Token:      token,
 		Query:      trimmed,
 		Mode:       ModeWishlist,
+		WishlistID: wID,
 		CreatedAt:  time.Now().UTC(),
 		PeerByUser: make(map[string]uint32),
 	}
@@ -756,45 +755,12 @@ func (m *Manager) EnsureWishlistSession(id, query string) (sess *Session, prevTo
 	return sess, prevToken, nil
 }
 
-// RegisterSession adds an externally constructed session (such as a restored wishlist) to the manager.
-func (m *Manager) RegisterSession(id string, token uint32, query string, mode Mode) (*Session, error) {
+// PromoteToWishlist promotes a manual search session (fromID) into a ModeWishlist session
+// bound to wishlistID in place, keeping its stable ID, hits, and Soulseek search token.
+// If another session already owns wishlistID, fromID is merged into it and retiredToken is non-zero.
+func (m *Manager) PromoteToWishlist(fromID, wishlistID, query string) (sess *Session, retiredToken uint32, ok bool) {
 	trimmed := strings.TrimSpace(query)
-	if trimmed == "" {
-		return nil, ErrEmptyQuery
-	}
-	if id == "" || token == 0 {
-		return nil, errors.New("session id and non-zero token are required")
-	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if _, ok := m.byID[id]; ok {
-		return nil, ErrSessionExists
-	}
-	if _, ok := m.byToken[token]; ok {
-		return nil, ErrSessionExists
-	}
-
-	sess := &Session{
-		ID:         id,
-		Token:      token,
-		Query:      trimmed,
-		Mode:       mode,
-		CreatedAt:  time.Now().UTC(),
-		PeerByUser: make(map[string]uint32),
-	}
-	m.byID[id] = sess
-	m.byToken[token] = sess
-	return sess, nil
-}
-
-// PromoteToWishlist promotes a manual search session (fromID) into a ModeWishlist session (toID),
-// merging into any pre-existing session with toID if one is already active.
-// If fromID's token was retired due to merging into an existing target, retiredToken is non-zero.
-func (m *Manager) PromoteToWishlist(fromID, toID, query string) (sess *Session, retiredToken uint32, ok bool) {
-	trimmed := strings.TrimSpace(query)
-	if fromID == "" || toID == "" || trimmed == "" {
+	if fromID == "" || wishlistID == "" || trimmed == "" {
 		return nil, 0, false
 	}
 
@@ -804,12 +770,22 @@ func (m *Manager) PromoteToWishlist(fromID, toID, query string) (sess *Session, 
 		m.mu.Unlock()
 		return nil, 0, false
 	}
-	if fromID == toID {
-		m.mu.Unlock()
-		return src, 0, true
+
+	var existing *Session
+	for _, cand := range m.byID {
+		if cand.ID == fromID {
+			continue
+		}
+		cand.mu.RLock()
+		match := cand.WishlistID == wishlistID
+		cand.mu.RUnlock()
+		if match {
+			existing = cand
+			break
+		}
 	}
 
-	if existing, hasExisting := m.byID[toID]; hasExisting {
+	if existing != nil {
 		resps, _, _ := src.ExportResponses(0)
 		retiredToken = src.Token
 		delete(m.byID, fromID)
@@ -821,34 +797,69 @@ func (m *Manager) PromoteToWishlist(fromID, toID, query string) (sess *Session, 
 		return existing, retiredToken, true
 	}
 
-	dst := src.cloneWith(toID, ModeWishlist)
-	delete(m.byID, fromID)
-	m.byID[toID] = dst
-	m.byToken[dst.Token] = dst
+	src.mu.Lock()
+	src.Mode = ModeWishlist
+	src.WishlistID = wishlistID
+	src.Dirty = true
+	src.Revision++
+	src.mu.Unlock()
 	m.mu.Unlock()
-	return dst, 0, true
+	return src, 0, true
 }
 
-// DemoteWishlistSession converts an active wishlist session into a manual ModeGlobal session,
-// keeping all hits and the Soulseek search token intact.
-func (m *Manager) DemoteWishlistSession(wishlistSessID string) (*Session, bool) {
-	if wishlistSessID == "" {
+// DemoteWishlistSession converts an active wishlist session back into a ModeGlobal session
+// in place, keeping its stable ID, hits, and Soulseek search token intact.
+func (m *Manager) DemoteWishlistSession(wishlistID string) (*Session, bool) {
+	if wishlistID == "" {
 		return nil, false
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	src, ok := m.byID[wishlistSessID]
-	if !ok {
+	var target *Session
+	for _, cand := range m.byID {
+		cand.mu.RLock()
+		match := cand.WishlistID == wishlistID
+		cand.mu.RUnlock()
+		if match {
+			target = cand
+			break
+		}
+	}
+	if target == nil {
+		if s, ok := m.byID[wishlistID]; ok {
+			target = s
+		}
+	}
+	if target == nil {
 		return nil, false
 	}
-	manualID := m.allocManualIDLocked()
-	dst := src.cloneWith(manualID, ModeGlobal)
-	delete(m.byID, wishlistSessID)
-	m.byID[manualID] = dst
-	m.byToken[dst.Token] = dst
-	return dst, true
+	target.mu.Lock()
+	target.Mode = ModeGlobal
+	target.WishlistID = ""
+	target.Dirty = true
+	target.Revision++
+	target.mu.Unlock()
+	return target, true
+}
+
+// GetByWishlistID retrieves an active session associated with wishlistID.
+func (m *Manager) GetByWishlistID(wishlistID string) (*Session, bool) {
+	if wishlistID == "" {
+		return nil, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, s := range m.byID {
+		s.mu.RLock()
+		match := s.WishlistID == wishlistID
+		s.mu.RUnlock()
+		if match {
+			return s, true
+		}
+	}
+	return nil, false
 }
 
 // Get retrieves an active session by ID.
@@ -900,18 +911,6 @@ func (m *Manager) List() []SessionSummary {
 		return cmp.Compare(a.ID, b.ID)
 	})
 	return out
-}
-
-// ActiveTokens returns all active search tokens.
-func (m *Manager) ActiveTokens() []uint32 {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	tokens := make([]uint32, 0, len(m.byToken))
-	for tok := range m.byToken {
-		tokens = append(tokens, tok)
-	}
-	slices.Sort(tokens)
-	return tokens
 }
 
 // AddResponse routes a peer's FileSearchResponse to the matching session by token.

@@ -23,7 +23,7 @@ var (
 
 // StatusSnapshot summarizes daemon runtime and Soulseek network state.
 type StatusSnapshot struct {
-	State           string `json:"state"`
+	State           string `json:"state" enum:"disconnected,connecting,handshaking,online,reconnecting,auth_failed,shutting_down,unknown"`
 	Online          bool   `json:"online"`
 	Username        string `json:"username,omitempty"`
 	ServerAddr      string `json:"server_addr,omitempty"`
@@ -69,7 +69,7 @@ type ConfigView struct {
 	DownloadPathTemplate    string            `json:"download_path_template"`
 	SearchRankSpec          string            `json:"search_rank_spec"`
 	SearchRankCutoff        int               `json:"search_rank_cutoff"`
-	AutoBuddyOnDownload     string            `json:"auto_buddy_on_download"`
+	AutoBuddyOnDownload     string            `json:"auto_buddy_on_download" enum:"off,enqueue,complete"`
 	AutoBuddyNote           string            `json:"auto_buddy_note,omitempty"`
 	RescanOnStartup         bool              `json:"rescan_on_startup"`
 	AutoConnect             bool              `json:"auto_connect"`
@@ -334,6 +334,7 @@ type SharesSummary struct {
 	Scanning           bool              `json:"scanning"`
 	LastScanAt         *time.Time        `json:"last_scan_at,omitempty"`
 	LastScanDurationMs int64             `json:"last_scan_duration_ms,omitempty"`
+	Error              string            `json:"error,omitempty"`
 }
 
 // RuntimeDiagnosticsDTO exposes daemon network, search, cache, and Go runtime metrics.
@@ -351,6 +352,7 @@ type RuntimeDiagnosticsDTO struct {
 	InboundRepliesTotal uint64     `json:"inbound_replies_total"`
 	InboundDroppedTotal uint64     `json:"inbound_dropped_total"`
 	InboundSkippedTotal uint64     `json:"inbound_skipped_total"`
+	EventsDroppedTotal  uint64     `json:"events_dropped_total"`
 	SearchEvalQueue     int        `json:"search_eval_queue"`
 	SearchSendQueue     int        `json:"search_send_queue"`
 	SearchSessions      int        `json:"search_sessions"`
@@ -368,7 +370,8 @@ type SearchSessionDTO struct {
 	ID               string    `json:"id"`
 	Token            uint32    `json:"token"`
 	Query            string    `json:"query"`
-	Mode             string    `json:"mode"`
+	Mode             string    `json:"mode" enum:"global,room,buddy,user,wishlist"`
+	WishlistID       string    `json:"wishlist_id,omitempty"`
 	Idle             bool      `json:"idle"`
 	Revision         uint64    `json:"revision"`
 	HitCount         int       `json:"hit_count"`
@@ -381,7 +384,7 @@ type SearchSessionDTO struct {
 // StartSearchRequest starts a new outbound search.
 type StartSearchRequest struct {
 	Query    string `json:"query" minLength:"1"`
-	Mode     string `json:"mode,omitempty" enum:"global,room,buddy,user,wishlist"`
+	Mode     string `json:"mode,omitempty" enum:"global,room,buddy,user"`
 	Room     string `json:"room,omitempty"`
 	Username string `json:"username,omitempty"`
 }
@@ -600,7 +603,7 @@ type DownloadFolderRequest struct {
 // ChatMessageDTO represents a room or private chat message.
 type ChatMessageDTO struct {
 	ID         int64     `json:"id"`
-	Kind       string    `json:"kind"`
+	Kind       string    `json:"kind" enum:"room,pm"`
 	Channel    string    `json:"channel"`
 	Sender     string    `json:"sender"`
 	Body       string    `json:"body"`
@@ -629,7 +632,7 @@ type PeerDTO struct {
 	IsIgnored   bool      `json:"is_ignored"`
 	Note        string    `json:"note"`
 	Online      bool      `json:"online"`
-	Status      string    `json:"status,omitempty"`
+	Status      string    `json:"status" enum:"online,away,offline,unknown"`
 	UploadSpeed uint32    `json:"upload_speed,omitempty"`
 	FilesCount  uint32    `json:"files_count,omitempty"`
 	DirsCount   uint32    `json:"dirs_count,omitempty"`
@@ -658,6 +661,13 @@ type ConfigService interface {
 	Get(ctx context.Context) (config.Config, error)
 	Update(ctx context.Context, req ConfigUpdateRequest) (config.Config, error)
 	Patch(ctx context.Context, req ConfigPatchRequest) (config.Config, error)
+}
+
+// ProfilePictureService manages the daemon's own uploaded profile picture.
+type ProfilePictureService interface {
+	GetPicture(ctx context.Context) ([]byte, string, error)
+	SetPicture(ctx context.Context, raw []byte) (config.Config, error)
+	DeletePicture(ctx context.Context) (config.Config, error)
 }
 
 // ShareService inspects and rescans local shared folders.

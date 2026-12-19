@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -508,13 +507,22 @@ func (a searchEventAdapter) Publish(typ events.Type, payload any) {
 		if ev, ok := payload.(search.UpdatedEvent); ok {
 			var query string
 			var prefMatches int
+			wID := ev.WishlistID
+			mode := searchModeName(ev.Mode)
 			if sess, found := a.d.searchMgr.Get(ev.SessionID); found {
-				query = sess.Summary().Query
+				sum := sess.Summary()
+				query = sum.Query
+				if wID == "" {
+					wID = sum.WishlistID
+				}
+				mode = searchModeName(sum.Mode)
 				cfg := a.d.snapshotConfig()
 				prefMatches = sess.PreferredMatchCount(cfg.SearchRankSpec, cfg.SearchRankCutoff, a.d.policy.IsBuddy)
 			}
 			a.d.broker.Publish(typ, events.SearchUpdatedPayload{
 				SearchID:         ev.SessionID,
+				WishlistID:       wID,
+				Mode:             mode,
 				Token:            ev.Token,
 				Query:            query,
 				HitCount:         ev.HitCount,
@@ -523,7 +531,7 @@ func (a searchEventAdapter) Publish(typ events.Type, payload any) {
 				Revision:         ev.Revision,
 				Idle:             ev.Idle,
 			})
-			if ev.Idle && ev.HitCount > 0 && strings.HasPrefix(ev.SessionID, wishlistSessionPrefix) {
+			if ev.Idle && ev.HitCount > 0 && wID != "" {
 				a.d.wishlist.SchedulePersist(ev.SessionID)
 			}
 			return

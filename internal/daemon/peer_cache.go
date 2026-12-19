@@ -121,6 +121,35 @@ func (p *peerCache) IsOnline(username string) bool {
 	return st.Status != slsk.StatusOffline
 }
 
+// ClearStatuses clears cached peer online/away/offline status (e.g. on server disconnect).
+func (p *peerCache) ClearStatuses() {
+	p.mu.Lock()
+	for u, st := range p.userStats {
+		if st.HasStatus {
+			st.HasStatus = false
+			st.Status = slsk.StatusOffline
+			p.userStats[u] = st
+		}
+	}
+	p.mu.Unlock()
+}
+
+// MarkNotFound clears cached status for a user reported as non-existent by the server.
+func (p *peerCache) MarkNotFound(username string) {
+	p.mu.Lock()
+	delete(p.userStats, username)
+	delete(p.userInfo, username)
+	p.mu.Unlock()
+}
+
+// Remove deletes cached stats and user info for a peer.
+func (p *peerCache) Remove(username string) {
+	p.mu.Lock()
+	delete(p.userStats, username)
+	delete(p.userInfo, username)
+	p.mu.Unlock()
+}
+
 func (p *peerCache) UploadSpeed(username string) uint32 {
 	if username == "" {
 		return 0

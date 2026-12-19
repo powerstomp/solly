@@ -4,10 +4,8 @@ import (
 	"cmp"
 	"math"
 	"math/rand/v2"
-	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -104,102 +102,6 @@ type EvalOptions struct {
 	MaxResults        int
 	MinSearchChars    int
 	ExcludedPhrases   []string
-	// Deprecated: Excluded phrases are evaluated at query time via ExcludedPhrases.
-	ExcludedIndex *ExcludedIndex
-}
-
-// ExcludedIndex caches a precomputed Roaring mask of excluded files bound to a ShareCatalog.
-//
-// Deprecated: Excluded phrases are evaluated at query time in collectBitmapEntries; retained as reference.
-type ExcludedIndex struct {
-	cat     *shares.ShareCatalog
-	phrases []string
-	mask    *roaring.Bitmap
-}
-
-// NewExcludedIndex precomputes a Roaring bitmap of all FileIDs in cat whose VirtPath
-// contains any phrase in phrases (case-insensitive).
-//
-// Deprecated: Excluded phrases are evaluated at query time in collectBitmapEntries; retained as reference.
-func NewExcludedIndex(cat *shares.ShareCatalog, phrases []string) *ExcludedIndex {
-	excludedLower := normalizeExcludedPhrases(phrases)
-	if len(excludedLower) == 0 {
-		return nil
-	}
-	var bm *roaring.Bitmap
-	if cat != nil && cat.NumFolders() > 0 && cat.NumFiles() > 0 {
-		maxPhraseLen := 0
-		for _, p := range excludedLower {
-			if len(p) > maxPhraseLen {
-				maxPhraseLen = len(p)
-			}
-		}
-		numFolders := cat.NumFolders()
-		workers := min(max(1, runtime.GOMAXPROCS(0)), 8)
-		if cat.NumFiles() < 4096 || numFolders < workers*2 {
-			workers = 1
-		}
-
-		scanRange := func(startF, endF int) *roaring.Bitmap {
-			var local *roaring.Bitmap
-			var scratch []byte
-			for fid := startF; fid < endF; fid++ {
-				startID, endID := cat.FolderRange(uint32(fid))
-				if startID >= endID {
-					continue
-				}
-				if cat.FolderContainsAnyPhraseFold(uint32(fid), excludedLower, &scratch) {
-					if local == nil {
-						local = roaring.New()
-					}
-					local.AddRange(uint64(startID), uint64(endID))
-					continue
-				}
-				for id := startID; id < endID; id++ {
-					if cat.FileTailContainsAnyPhraseFold(id, maxPhraseLen, excludedLower, &scratch) {
-						if local == nil {
-							local = roaring.New()
-						}
-						local.Add(id)
-					}
-				}
-			}
-			return local
-		}
-
-		if workers == 1 {
-			bm = scanRange(0, numFolders)
-		} else {
-			shards := make([]*roaring.Bitmap, workers)
-			var wg sync.WaitGroup
-			for w := range workers {
-				sf := (w * numFolders) / workers
-				ef := ((w + 1) * numFolders) / workers
-				wg.Go(func() {
-					shards[w] = scanRange(sf, ef)
-				})
-			}
-			wg.Wait()
-			for _, sb := range shards {
-				if sb == nil {
-					continue
-				}
-				if bm == nil {
-					bm = sb
-				} else {
-					bm.Or(sb)
-				}
-			}
-		}
-		if bm != nil {
-			bm.RunOptimize()
-		}
-	}
-	return &ExcludedIndex{
-		cat:     cat,
-		phrases: excludedLower,
-		mask:    bm,
-	}
 }
 
 func normalizeExcludedPhrases(phrases []string) []string {
@@ -292,14 +194,6 @@ func EvaluateInbound(cat *shares.ShareCatalog, query string, opts EvalOptions) E
 		}
 	}
 
-	// Subtract precomputed server excluded phrases when bound to this catalog.
-	if opts.ExcludedIndex != nil && opts.ExcludedIndex.cat == cat && opts.ExcludedIndex.mask != nil {
-		res.AndNot(opts.ExcludedIndex.mask)
-		if res.IsEmpty() {
-			return EvalResult{}
-		}
-	}
-
 	// Apply *suffix partial terms. Filter res directly when candidate count is small to avoid
 	// scanning all Postings keys.
 	for _, suffix := range pq.Partial {
@@ -342,12 +236,7 @@ func EvaluateInbound(cat *shares.ShareCatalog, query string, opts EvalOptions) E
 	}
 
 	var excludedLower []string
-	switch {
-	case opts.ExcludedIndex != nil:
-		if opts.ExcludedIndex.cat != cat {
-			excludedLower = opts.ExcludedIndex.phrases
-		}
-	case len(opts.ExcludedPhrases) > 0:
+	if len(opts.ExcludedPhrases) > 0 {
 		excludedLower = normalizeExcludedPhrases(opts.ExcludedPhrases)
 	}
 

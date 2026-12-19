@@ -4,11 +4,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/pprof"
+	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
 	"github.com/powerstomp/solly/internal/buildinfo"
 
+	"github.com/powerstomp/solly/internal/slsk"
 	"github.com/powerstomp/solly/internal/transfers"
 )
 
@@ -136,8 +138,12 @@ func mapErr(err error) error {
 		return huma.NewError(http.StatusRequestEntityTooLarge, err.Error())
 	case errors.Is(err, ErrTimeout):
 		return huma.NewError(http.StatusGatewayTimeout, err.Error())
-	case errors.Is(err, ErrUnavailable):
+	case errors.Is(err, ErrUnavailable), errors.Is(err, slsk.ErrNotConnected), errors.Is(err, slsk.ErrShuttingDown), errors.Is(err, slsk.ErrUserOffline):
 		return huma.Error503ServiceUnavailable(err.Error())
+	case errors.Is(err, slsk.ErrPeerConnectFailed):
+		return huma.NewError(http.StatusBadGateway, err.Error())
+	case strings.Contains(err.Error(), "UNIQUE constraint failed"):
+		return huma.Error409Conflict("resource already exists")
 	default:
 		return huma.Error500InternalServerError(err.Error())
 	}

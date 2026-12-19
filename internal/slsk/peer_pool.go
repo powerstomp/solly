@@ -999,6 +999,11 @@ func (m *NetManager) reapIdlePeers() {
 			delete(m.allowedFolders, k)
 		}
 	}
+	for tok, exp := range m.allowedFolderTokens {
+		if now.After(exp) {
+			delete(m.allowedFolderTokens, tok)
+		}
+	}
 	for tok, late := range m.latePeerTokens {
 		if now.After(late.expiresAt) {
 			delete(m.latePeerTokens, tok)

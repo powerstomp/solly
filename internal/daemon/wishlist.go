@@ -182,11 +182,16 @@ func (w *wishlistRunner) ScheduleInfo() (intervalSec int, nextRunAt *time.Time) 
 
 func (w *wishlistRunner) OpenSession(ctx context.Context, entry store.WishlistEntry) (*search.Session, error) {
 	sessID := wishlistSessionPrefix + entry.ID
-	existing, had := w.searchMgr.Get(sessID)
-	if had && existing.Query == strings.TrimSpace(entry.Query) && existing.Mode == search.ModeWishlist {
-		if existing.HitCount() > 0 {
+	existing, had := w.searchMgr.GetByWishlistID(entry.ID)
+	if !had {
+		existing, had = w.searchMgr.Get(sessID)
+	}
+	if had {
+		sum := existing.Summary()
+		if sum.Query == strings.TrimSpace(entry.Query) && sum.Mode == search.ModeWishlist && sum.HitCount > 0 {
 			return existing, nil
 		}
+		sessID = sum.ID
 	}
 
 	sess, prevToken, err := w.searchMgr.EnsureWishlistSession(sessID, entry.Query)
@@ -218,19 +223,27 @@ func (w *wishlistRunner) SchedulePersist(sessID string) {
 
 func (w *wishlistRunner) PersistDirty(ctx context.Context) {
 	for _, sum := range w.searchMgr.List() {
-		if strings.HasPrefix(sum.ID, wishlistSessionPrefix) && sum.HitCount > 0 {
+		if sum.WishlistID != "" && sum.HitCount > 0 {
 			w.PersistSession(ctx, sum.ID)
 		}
 	}
 }
 
 func (w *wishlistRunner) PersistSession(ctx context.Context, sessID string) {
-	wID, ok := strings.CutPrefix(sessID, wishlistSessionPrefix)
-	if !ok || wID == "" {
+	sess, found := w.searchMgr.Get(sessID)
+	if !found {
 		return
 	}
-	sess, found := w.searchMgr.Get(sessID)
-	if !found || sess.Mode != search.ModeWishlist {
+	sum := sess.Summary()
+	wID := sum.WishlistID
+	if wID == "" {
+		var ok bool
+		wID, ok = strings.CutPrefix(sessID, wishlistSessionPrefix)
+		if !ok || wID == "" {
+			return
+		}
+	}
+	if sum.Mode != search.ModeWishlist {
 		return
 	}
 

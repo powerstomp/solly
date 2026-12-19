@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -262,6 +263,55 @@ func (s configService) apply(ctx context.Context, prev, next config.Config) (con
 	return next, nil
 }
 
+func (s configService) GetPicture(_ context.Context) ([]byte, string, error) {
+	cfg := s.d.snapshotConfig()
+	if cfg.UserInfoPicture == "" {
+		return nil, "", api.ErrNotFound
+	}
+	data, ct, err := s.d.ownProfilePictureBytes(cfg.UserInfoPicture)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, "", api.ErrNotFound
+		}
+		return nil, "", err
+	}
+	if len(data) == 0 {
+		return nil, "", api.ErrNotFound
+	}
+	return data, ct, nil
+}
+
+func (s configService) SetPicture(ctx context.Context, raw []byte) (config.Config, error) {
+	s.d.cfgMu.RLock()
+	prev := s.d.cfg.Clone()
+	s.d.cfgMu.RUnlock()
+
+	target, _, err := s.d.saveUploadedProfilePicture(prev.DataDir, raw)
+	if err != nil {
+		if errors.Is(err, ErrInvalidPicture) {
+			return config.Config{}, fmt.Errorf("%w: %w", api.ErrInvalidInput, err)
+		}
+		return config.Config{}, err
+	}
+	next := prev.Clone()
+	next.UserInfoPicture = target
+	return s.apply(ctx, prev, next)
+}
+
+func (s configService) DeletePicture(ctx context.Context) (config.Config, error) {
+	s.d.cfgMu.RLock()
+	prev := s.d.cfg.Clone()
+	s.d.cfgMu.RUnlock()
+
+	s.d.clearOwnProfilePictureCache()
+	for _, ext := range []string{".jpg", ".png"} {
+		_ = os.Remove(filepath.Join(prev.DataDir, profilePicBaseName+ext))
+	}
+	next := prev.Clone()
+	next.UserInfoPicture = ""
+	return s.apply(ctx, prev, next)
+}
+
 type shareService struct {
 	d *Daemon
 }
@@ -273,6 +323,7 @@ func (s shareService) Summary(_ context.Context) api.SharesSummary {
 	scanning := s.d.sharesScanning
 	lastScan := s.d.lastScanAt
 	lastDur := s.d.lastScanDurationMs
+	lastErr := s.d.lastScanErr
 	s.d.sharesMu.Unlock()
 
 	fileCount, totalSize := cat.Summary()
@@ -283,6 +334,7 @@ func (s shareService) Summary(_ context.Context) api.SharesSummary {
 		Scanning:           scanning,
 		LastScanAt:         lastScan,
 		LastScanDurationMs: lastDur,
+		Error:              lastErr,
 	}
 }
 
@@ -332,6 +384,7 @@ func toSearchSessionDTO(sum search.SessionSummary, prefMatches int) api.SearchSe
 		Token:            sum.Token,
 		Query:            sum.Query,
 		Mode:             searchModeName(sum.Mode),
+		WishlistID:       sum.WishlistID,
 		Idle:             sum.Idle,
 		Revision:         sum.Revision,
 		HitCount:         sum.HitCount,
@@ -410,9 +463,12 @@ func (s searchService) StopSearch(ctx context.Context, id string) error {
 	if nm := s.d.currentNet(); nm != nil {
 		nm.UnregisterSearchToken(sess.Token)
 	}
+	wID := sess.Summary().WishlistID
 	s.d.searchMgr.Remove(id)
-	if wID, isWish := strings.CutPrefix(id, wishlistSessionPrefix); isWish {
+	if wID != "" {
 		s.d.wishlist.ClearPersistedResults(ctx, wID)
+	} else if fallbackID, isWish := strings.CutPrefix(id, wishlistSessionPrefix); isWish {
+		s.d.wishlist.ClearPersistedResults(ctx, fallbackID)
 	}
 	return nil
 }
@@ -580,8 +636,12 @@ func (s searchService) wishlistDTO(r store.WishlistEntry, cfg config.Config) api
 		LastHitAt:        nil,
 		Deleted:          false,
 	}
-	sessID := wishlistSessionPrefix + r.ID
-	if sess, ok := s.d.searchMgr.Get(sessID); ok {
+	var sess *search.Session
+	var ok bool
+	if sess, ok = s.d.searchMgr.GetByWishlistID(r.ID); !ok {
+		sess, ok = s.d.searchMgr.Get(wishlistSessionPrefix + r.ID)
+	}
+	if ok {
 		sum := sess.Summary()
 		dto.SessionID = sum.ID
 		dto.HitCount = sum.HitCount
@@ -620,7 +680,13 @@ func (s searchService) UpsertWishlist(ctx context.Context, req api.CreateWishlis
 	}
 	id := strings.TrimSpace(req.ID)
 	createdAt := time.Now().UTC()
-	if id == "" {
+	if id != "" {
+		if existing, found, err := s.d.db.GetWishlist(ctx, id); err != nil {
+			return api.WishlistDTO{}, err
+		} else if found {
+			createdAt = existing.CreatedAt
+		}
+	} else {
 		if existing, found, err := s.d.db.GetWishlistByQuery(ctx, trimmedQuery); err != nil {
 			return api.WishlistDTO{}, err
 		} else if found {
@@ -646,35 +712,62 @@ func (s searchService) UpsertWishlist(ctx context.Context, req api.CreateWishlis
 		CreatedAt:  createdAt,
 	}
 	if err := s.d.db.UpsertWishlist(ctx, entry); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return api.WishlistDTO{}, fmt.Errorf("%w: wishlist query %q already exists", api.ErrConflict, trimmedQuery)
+		}
 		return api.WishlistDTO{}, err
 	}
-	sessID := wishlistSessionPrefix + entry.ID
 	promoted := false
+	var promotedSess *search.Session
 	if fromID := strings.TrimSpace(req.FromSearchID); fromID != "" {
-		if sess, retiredTok, ok := s.d.searchMgr.PromoteToWishlist(fromID, sessID, entry.Query); ok {
+		if sess, retiredTok, ok := s.d.searchMgr.PromoteToWishlist(fromID, entry.ID, entry.Query); ok {
 			promoted = true
+			promotedSess = sess
 			if retiredTok != 0 {
 				if nm := s.d.currentNet(); nm != nil {
 					nm.UnregisterSearchToken(retiredTok)
 				}
 			}
 			if sess != nil && sess.HitCount() > 0 {
-				s.d.wishlist.SchedulePersist(sessID)
+				s.d.wishlist.SchedulePersist(sess.Summary().ID)
 			}
 		}
 	}
 	if !promoted {
-		if sess, ok := s.d.searchMgr.Get(sessID); ok && (!entry.AutoSearch || sess.Query != entry.Query) {
-			if nm := s.d.currentNet(); nm != nil {
-				nm.UnregisterSearchToken(sess.Token)
-			}
-			s.d.searchMgr.Remove(sessID)
-			if sess.Query != entry.Query {
-				s.d.wishlist.ClearPersistedResults(ctx, entry.ID)
+		sess, ok := s.d.searchMgr.GetByWishlistID(entry.ID)
+		if !ok {
+			sess, ok = s.d.searchMgr.Get(wishlistSessionPrefix + entry.ID)
+		}
+		if ok {
+			sum := sess.Summary()
+			if !entry.AutoSearch || sum.Query != entry.Query {
+				if nm := s.d.currentNet(); nm != nil {
+					nm.UnregisterSearchToken(sess.Token)
+				}
+				s.d.searchMgr.Remove(sum.ID)
+				if sum.Query != entry.Query {
+					s.d.wishlist.ClearPersistedResults(ctx, entry.ID)
+				}
 			}
 		}
 	}
-	dto := s.wishlistDTO(entry, s.d.snapshotConfig())
+	cfg := s.d.snapshotConfig()
+	dto := s.wishlistDTO(entry, cfg)
+	if promotedSess != nil {
+		sum := promotedSess.Summary()
+		s.d.broker.Publish(events.TypeSearchUpdated, events.SearchUpdatedPayload{
+			SearchID:         sum.ID,
+			WishlistID:       sum.WishlistID,
+			Mode:             searchModeName(sum.Mode),
+			Token:            sum.Token,
+			Query:            sum.Query,
+			HitCount:         sum.HitCount,
+			PeerCount:        sum.PeerCount,
+			PreferredMatches: promotedSess.PreferredMatchCount(cfg.SearchRankSpec, cfg.SearchRankCutoff, s.d.policy.IsBuddy),
+			Revision:         sum.Revision,
+			Idle:             sum.Idle,
+		})
+	}
 	s.d.broker.Publish(events.TypeWishlistUpdated, dto)
 	return dto, nil
 }
@@ -690,15 +783,50 @@ func (s searchService) DeleteWishlist(ctx context.Context, id string, demoteSess
 	sessID := wishlistSessionPrefix + id
 	var demoted *api.SearchSessionDTO
 	if demoteSession {
-		if newSess, ok := s.d.searchMgr.DemoteWishlistSession(sessID); ok {
-			dto := s.sessionDTO(newSess, s.d.snapshotConfig())
+		if newSess, ok := s.d.searchMgr.DemoteWishlistSession(id); ok {
+			cfg := s.d.snapshotConfig()
+			dto := s.sessionDTO(newSess, cfg)
 			demoted = &dto
+			s.d.broker.Publish(events.TypeSearchUpdated, events.SearchUpdatedPayload{
+				SearchID:         dto.ID,
+				WishlistID:       "",
+				Mode:             dto.Mode,
+				Token:            dto.Token,
+				Query:            dto.Query,
+				HitCount:         dto.HitCount,
+				PeerCount:        dto.PeerCount,
+				PreferredMatches: dto.PreferredMatches,
+				Revision:         dto.Revision,
+				Idle:             dto.Idle,
+			})
+		} else if newSess, ok := s.d.searchMgr.DemoteWishlistSession(sessID); ok {
+			cfg := s.d.snapshotConfig()
+			dto := s.sessionDTO(newSess, cfg)
+			demoted = &dto
+			s.d.broker.Publish(events.TypeSearchUpdated, events.SearchUpdatedPayload{
+				SearchID:         dto.ID,
+				WishlistID:       "",
+				Mode:             dto.Mode,
+				Token:            dto.Token,
+				Query:            dto.Query,
+				HitCount:         dto.HitCount,
+				PeerCount:        dto.PeerCount,
+				PreferredMatches: dto.PreferredMatches,
+				Revision:         dto.Revision,
+				Idle:             dto.Idle,
+			})
 		}
-	} else if sess, ok := s.d.searchMgr.Get(sessID); ok {
-		if nm := s.d.currentNet(); nm != nil {
-			nm.UnregisterSearchToken(sess.Token)
+	} else {
+		sess, ok := s.d.searchMgr.GetByWishlistID(id)
+		if !ok {
+			sess, ok = s.d.searchMgr.Get(sessID)
 		}
-		s.d.searchMgr.Remove(sessID)
+		if ok {
+			if nm := s.d.currentNet(); nm != nil {
+				nm.UnregisterSearchToken(sess.Token)
+			}
+			s.d.searchMgr.Remove(sess.Summary().ID)
+		}
 	}
 	s.d.wishlist.ForgetPersistedRev(id)
 	s.d.broker.Publish(events.TypeWishlistUpdated, api.WishlistDTO{
@@ -1454,11 +1582,20 @@ func (s peerService) UpdatePeer(ctx context.Context, username string, req api.Pe
 	s.d.policy.UpdateFlags(username, rec.IsBuddy, rec.IsBanned, rec.IsIgnored)
 
 	if !wasBanned && rec.IsBanned {
+		rec.IsBuddy = false
+		if err := s.d.db.UpsertPeer(ctx, rec); err != nil {
+			return api.PeerDTO{}, err
+		}
+		s.d.policy.UpdateFlags(username, rec.IsBuddy, rec.IsBanned, rec.IsIgnored)
 		s.d.transferMgr.BanUser(ctx, username)
 	}
 	if !wasBuddy && rec.IsBuddy {
 		if nm := s.d.currentNet(); nm != nil && nm.State() == slsk.StateOnline {
 			_ = nm.SendServer(ctx, &slsk.WatchUser{Username: username})
+		}
+	} else if wasBuddy && !rec.IsBuddy {
+		if nm := s.d.currentNet(); nm != nil && nm.State() == slsk.StateOnline {
+			_ = nm.SendServer(ctx, &slsk.UnwatchUser{Username: username})
 		}
 	}
 
@@ -1468,6 +1605,7 @@ func (s peerService) UpdatePeer(ctx context.Context, username string, req api.Pe
 }
 
 func (s peerService) DeletePeer(ctx context.Context, username string) error {
+	rec, found, _ := s.d.db.GetPeer(ctx, username)
 	err := s.d.db.DeletePeer(ctx, username)
 	if errors.Is(err, store.ErrNotFound) {
 		return api.ErrNotFound
@@ -1476,6 +1614,12 @@ func (s peerService) DeletePeer(ctx context.Context, username string) error {
 		return err
 	}
 	s.d.policy.Remove(username)
+	s.d.peers.Remove(username)
+	if found && rec.IsBuddy {
+		if nm := s.d.currentNet(); nm != nil && nm.State() == slsk.StateOnline {
+			_ = nm.SendServer(ctx, &slsk.UnwatchUser{Username: username})
+		}
+	}
 	return nil
 }
 
@@ -1488,6 +1632,7 @@ func (s peerService) RequestUserInfo(ctx context.Context, username string) (api.
 	ch, cancelWait := s.d.peers.WaitUserInfo(username)
 	defer cancelWait()
 
+	_ = nm.SendServer(ctx, &slsk.GetUserStatus{Username: username})
 	_ = nm.SendServer(ctx, &slsk.GetUserStats{Username: username})
 	if err := nm.SendPeer(ctx, username, &slsk.UserInfoRequest{}); err != nil {
 		return api.PeerDTO{}, err
@@ -1525,8 +1670,8 @@ func (s peerService) enrichPeer(rec store.PeerRecord) api.PeerDTO {
 		IsBanned:    rec.IsBanned,
 		IsIgnored:   rec.IsIgnored,
 		Note:        rec.Note,
-		Online:      s.d.peers.IsOnline(rec.Username),
-		Status:      "",
+		Online:      false,
+		Status:      "unknown",
 		UploadSpeed: 0,
 		FilesCount:  0,
 		DirsCount:   0,
@@ -1541,13 +1686,15 @@ func (s peerService) enrichPeer(rec store.PeerRecord) api.PeerDTO {
 		dto.FilesCount = st.NumFiles
 		dto.DirsCount = st.NumFolders
 		if st.HasStatus {
-			dto.Online = st.Status != slsk.StatusOffline
 			switch st.Status {
 			case slsk.StatusOnline:
+				dto.Online = true
 				dto.Status = "online"
 			case slsk.StatusAway:
+				dto.Online = true
 				dto.Status = "away"
 			default:
+				dto.Online = false
 				dto.Status = "offline"
 			}
 		}
@@ -1597,6 +1744,7 @@ func (s diagnosticsService) Runtime(_ context.Context) api.RuntimeDiagnosticsDTO
 		InboundRepliesTotal: s.d.inboundStats.repliesTotal.Load(),
 		InboundDroppedTotal: s.d.inboundStats.droppedTotal.Load(),
 		InboundSkippedTotal: s.d.inboundStats.skippedTotal.Load(),
+		EventsDroppedTotal:  s.d.broker.DroppedCount(),
 		SearchEvalQueue:     len(s.d.searchEvalCh),
 		SearchSendQueue:     len(s.d.searchSendCh),
 		SearchSessions:      s.d.searchMgr.Count(),

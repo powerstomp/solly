@@ -31,6 +31,10 @@ type patchConfigInput struct {
 	Body ConfigPatchRequest
 }
 
+type uploadProfilePictureInput struct {
+	RawBody []byte
+}
+
 type sharesOutput struct {
 	Body SharesSummary
 }
@@ -163,6 +167,69 @@ func registerSystemRoutes(api huma.API, deps Dependencies) {
 			return nil, mapErr(ErrUnavailable)
 		}
 		cfg, err := deps.Config.Patch(ctx, in.Body)
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		return &configOutput{Body: redactConfig(cfg)}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "get-profile-picture",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/config/picture",
+		Summary:     "Get the daemon's normalized profile picture",
+		Tags:        []string{"Config"},
+	}, func(ctx context.Context, _ *struct{}) (*huma.StreamResponse, error) {
+		pps, ok := deps.Config.(ProfilePictureService)
+		if !ok {
+			return nil, mapErr(ErrUnavailable)
+		}
+		data, contentType, err := pps.GetPicture(ctx)
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		return &huma.StreamResponse{
+			Body: func(hctx huma.Context) {
+				hctx.SetHeader("Content-Type", contentType)
+				hctx.SetHeader("X-Content-Type-Options", "nosniff")
+				hctx.SetHeader("Content-Security-Policy", "default-src 'none'; sandbox")
+				hctx.SetHeader("Cache-Control", "no-store")
+				_, _ = hctx.BodyWriter().Write(data)
+			},
+		}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID:  "upload-profile-picture",
+		Method:       http.MethodPost,
+		Path:         "/api/v1/config/picture",
+		Summary:      "Upload, validate, resize, and store the daemon's profile picture",
+		MaxBodyBytes: 8 << 20,
+		Tags:         []string{"Config"},
+	}, func(ctx context.Context, in *uploadProfilePictureInput) (*configOutput, error) {
+		pps, ok := deps.Config.(ProfilePictureService)
+		if !ok {
+			return nil, mapErr(ErrUnavailable)
+		}
+		cfg, err := pps.SetPicture(ctx, in.RawBody)
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		return &configOutput{Body: redactConfig(cfg)}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "delete-profile-picture",
+		Method:      http.MethodDelete,
+		Path:        "/api/v1/config/picture",
+		Summary:     "Remove the daemon's profile picture",
+		Tags:        []string{"Config"},
+	}, func(ctx context.Context, _ *struct{}) (*configOutput, error) {
+		pps, ok := deps.Config.(ProfilePictureService)
+		if !ok {
+			return nil, mapErr(ErrUnavailable)
+		}
+		cfg, err := pps.DeletePicture(ctx)
 		if err != nil {
 			return nil, mapErr(err)
 		}

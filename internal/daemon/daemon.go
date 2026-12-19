@@ -72,6 +72,12 @@ type Daemon struct {
 	cfgMu sync.RWMutex
 	cfg   config.Config
 
+	ownPicMu      sync.RWMutex
+	ownPicPath    string
+	ownPicModTime time.Time
+	ownPicData    []byte
+	ownPicCT      string
+
 	db          *store.DB
 	cacheDB     *store.DB
 	broker      *events.Broker
@@ -86,6 +92,7 @@ type Daemon struct {
 	sharesScanning     bool
 	lastScanAt         *time.Time
 	lastScanDurationMs int64
+	lastScanErr        string
 	browseMu           sync.Mutex
 	browseCache        atomic.Pointer[browseCache]
 
@@ -655,6 +662,9 @@ func (d *Daemon) finishShareScan(ctx context.Context, force bool) error {
 		Filters: cfg.ShareFilters,
 	})
 	if err != nil {
+		d.sharesMu.Lock()
+		d.lastScanErr = err.Error()
+		d.sharesMu.Unlock()
 		return err
 	}
 	numFolders, numFiles := cat.Stats(cfg.RevealBuddyShares)
@@ -666,6 +676,7 @@ func (d *Daemon) finishShareScan(ctx context.Context, force bool) error {
 	d.sharesMu.Lock()
 	d.lastScanAt = &now
 	d.lastScanDurationMs = scanDurationMs
+	d.lastScanErr = ""
 	d.sharesMu.Unlock()
 
 	if nm := d.currentNet(); nm != nil && nm.State() == slsk.StateOnline {
@@ -694,6 +705,8 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 			cfg := d.snapshotConfig()
 			if state != slsk.StateOnline {
 				d.wishlist.Stop()
+				d.peers.ClearStatuses()
+				d.rooms.ClearJoined()
 			}
 			d.transferMgr.SetOnline(context.Background(), state == slsk.StateOnline)
 
@@ -756,6 +769,7 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 			select {
 			case d.searchEvalCh <- searchEvalTask{nm: nm, source: source, username: username, token: token, query: query}:
 			default:
+				d.inboundStats.droppedTotal.Add(1)
 				d.log.Debug("inbound search query dropped", "src", source, "user", username, "token", token, "query", query, "reason", "eval_queue_full")
 			}
 		},
@@ -928,7 +942,7 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 			var pic []byte
 			if cfg.UserInfoPicture != "" {
 				var picErr error
-				pic, picErr = readUserInfoPicture(cfg.UserInfoPicture, maxUserInfoPictureBytes)
+				pic, _, picErr = d.ownProfilePictureBytes(cfg.UserInfoPicture)
 				if picErr != nil {
 					d.log.Warn("skipping user info picture", "path", cfg.UserInfoPicture, "err", picErr)
 				}
@@ -1031,16 +1045,24 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 			online := msg.Status != slsk.StatusOffline
 			d.peers.UpdateStatus(msg.Username, msg.Status)
 			d.transferMgr.HandleUserStatus(context.Background(), msg.Username, online)
+			d.publishPeerSnapshot(msg.Username)
 		},
 
 		OnUserStats: func(msg *slsk.GetUserStats) {
 			d.peers.MergeStats(msg.Username, msg.Stats)
+			d.publishPeerSnapshot(msg.Username)
 		},
 
 		OnWatchUser: func(msg *slsk.WatchUser) {
 			if msg.Exists && msg.Stats != nil {
 				d.peers.SetStats(msg.Username, *msg.Stats)
+				if msg.Stats.HasStatus {
+					d.transferMgr.HandleUserStatus(context.Background(), msg.Username, msg.Stats.Status != slsk.StatusOffline)
+				}
+			} else if !msg.Exists {
+				d.peers.MarkNotFound(msg.Username)
 			}
+			d.publishPeerSnapshot(msg.Username)
 		},
 
 		OnPrivilegedUsers: func(usernames []string) {

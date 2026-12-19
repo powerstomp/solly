@@ -240,6 +240,12 @@ func (r *roomState) Leave(room string) {
 	r.mu.Unlock()
 }
 
+func (r *roomState) ClearJoined() {
+	r.mu.Lock()
+	clear(r.joined)
+	r.mu.Unlock()
+}
+
 func (r *roomState) SetAvailable(rooms []api.RoomInfo) {
 	r.mu.Lock()
 	r.available = rooms
