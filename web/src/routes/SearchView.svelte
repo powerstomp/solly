@@ -13,6 +13,7 @@
   import Layers from '@lucide/svelte/icons/layers';
   import List from '@lucide/svelte/icons/list';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import Lock from '@lucide/svelte/icons/lock';
   import Pencil from '@lucide/svelte/icons/pencil';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
@@ -812,6 +813,11 @@
       <span class="search-file-cell" title={hit.virt_path}>
         <FileTypeIcon ext={hit.ext} name={hit.filename} />
         <span class="search-file-name">{hit.filename}</span>
+        {#if hit.is_private}
+          <span class="badge" title="Private / buddy-only share">
+            <Lock size={10} />
+          </span>
+        {/if}
       </span>
     {/snippet}
 

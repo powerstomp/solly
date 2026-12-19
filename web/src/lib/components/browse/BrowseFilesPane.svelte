@@ -1,6 +1,7 @@
 <script lang="ts">
   import Download from '@lucide/svelte/icons/download';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import Lock from '@lucide/svelte/icons/lock';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import EmptyState from '$lib/components/EmptyState.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
@@ -57,7 +58,14 @@
       <span class="browse-file-cell" title="{m.folder_path}\{m.file.name}">
         <FileTypeIcon ext={m.file.ext} name={m.file.name} />
         <span class="match-path-stack">
-          <span class="browse-file-name">{m.file.name}</span>
+          <span class="browse-file-name">
+            {m.file.name}
+            {#if m.is_private}
+              <span class="badge" title="Private / buddy-only share">
+                <Lock size={10} />
+              </span>
+            {/if}
+          </span>
           <button
             type="button"
             class="match-folder-link"

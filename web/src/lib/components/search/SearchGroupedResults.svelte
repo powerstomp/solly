@@ -4,6 +4,7 @@
   import FolderDown from '@lucide/svelte/icons/folder-down';
   import FolderSearch from '@lucide/svelte/icons/folder-search';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import Lock from '@lucide/svelte/icons/lock';
   import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
   import SearchIcon from '@lucide/svelte/icons/search';
   import EmptyState from '$lib/components/EmptyState.svelte';
@@ -191,6 +192,13 @@
                   <span class="folder-qual">{folderQual}</span>
                   <span class="group-meta-sep" aria-hidden="true">·</span>
                 {/if}
+                {#if fg.is_private}
+                  <span class="badge" title="Private / buddy-only folder">
+                    <Lock size={10} />
+                    Private
+                  </span>
+                  <span class="group-meta-sep" aria-hidden="true">·</span>
+                {/if}
                 {#if fg.has_log}
                   <span class="badge badge-ok" title="Folder contains a .log file">.log</span>
                   <span class="group-meta-sep" aria-hidden="true">·</span>
@@ -255,6 +263,11 @@
                         <span class="search-file-cell">
                           <FileTypeIcon ext={hit.ext} name={hit.filename} />
                           <span class="mobile-file-name">{hit.filename}</span>
+                          {#if hit.is_private && !fg.is_private}
+                            <span class="badge" title="Private / buddy-only share">
+                              <Lock size={10} />
+                            </span>
+                          {/if}
                         </span>
                         <span class="muted tabular-nums">
                           {formatAudioQuality(hit)} · {formatBytes(hit.size)} · {formatDuration(
@@ -294,6 +307,11 @@
                           <span class="search-file-cell">
                             <FileTypeIcon ext={hit.ext} name={hit.filename} />
                             <span class="search-file-name">{hit.filename}</span>
+                            {#if hit.is_private && !fg.is_private}
+                              <span class="badge" title="Private / buddy-only share">
+                                <Lock size={10} />
+                              </span>
+                            {/if}
                           </span>
                         </td>
                         <td class="col-qual tabular-nums">{formatAudioQuality(hit)}</td>
