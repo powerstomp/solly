@@ -727,6 +727,8 @@ export type StatusSnapshot = {
     active_uploads: number;
     download_bps: number;
     error?: string;
+    errored_downloads: number;
+    errored_uploads: number;
     listen_port?: number;
     need_setup: boolean;
     online: boolean;
@@ -767,6 +769,8 @@ export type TransfersTickPayload = {
     active_uploads: number;
     download_bps: number;
     downloads: Array<TransferPayload> | null;
+    errored_downloads: number;
+    errored_uploads: number;
     upload_bps: number;
     uploads: Array<TransferPayload> | null;
 };
@@ -1198,6 +1202,8 @@ export type StatusSnapshotWritable = {
     active_uploads: number;
     download_bps: number;
     error?: string;
+    errored_downloads: number;
+    errored_uploads: number;
     listen_port?: number;
     need_setup: boolean;
     online: boolean;

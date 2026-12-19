@@ -18,8 +18,10 @@
 
   const searchState = searchStateContext.get();
 
-  let activeTransferCount = $derived(
-    daemonStatus.data.active_downloads + daemonStatus.data.active_uploads,
+  let activeDownloads = $derived(daemonStatus.data.active_downloads);
+  let activeUploads = $derived(daemonStatus.data.active_uploads);
+  let erroredTransfers = $derived(
+    daemonStatus.data.errored_downloads + daemonStatus.data.errored_uploads,
   );
 
   const keys = new PressedKeys();
@@ -77,8 +79,33 @@
             <span class="badge badge-accent tabular-nums">
               {searchState.backgroundSearchAlertCount}
             </span>
-          {:else if item.id === 'transfers' && activeTransferCount > 0}
-            <span class="badge badge-accent tabular-nums">{activeTransferCount}</span>
+          {:else if item.id === 'transfers' && (activeDownloads > 0 || activeUploads > 0 || erroredTransfers > 0)}
+            <span class="nav-badges tabular-nums">
+              {#if activeDownloads > 0}
+                <span
+                  class="badge badge-accent"
+                  title="{activeDownloads} active download{activeDownloads === 1 ? '' : 's'}"
+                >
+                  ↓{activeDownloads}
+                </span>
+              {/if}
+              {#if activeUploads > 0}
+                <span
+                  class="badge"
+                  title="{activeUploads} active upload{activeUploads === 1 ? '' : 's'}"
+                >
+                  ↑{activeUploads}
+                </span>
+              {/if}
+              {#if erroredTransfers > 0}
+                <span
+                  class="badge badge-danger"
+                  title="{erroredTransfers} errored transfer{erroredTransfers === 1 ? '' : 's'}"
+                >
+                  !{erroredTransfers}
+                </span>
+              {/if}
+            </span>
           {:else if item.id === 'chat' && chatNotify.totalUnread > 0}
             <span class="badge badge-accent tabular-nums">{chatNotify.totalUnread}</span>
           {:else if item.id === 'shares' && daemonStatus.data.shares_scanning}
@@ -231,6 +258,12 @@
 
   .nav-label {
     flex: 1;
+  }
+
+  .nav-badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
   }
 
   .scan-dot {

@@ -84,6 +84,8 @@ func registerSystemRoutes(api huma.API, deps Dependencies) {
 			ts := deps.Transfers.Stats()
 			st.ActiveDownloads = ts.ActiveDownloads
 			st.ActiveUploads = ts.ActiveUploads
+			st.ErroredDownloads = ts.ErroredDownloads
+			st.ErroredUploads = ts.ErroredUploads
 			st.DownloadBps = ts.DownloadBps
 			st.UploadBps = ts.UploadBps
 		}

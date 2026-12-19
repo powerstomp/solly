@@ -76,7 +76,6 @@
     if (c.queued > 0) parts.push(`${c.queued} queued`);
     if (c.paused > 0) parts.push(`${c.paused} paused`);
     if (c.completed > 0) parts.push(`${c.completed} done`);
-    if (c.errored > 0) parts.push(`${c.errored} error`);
     return parts.join(' · ');
   }
 </script>
@@ -127,6 +126,11 @@
             file{ug.fileCount === 1 ? '' : 's'}
           </span>
           <span class="badge">{formatCountSummary(ug.counts)}</span>
+          {#if ug.counts.errored > 0}
+            <span class="badge badge-danger tabular-nums" title="Errored transfers for peer">
+              !{ug.counts.errored} error
+            </span>
+          {/if}
         {/snippet}
 
         {#snippet extra()}
@@ -219,6 +223,11 @@
                 {fg.items.length} file{fg.items.length === 1 ? '' : 's'}
               </span>
               <span class="badge">{formatCountSummary(fg.counts)}</span>
+              {#if fg.counts.errored > 0}
+                <span class="badge badge-danger tabular-nums" title="Errored transfers in folder">
+                  !{fg.counts.errored} error
+                </span>
+              {/if}
             {/snippet}
 
             {#snippet extra()}

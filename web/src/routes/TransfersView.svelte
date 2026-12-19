@@ -329,6 +329,16 @@
       >
         Downloads
         <span class="seg-count tabular-nums">{transfersStore.downloadCounts.all}</span>
+        {#if transfersStore.downloadCounts.transferring > 0}
+          <span class="badge badge-accent tabular-nums" title="Active downloads">
+            ↓{transfersStore.downloadCounts.transferring}
+          </span>
+        {/if}
+        {#if transfersStore.downloadCounts.errored > 0}
+          <span class="badge badge-danger tabular-nums" title="Errored downloads">
+            !{transfersStore.downloadCounts.errored}
+          </span>
+        {/if}
       </button>
       <button
         type="button"
@@ -340,6 +350,16 @@
       >
         Uploads
         <span class="seg-count tabular-nums">{transfersStore.uploadCounts.all}</span>
+        {#if transfersStore.uploadCounts.transferring > 0}
+          <span class="badge badge-accent tabular-nums" title="Active uploads">
+            ↑{transfersStore.uploadCounts.transferring}
+          </span>
+        {/if}
+        {#if transfersStore.uploadCounts.errored > 0}
+          <span class="badge badge-danger tabular-nums" title="Errored uploads">
+            !{transfersStore.uploadCounts.errored}
+          </span>
+        {/if}
       </button>
     </div>
 
@@ -350,6 +370,7 @@
           type="button"
           class="seg-btn"
           class:active={stateFilter === st}
+          class:seg-danger={st === 'errored' && cnt > 0}
           onclick={() => {
             stateFilter = st;
             offset = 0;
@@ -357,7 +378,9 @@
         >
           <span>{label}</span>
           {#if cnt > 0}
-            <span class="seg-count tabular-nums">{cnt}</span>
+            <span class="seg-count tabular-nums" class:badge-danger={st === 'errored'}>
+              {cnt}
+            </span>
           {/if}
         </button>
       {/each}
@@ -523,6 +546,10 @@
     display: inline-flex;
     align-items: center;
     gap: 0.25rem;
+  }
+
+  .seg-danger {
+    color: var(--color-danger);
   }
 
   .file-cell {

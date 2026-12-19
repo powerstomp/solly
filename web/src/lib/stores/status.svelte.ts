@@ -16,6 +16,8 @@ const INITIAL_STATUS: StatusSnapshot = {
   shares_scanning: false,
   active_downloads: 0,
   active_uploads: 0,
+  errored_downloads: 0,
+  errored_uploads: 0,
   download_bps: 0,
   upload_bps: 0,
 };
@@ -61,6 +63,8 @@ class StatusStore {
       this.data.upload_bps = tick.upload_bps;
       this.data.active_downloads = tick.active_downloads;
       this.data.active_uploads = tick.active_uploads;
+      this.data.errored_downloads = tick.errored_downloads;
+      this.data.errored_uploads = tick.errored_uploads;
     });
   }
 

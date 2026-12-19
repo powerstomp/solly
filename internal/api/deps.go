@@ -23,19 +23,21 @@ var (
 
 // StatusSnapshot summarizes daemon runtime and Soulseek network state.
 type StatusSnapshot struct {
-	State           string `json:"state" enum:"disconnected,connecting,handshaking,online,reconnecting,auth_failed,shutting_down,unknown"`
-	Online          bool   `json:"online"`
-	Username        string `json:"username,omitempty"`
-	ServerAddr      string `json:"server_addr,omitempty"`
-	ListenPort      uint16 `json:"listen_port,omitempty"`
-	NeedSetup       bool   `json:"need_setup"`
-	SharesCount     int    `json:"shares_count"`
-	SharesScanning  bool   `json:"shares_scanning"`
-	ActiveDownloads int    `json:"active_downloads"`
-	ActiveUploads   int    `json:"active_uploads"`
-	DownloadBps     uint64 `json:"download_bps"`
-	UploadBps       uint64 `json:"upload_bps"`
-	Error           string `json:"error,omitempty"`
+	State            string `json:"state" enum:"disconnected,connecting,handshaking,online,reconnecting,auth_failed,shutting_down,unknown"`
+	Online           bool   `json:"online"`
+	Username         string `json:"username,omitempty"`
+	ServerAddr       string `json:"server_addr,omitempty"`
+	ListenPort       uint16 `json:"listen_port,omitempty"`
+	NeedSetup        bool   `json:"need_setup"`
+	SharesCount      int    `json:"shares_count"`
+	SharesScanning   bool   `json:"shares_scanning"`
+	ActiveDownloads  int    `json:"active_downloads"`
+	ActiveUploads    int    `json:"active_uploads"`
+	ErroredDownloads int    `json:"errored_downloads"`
+	ErroredUploads   int    `json:"errored_uploads"`
+	DownloadBps      uint64 `json:"download_bps"`
+	UploadBps        uint64 `json:"upload_bps"`
+	Error            string `json:"error,omitempty"`
 }
 
 // ConfigView exposes configuration with password redacted.

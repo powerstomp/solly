@@ -312,10 +312,12 @@ type HistoryPage struct {
 
 // TransferStats holds lightweight live transfer counts and aggregate throughput.
 type TransferStats struct {
-	ActiveDownloads int
-	ActiveUploads   int
-	DownloadBps     uint64
-	UploadBps       uint64
+	ActiveDownloads  int
+	ActiveUploads    int
+	ErroredDownloads int
+	ErroredUploads   int
+	DownloadBps      uint64
+	UploadBps        uint64
 }
 
 // Config configures the Transfer Manager.
@@ -908,9 +910,12 @@ func (m *Manager) Stats() TransferStats {
 
 func (m *Manager) statsLocked() TransferStats {
 	dl, ul := m.activeCountsLocked()
+	dlErr, ulErr := m.erroredCountsLocked()
 	st := TransferStats{
-		ActiveDownloads: dl,
-		ActiveUploads:   ul,
+		ActiveDownloads:  dl,
+		ActiveUploads:    ul,
+		ErroredDownloads: dlErr,
+		ErroredUploads:   ulErr,
 	}
 	for _, tr := range m.active {
 		if tr.State != StateTransferring {
@@ -923,6 +928,20 @@ func (m *Manager) statsLocked() TransferStats {
 		}
 	}
 	return st
+}
+
+func (m *Manager) erroredCountsLocked() (dl, ul int) {
+	for _, tr := range m.byID {
+		if tr.State != StateErrored {
+			continue
+		}
+		if tr.Dir == DirDownload {
+			dl++
+		} else {
+			ul++
+		}
+	}
+	return dl, ul
 }
 
 func (m *Manager) activeCountsLocked() (dl, ul int) {
@@ -1197,6 +1216,7 @@ func (m *Manager) emitTick(now time.Time) {
 	}
 	m.hasLastTickStats = true
 	m.lastTickStats = curStats
+	dlErr, ulErr := m.erroredCountsLocked()
 	m.mu.Unlock()
 
 	if downloads == nil {
@@ -1206,12 +1226,14 @@ func (m *Manager) emitTick(now time.Time) {
 		uploads = []events.TransferPayload{}
 	}
 	broker.Publish(events.TypeTransfersTick, events.TransfersTickPayload{
-		Downloads:       downloads,
-		Uploads:         uploads,
-		DownloadBps:     dlBps,
-		UploadBps:       ulBps,
-		ActiveDownloads: activeDL,
-		ActiveUploads:   activeUL,
+		Downloads:        downloads,
+		Uploads:          uploads,
+		DownloadBps:      dlBps,
+		UploadBps:        ulBps,
+		ActiveDownloads:  activeDL,
+		ActiveUploads:    activeUL,
+		ErroredDownloads: dlErr,
+		ErroredUploads:   ulErr,
 	})
 }
 
