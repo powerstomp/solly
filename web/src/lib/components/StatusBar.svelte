@@ -124,15 +124,19 @@
       </button>
     {/if}
 
-    <StatusBadge kind="daemon" value={daemonStatus.data.state}>
-      {#snippet leading()}
-        {#if connecting}
-          <span class="spin" aria-hidden="true"><LoaderCircle size={11} /></span>
-        {:else}
-          <Wifi size={12} />
-        {/if}
-      {/snippet}
-    </StatusBadge>
+    <span
+      title={daemonStatus.data.server_addr ? `Server: ${daemonStatus.data.server_addr}` : undefined}
+    >
+      <StatusBadge kind="daemon" value={daemonStatus.data.state}>
+        {#snippet leading()}
+          {#if connecting}
+            <span class="spin" aria-hidden="true"><LoaderCircle size={11} /></span>
+          {:else}
+            <Wifi size={12} />
+          {/if}
+        {/snippet}
+      </StatusBadge>
+    </span>
 
     {#if !layout.isMobile}
       {#if daemonStatus.data.username}
@@ -160,7 +164,9 @@
         class:open={diagOpen}
         aria-expanded={diagOpen}
         aria-controls="runtime-diag-popover"
-        title="Event stream: {sse.state} · Click for runtime metrics"
+        title="Event stream: {sse.state}{sse.lastError
+          ? ` (${sse.lastError})`
+          : ''} · Click for runtime metrics"
         onclick={() => (diagOpen = !diagOpen)}
       >
         <span
@@ -211,9 +217,22 @@
                 </dd>
               </div>
               <div>
-                <dt>Replies / drops</dt>
+                <dt>Replies / drops / skip</dt>
                 <dd>
                   {d.inbound_replies_total.toLocaleString()} / {d.inbound_dropped_total.toLocaleString()}
+                  / {d.inbound_skipped_total.toLocaleString()}
+                </dd>
+              </div>
+              <div>
+                <dt>Search queues</dt>
+                <dd>
+                  eval {d.search_eval_queue} · send {d.search_send_queue} ({d.search_sessions} tabs)
+                </dd>
+              </div>
+              <div>
+                <dt>Runtime</dt>
+                <dd>
+                  {d.goroutines} goroutines · {formatBytes(d.heap_alloc_bytes)}
                 </dd>
               </div>
               <div>
@@ -222,11 +241,17 @@
                   {#if d.is_server_parent}
                     Root · {d.distrib_children} children
                   {:else if d.has_distrib_parent}
-                    Lvl {d.distrib_branch_level} · {d.distrib_children} children
+                    Lvl {d.distrib_branch_level}{d.distrib_branch_root
+                      ? ` (${d.distrib_branch_root})`
+                      : ''} · {d.distrib_children} children
                   {:else}
                     No parent · {d.distrib_children} children
                   {/if}
                 </dd>
+              </div>
+              <div>
+                <dt>Event drops</dt>
+                <dd>{d.events_dropped_total.toLocaleString()}</dd>
               </div>
               <div>
                 <dt>Browse cache</dt>

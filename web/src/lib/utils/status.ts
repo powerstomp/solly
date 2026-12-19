@@ -28,6 +28,7 @@ const PEER_STATUS_META: Record<string, BadgePresentation> = {
   online: { label: 'Online', tone: 'ok' },
   away: { label: 'Away', tone: 'warn' },
   offline: { label: 'Offline', tone: '' },
+  unknown: { label: 'Unknown', tone: '' },
 };
 
 function fallbackLabel(raw: string): string {

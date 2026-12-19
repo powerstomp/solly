@@ -45,6 +45,7 @@
   import { toasts } from '$lib/stores/toast.svelte';
   import { transfersStore } from '$lib/stores/transfers.svelte';
   import { userInfoModal } from '$lib/stores/userInfo.svelte';
+  import { joinVirtPath } from '$lib/utils/path';
 
   let usernameInput = $state(router.current.params['user'] ?? '');
   let activeUser = $state(router.current.params['user'] ?? '');
@@ -347,12 +348,6 @@
     refreshSeq += 1;
   }
 
-  function joinVirtPath(dir: string, filename: string): string {
-    if (!dir) return filename;
-    const sep = dir.includes('\\') ? '\\' : '/';
-    return dir.endsWith(sep) ? `${dir}${filename}` : `${dir}${sep}${filename}`;
-  }
-
   const downloadingFiles = new SvelteSet<string>();
 
   async function downloadFile(file: RemoteFileDto): Promise<void> {
@@ -397,7 +392,7 @@
           body: { folder_path: folderPath, recursive: true },
         }),
       );
-      await transfersStore.refresh();
+      await transfersStore.refreshDirection('download');
       const count = (res.items ?? []).length;
       toasts.success(`Queued ${count} file${count === 1 ? '' : 's'} from folder`);
     } catch (err) {
@@ -667,6 +662,7 @@
             {treeSearchQuery}
             searchMatches={searchTreeRes.current?.matches ?? []}
             searchLoading={searchTreeRes.loading}
+            searchError={searchTreeRes.error}
             {currentPath}
             {currentFolderName}
             {files}
@@ -680,6 +676,7 @@
             }}
             onDownloadSearchHit={downloadMatchedFile}
             onDownloadFile={downloadFile}
+            onRetrySearch={() => void searchTreeRes.refetch()}
           />
         </div>
 

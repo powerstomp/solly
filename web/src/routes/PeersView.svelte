@@ -8,6 +8,7 @@
   import Trash2 from '@lucide/svelte/icons/trash-2';
   import UserPlus from '@lucide/svelte/icons/user-plus';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
+  import EmptyState from '$lib/components/EmptyState.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
   import StatusBadge from '$lib/components/StatusBadge.svelte';
   import { unwrap } from '$lib/api/client';
@@ -152,9 +153,7 @@
     <button type="button" class="user-link" onclick={() => void userInfoModal.open(p.username)}>
       {p.username}
     </button>
-    {#if p.online}
-      <StatusBadge kind="peer" value={p.status || 'online'} />
-    {/if}
+    <StatusBadge kind="peer" value={p.status} />
   </div>
 {/snippet}
 
@@ -199,10 +198,13 @@
     {#if (p.files_count ?? 0) > 0}
       <span>{p.files_count?.toLocaleString()} files</span>
     {/if}
+    {#if (p.dirs_count ?? 0) > 0}
+      <span class="muted">{p.dirs_count?.toLocaleString()} dirs</span>
+    {/if}
     {#if (p.upload_speed ?? 0) > 0}
       <span class="muted">{formatSpeed(p.upload_speed ?? 0)}</span>
     {/if}
-    {#if !(p.files_count ?? 0) && !(p.upload_speed ?? 0)}
+    {#if !(p.files_count ?? 0) && !(p.dirs_count ?? 0) && !(p.upload_speed ?? 0)}
       <span class="muted">—</span>
     {/if}
   </span>
@@ -223,6 +225,11 @@
         bind:value={noteDraft}
         disabled={busyPeers.has(`note:${p.username}`)}
         aria-label="Note for {p.username}"
+        onkeydown={(e) => {
+          if (e.key === 'Escape') {
+            editingNoteUser = '';
+          }
+        }}
       />
       <button
         type="submit"
@@ -230,6 +237,15 @@
         disabled={busyPeers.has(`note:${p.username}`)}
       >
         {busyPeers.has(`note:${p.username}`) ? 'Saving...' : 'Save'}
+      </button>
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost"
+        onclick={() => {
+          editingNoteUser = '';
+        }}
+      >
+        Cancel
       </button>
     </form>
   {:else}
@@ -348,21 +364,33 @@
     </form>
   {/snippet}
 
-  <DataTable
-    rows={peersRes.current}
-    rowKey={(p) => p.username}
-    loading={peersRes.loading}
-    loadingText="Loading peers..."
-    mobileCard={peerMobileCard}
-    columns={[
-      { key: 'user', label: 'Peer', width: '20%', cell: userCell },
-      { key: 'flags', label: 'Relationship', width: '24%', cell: flagsCell },
-      { key: 'stats', label: 'Stats', width: '16%', cell: statsCell },
-      { key: 'note', label: 'Note', width: '26%', cell: noteCell },
-      { key: 'actions', label: '', align: 'right', width: '140px', cell: actionsCell },
-    ] satisfies Array<TableColumn<PeerDto>>}
-    emptyText="No peers found"
-  />
+  {#if peersRes.error && peersRes.current.length === 0}
+    <EmptyState
+      title="Failed to load peers"
+      hint={peersRes.error instanceof Error ? peersRes.error.message : 'Unable to reach daemon'}
+      alert
+    >
+      <button type="button" class="btn btn-primary" onclick={() => void peersRes.refetch()}>
+        Retry
+      </button>
+    </EmptyState>
+  {:else}
+    <DataTable
+      rows={peersRes.current}
+      rowKey={(p) => p.username}
+      loading={peersRes.loading}
+      loadingText="Loading peers..."
+      mobileCard={peerMobileCard}
+      columns={[
+        { key: 'user', label: 'Peer', width: '20%', cell: userCell },
+        { key: 'flags', label: 'Relationship', width: '24%', cell: flagsCell },
+        { key: 'stats', label: 'Stats', width: '16%', cell: statsCell },
+        { key: 'note', label: 'Note', width: '26%', cell: noteCell },
+        { key: 'actions', label: '', align: 'right', width: '140px', cell: actionsCell },
+      ] satisfies Array<TableColumn<PeerDto>>}
+      emptyText="No peers found"
+    />
+  {/if}
 </PageFrame>
 
 <style>

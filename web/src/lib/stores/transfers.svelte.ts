@@ -17,6 +17,7 @@ import {
 } from '../api/generated/sdk.gen';
 import type {
   EnqueueDownloadInputBody,
+  ListDownloadsData,
   ListTransfersOutputBody,
   Snapshot,
   TransferPayload,
@@ -28,10 +29,12 @@ import { toasts } from './toast.svelte';
 import { applyTickPayloads, upsertTransferPayload } from './transferHelpers';
 
 export type TransferSortCol = 'status' | 'created' | 'recent' | 'user';
+export type TransferStateFilter =
+  '' | 'all' | 'queued' | 'transferring' | 'paused' | 'completed' | 'errored';
 
 export interface TransferPageQuery {
   direction: 'download' | 'upload';
-  state?: string;
+  state?: TransferStateFilter;
   q?: string;
   grouped?: boolean;
   sort?: TransferSortCol;
@@ -69,6 +72,7 @@ class TransfersStore {
   uploadTotal = $state<number>(0);
   uploadTotalUsers = $state<number>(0);
   loading = $state<boolean>(false);
+  error = $state<string>('');
   readonly busyIds = new SvelteSet<string>();
   readonly clearingKeys = new SvelteSet<string>();
 
@@ -189,11 +193,8 @@ class TransfersStore {
     });
   }
 
-  private buildMainQuery(opts: TransferPageQuery) {
-    const normalizedState =
-      opts.state && opts.state !== 'all'
-        ? (opts.state as 'queued' | 'transferring' | 'paused' | 'completed' | 'errored')
-        : undefined;
+  private buildMainQuery(opts: TransferPageQuery): NonNullable<ListDownloadsData['query']> {
+    const normalizedState = opts.state && opts.state !== 'all' ? opts.state : undefined;
     const trimmedUser = opts.q?.trim() || undefined;
     return {
       ...(normalizedState ? { state: normalizedState } : {}),
@@ -210,6 +211,7 @@ class TransfersStore {
     this.activeQuery = { ...opts };
     const seq = ++this.fetchSeq;
     this.loading = true;
+    this.error = '';
     try {
       const trimmedUser = opts.q?.trim() || undefined;
       const userFilterKey = trimmedUser ?? '';
@@ -253,6 +255,10 @@ class TransfersStore {
         const ulRes = await unwrap(listUploads({ query: mainQuery }));
         if (seq !== this.fetchSeq) return;
         this.applyPageResult('upload', ulRes);
+      }
+    } catch (err) {
+      if (seq === this.fetchSeq) {
+        this.error = err instanceof Error ? err.message : 'Failed to load transfers';
       }
     } finally {
       if (seq === this.fetchSeq) {

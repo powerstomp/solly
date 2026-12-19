@@ -13,6 +13,7 @@
   import Layers from '@lucide/svelte/icons/layers';
   import List from '@lucide/svelte/icons/list';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import Pencil from '@lucide/svelte/icons/pencil';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
   import SearchIcon from '@lucide/svelte/icons/search';
@@ -33,6 +34,7 @@
     startSearch,
   } from '$lib/api/generated/sdk.gen';
   import type {
+    ListSearchResultsData,
     SearchFolderGroupDto,
     SearchGroupedResultsPage,
     SearchHitDto,
@@ -137,10 +139,14 @@
 
   let pageLimit = $derived(uiPrefs.searchLayout === 'grouped' ? 30 : 100);
 
+  let queryInputEl = $state<HTMLInputElement | undefined>();
+
   const keys = new PressedKeys();
   keys.onKeys(['Escape'], () => {
     if (mobileFiltersOpen) {
       mobileFiltersOpen = false;
+    } else if (showHistory) {
+      showHistory = false;
     }
   });
 
@@ -228,7 +234,7 @@
     require_ext: string;
     slot: '' | 'true';
     min_bitrate: number | undefined;
-  }) {
+  }): NonNullable<ListSearchResultsData['query']> {
     return {
       offset: params.offset,
       limit: params.limit,
@@ -238,7 +244,7 @@
       ...(params.q ? { q: params.q } : {}),
       ...(params.ext ? { ext: params.ext } : {}),
       ...(params.require_ext ? { require_ext: params.require_ext } : {}),
-      ...(params.slot === 'true' ? { slot: true } : {}),
+      ...(params.slot === 'true' ? { slot_available: 'true' as const } : {}),
       ...(params.min_bitrate ? { min_bitrate: params.min_bitrate } : {}),
     };
   }
@@ -367,12 +373,29 @@
     router.navigate('search', id ? { id } : undefined, true);
   }
 
+  function editActiveQuery(): void {
+    if (!activeSession) return;
+    queryInput = activeSession.query;
+    if (
+      activeSession.mode === 'global' ||
+      activeSession.mode === 'buddy' ||
+      activeSession.mode === 'room' ||
+      activeSession.mode === 'user'
+    ) {
+      modeInput = activeSession.mode;
+    }
+    queueMicrotask(() => {
+      queryInputEl?.focus();
+      queryInputEl?.select();
+    });
+  }
+
   async function handleToggleWishlist(sess: SearchSessionDto): Promise<void> {
     if (wishlistBusyIds.has(sess.id)) return;
     wishlistBusyIds.add(sess.id);
     try {
       const res = await searchState.toggleWishlistQuery(sess.query, sess);
-      if (res.newActiveId) {
+      if (res.newActiveId && res.newActiveId !== activeId) {
         selectTab(res.newActiveId);
       }
     } finally {
@@ -494,11 +517,14 @@
       ? `Showing users ${totalUsers === 0 ? 0 : offset + 1}–${Math.min(
           offset + pageLimit,
           totalUsers,
-        )} of ${totalUsers.toLocaleString()} (${totalFolders.toLocaleString()} folders · ${groupedTotalHits.toLocaleString()} hits)`
+        )} of ${totalUsers.toLocaleString()} (${activeSession?.peer_count ?? 0} peers · ${totalFolders.toLocaleString()} folders · ${groupedTotalHits.toLocaleString()} hits)`
       : `Showing ${flatTotalHits === 0 ? 0 : offset + 1}–${Math.min(
           offset + pageLimit,
           flatTotalHits,
         )} of ${flatTotalHits.toLocaleString()} hits (${activeSession?.peer_count ?? 0} peers)`,
+  );
+  let activeResultsError = $derived(
+    uiPrefs.searchLayout === 'grouped' ? groupedRes.error : flatRes.error,
   );
 </script>
 
@@ -561,6 +587,7 @@
 <PageFrame label="Search" onSubmit={handleStartSearch}>
   {#snippet toolbar()}
     <input
+      bind:this={queryInputEl}
       data-global-search-input
       class="field query-input"
       type="search"
@@ -682,6 +709,16 @@
 
         <div class="filter-spacer"></div>
 
+        <button
+          type="button"
+          class="btn btn-sm btn-ghost"
+          title="Load this search query into the search box to adjust and re-run"
+          onclick={editActiveQuery}
+        >
+          <Pencil size={12} />
+          {#if !layout.isMobile}Edit query{/if}
+        </button>
+
         <div class="layout-switch" role="group" aria-label="Results layout">
           <button
             type="button"
@@ -718,6 +755,11 @@
             <option value="speed">Sort: Speed</option>
             <option value="queue">Sort: Queue</option>
             <option value="size">Sort: Size</option>
+            <option value="quality">Sort: Quality</option>
+            <option value="duration">Sort: Length</option>
+            <option value="filename">Sort: File</option>
+            <option value="dir">Sort: Folder</option>
+            <option value="user">Sort: User</option>
           </select>
           {#if sortBy !== 'rank'}
             <button
@@ -869,7 +911,29 @@
       </div>
     {/snippet}
 
-    {#if uiPrefs.searchLayout === 'grouped'}
+    {#if activeResultsError && (uiPrefs.searchLayout === 'grouped' ? userGroups.length === 0 : flatRows.length === 0)}
+      <EmptyState
+        title="Failed to load search results"
+        hint={activeResultsError instanceof Error
+          ? activeResultsError.message
+          : 'Unable to fetch search results'}
+        alert
+      >
+        <button
+          type="button"
+          class="btn btn-primary"
+          onclick={() => {
+            if (uiPrefs.searchLayout === 'grouped') {
+              void groupedRes.refetch();
+            } else {
+              void flatRes.refetch();
+            }
+          }}
+        >
+          Retry
+        </button>
+      </EmptyState>
+    {:else if uiPrefs.searchLayout === 'grouped'}
       <SearchGroupedResults
         {activeSession}
         {userGroups}
@@ -906,25 +970,37 @@
         onpointerenter={() => (hoveringResults = true)}
         onpointerleave={() => (hoveringResults = false)}
       >
-        <DataTable
-          rows={flatRows}
-          rowKey={(h, i) => `${h.username}:${h.virt_path}:${i}`}
-          rowClass={(h) => (h.is_preferred ? 'preferred-match' : '')}
-          {columns}
-          {sortBy}
-          {sortDir}
-          loading={flatRes.loading}
-          loadingText="Loading search results..."
-          mobileCard={flatMobileCard}
-          onSort={handleSort}
-          onRowDoubleClick={downloadHit}
-          onScrollTopChange={(atTop) => {
-            resultsAtTop = atTop;
-          }}
-          emptyText={activeSession.idle
-            ? 'No results matching filters'
-            : 'Waiting for peers to reply...'}
-        />
+        {#if !flatRes.loading && flatRows.length === 0 && hasActiveFilters}
+          <EmptyState
+            title="No results matching filters"
+            hint="Adjust or clear your active filters to see all hits."
+          >
+            <button type="button" class="btn btn-sm" onclick={clearFilters}>
+              <RotateCcw size={12} />
+              Clear filters
+            </button>
+          </EmptyState>
+        {:else}
+          <DataTable
+            rows={flatRows}
+            rowKey={(h, i) => `${h.username}:${h.virt_path}:${i}`}
+            rowClass={(h) => (h.is_preferred ? 'preferred-match' : '')}
+            {columns}
+            {sortBy}
+            {sortDir}
+            loading={flatRes.loading}
+            loadingText="Loading search results..."
+            mobileCard={flatMobileCard}
+            onSort={handleSort}
+            onRowDoubleClick={downloadHit}
+            onScrollTopChange={(atTop) => {
+              resultsAtTop = atTop;
+            }}
+            emptyText={activeSession.idle
+              ? 'No results matching filters'
+              : 'Waiting for peers to reply...'}
+          />
+        {/if}
       </section>
     {/if}
 
@@ -938,6 +1014,22 @@
     />
   {:else if sessionsLoading}
     <LoadingState title="Loading search sessions..." />
+  {:else if searchState.sessionsRes.error}
+    <EmptyState
+      title="Failed to load search sessions"
+      hint={searchState.sessionsRes.error instanceof Error
+        ? searchState.sessionsRes.error.message
+        : 'Unable to reach daemon'}
+      alert
+    >
+      <button
+        type="button"
+        class="btn btn-primary"
+        onclick={() => void searchState.sessionsRes.refetch()}
+      >
+        Retry
+      </button>
+    </EmptyState>
   {:else}
     <EmptyState
       title="Search the Soulseek Network"

@@ -10,6 +10,7 @@
   import Trash2 from '@lucide/svelte/icons/trash-2';
   import ClearableInput from '$lib/components/ClearableInput.svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
+  import EmptyState from '$lib/components/EmptyState.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
@@ -20,7 +21,11 @@
   import type { Snapshot } from '$lib/api/generated/types.gen';
   import { uiPrefs } from '$lib/stores/preferences.svelte';
   import { isAllCompletedGroup, type TransferFolderGroup } from '$lib/stores/transferGrouping';
-  import { transfersStore, type TransferSortCol } from '$lib/stores/transfers.svelte';
+  import {
+    transfersStore,
+    type TransferSortCol,
+    type TransferStateFilter,
+  } from '$lib/stores/transfers.svelte';
   import { userInfoModal } from '$lib/stores/userInfo.svelte';
   import { basenameVirtPath, formatBytes, formatPercent, formatSpeed } from '$lib/utils/format';
   import { groupTransfersByUserAndFolder } from '$lib/stores/transferGrouping';
@@ -35,7 +40,7 @@
   ] as const;
 
   let direction = $state<'download' | 'upload'>('download');
-  let stateFilter = $state<string>('all');
+  let stateFilter = $state<TransferStateFilter>('all');
   let sortBy = $state<TransferSortCol>('status');
   let sortDir = $state<'asc' | 'desc'>('desc');
   let userInput = $state<string>('');
@@ -456,6 +461,12 @@
 
   {#if transfersStore.loading && sourceList.length === 0}
     <LoadingState title="Loading {direction}s..." />
+  {:else if transfersStore.error && sourceList.length === 0}
+    <EmptyState title="Failed to load {direction}s" hint={transfersStore.error} alert>
+      <button type="button" class="btn btn-primary" onclick={() => void transfersStore.refresh()}>
+        Retry
+      </button>
+    </EmptyState>
   {:else if uiPrefs.transfersLayout === 'grouped'}
     <TransferGroupList
       {direction}

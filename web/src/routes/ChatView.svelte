@@ -463,9 +463,13 @@
                   type="button"
                   class="ch-btn muted"
                   onclick={async () => {
-                    await unwrap(joinRoom({ path: { room: r.name } }));
-                    await roomsRes.refetch();
-                    openChannel({ kind: 'room', name: r.name });
+                    try {
+                      await unwrap(joinRoom({ path: { room: r.name } }));
+                      await roomsRes.refetch();
+                      openChannel({ kind: 'room', name: r.name });
+                    } catch (err) {
+                      toasts.error(err instanceof Error ? err.message : 'Failed to join room');
+                    }
                   }}
                 >
                   <span>#{r.name}</span>
@@ -595,6 +599,18 @@
 
           {#if !active && loadingRooms}
             <LoadingState title="Loading chat rooms..." />
+          {:else if !active && roomsRes.error}
+            <EmptyState
+              title="Failed to load chat rooms"
+              hint={roomsRes.error instanceof Error
+                ? roomsRes.error.message
+                : 'Unable to reach daemon'}
+              alert
+            >
+              <button type="button" class="btn btn-primary" onclick={() => void roomsRes.refetch()}>
+                Retry
+              </button>
+            </EmptyState>
           {:else if !active}
             <EmptyState
               title="Rooms & Private Messages"
@@ -604,6 +620,22 @@
             </EmptyState>
           {:else if loadingMsgs}
             <LoadingState title="Loading messages..." compact />
+          {:else if messagesRes.error && messages.length === 0}
+            <EmptyState
+              title="Failed to load messages"
+              hint={messagesRes.error instanceof Error
+                ? messagesRes.error.message
+                : 'Unable to reach daemon'}
+              alert
+            >
+              <button
+                type="button"
+                class="btn btn-primary"
+                onclick={() => void messagesRes.refetch()}
+              >
+                Retry
+              </button>
+            </EmptyState>
           {:else if messages.length === 0}
             <p class="muted pad">No messages yet.</p>
           {:else}

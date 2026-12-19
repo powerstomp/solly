@@ -43,9 +43,7 @@
     onToggleWishlist,
   }: Props = $props();
 
-  let manualSessions = $derived(sessions.filter((s) => !isWishlistSession(s)));
-  let wishlistSessions = $derived(sessions.filter((s) => isWishlistSession(s)));
-  let orderedSessions = $derived([...manualSessions, ...wishlistSessions]);
+  let orderedSessions = $derived(sessions);
 
   function handleTabKeyDown(event: KeyboardEvent): void {
     if (orderedSessions.length < 2) return;
@@ -88,6 +86,7 @@
   {@const heartBusy = wishlistBusyIds?.has(sess.id) ?? false}
   <div
     class="tab-item"
+    role="presentation"
     class:selected
     class:wishlist-tab={wishlistTab}
     class:has-unseen={unseen > 0}
@@ -161,15 +160,7 @@
       tabindex={-1}
       onkeydown={handleTabKeyDown}
     >
-      {#each manualSessions as sess (sess.id)}
-        {@render tabChip(sess)}
-      {/each}
-
-      {#if manualSessions.length > 0 && wishlistSessions.length > 0}
-        <span class="tab-group-sep" aria-hidden="true"></span>
-      {/if}
-
-      {#each wishlistSessions as sess (sess.id)}
+      {#each orderedSessions as sess (sess.id)}
         {@render tabChip(sess)}
       {/each}
     </div>
@@ -219,14 +210,6 @@
     align-items: center;
     gap: 0.25rem;
     overflow-x: auto;
-  }
-
-  .tab-group-sep {
-    width: 1px;
-    height: 1.25rem;
-    margin: 0 0.2rem;
-    background-color: var(--color-border-strong);
-    flex-shrink: 0;
   }
 
   .tab-item {

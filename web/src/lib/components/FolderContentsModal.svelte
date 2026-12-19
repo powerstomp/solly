@@ -15,7 +15,6 @@
     browseUserChildren,
     browseUserFolder,
     downloadBrowseFolder,
-    enqueueDownload,
   } from '$lib/api/generated/sdk.gen';
   import type {
     RemoteFileDto,
@@ -27,6 +26,7 @@
   import { toasts } from '$lib/stores/toast.svelte';
   import { transfersStore } from '$lib/stores/transfers.svelte';
   import { folderLeaf, formatAudioQuality, formatBytes, formatDuration } from '$lib/utils/format';
+  import { joinVirtPath } from '$lib/utils/path';
 
   interface Props {
     open: boolean;
@@ -409,59 +409,74 @@
     return `Saves into ${rootName}/ and ${previewParts.join(', ')}${suffix}`;
   }
 
-  function joinVirtPath(dir: string, filename: string): string {
-    if (!dir) return filename;
-    const sep = dir.includes('/') && !dir.includes('\\') ? '/' : '\\';
-    return dir.endsWith(sep) ? `${dir}${filename}` : `${dir}${sep}${filename}`;
-  }
-
   async function queueSelected(): Promise<void> {
     if (queueing || selectedStats.count === 0) return;
     queueing = true;
     try {
       let queuedCount = 0;
+      const fallbackReqs: Array<{
+        username: string;
+        virt_path: string;
+        size: number;
+        dest_subdir?: string;
+      }> = [];
+      let partialError = '';
+
       for (const sec of sections) {
         const chosen = sec.files.filter((f) => selectedKeys.has(selKey(sec.path, f.name)));
         if (chosen.length === 0) continue;
         const secDest = sectionDestSubdir(sec);
         if (!sec.usingFallback) {
-          const res = await unwrap(
-            downloadBrowseFolder({
-              path: { username },
-              body: {
-                folder_path: sec.path,
-                recursive: false,
-                files: chosen.map((f) => f.name),
-                ...(secDest ? { dest_subdir: secDest } : {}),
-              },
-            }),
-          );
-          queuedCount += (res.items ?? []).length;
-        } else {
-          for (const f of chosen) {
-            const hit = sec.fallbackHits.find((h) => h.filename === f.name);
-            await unwrap(
-              enqueueDownload({
+          try {
+            const res = await unwrap(
+              downloadBrowseFolder({
+                path: { username },
                 body: {
-                  username,
-                  virt_path: hit?.virt_path || joinVirtPath(sec.path, f.name),
-                  size: f.size,
+                  folder_path: sec.path,
+                  recursive: false,
+                  files: chosen.map((f) => f.name),
                   ...(secDest ? { dest_subdir: secDest } : {}),
                 },
               }),
             );
-            queuedCount += 1;
+            queuedCount += (res.items ?? []).length;
+          } catch (err) {
+            partialError = err instanceof Error ? err.message : 'Folder download failed';
+          }
+        } else {
+          for (const f of chosen) {
+            const hit = sec.fallbackHits.find((h) => h.filename === f.name);
+            fallbackReqs.push({
+              username,
+              virt_path: hit?.virt_path || joinVirtPath(sec.path, f.name),
+              size: f.size,
+              ...(secDest ? { dest_subdir: secDest } : {}),
+            });
           }
         }
       }
-      await transfersStore.refreshDirection('download');
-      toasts.success(
-        `Queued ${queuedCount} file${queuedCount === 1 ? '' : 's'} from ${leafName(resolvedPath)}`,
-      );
-      onQueued?.(queuedCount);
-      onClose();
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Folder download failed');
+
+      if (fallbackReqs.length > 0) {
+        queuedCount += await transfersStore.enqueueBatch(fallbackReqs, leafName(resolvedPath));
+      } else if (queuedCount > 0) {
+        await transfersStore.refreshDirection('download');
+        toasts.success(
+          `Queued ${queuedCount} file${queuedCount === 1 ? '' : 's'} from ${leafName(resolvedPath)}`,
+        );
+      }
+
+      if (partialError) {
+        toasts.error(
+          queuedCount > 0
+            ? `Queued ${queuedCount} files, but a folder failed: ${partialError}`
+            : partialError,
+        );
+        return;
+      }
+      if (queuedCount > 0) {
+        onQueued?.(queuedCount);
+        onClose();
+      }
     } finally {
       queueing = false;
     }

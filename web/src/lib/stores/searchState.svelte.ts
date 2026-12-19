@@ -27,8 +27,10 @@ export interface WishlistBundle {
   nextRunAt: string | undefined;
 }
 
-export function isWishlistSession(sess: Pick<SearchSessionDto, 'id'>): boolean {
-  return sess.id.startsWith('wishlist-');
+export function isWishlistSession(
+  sess: Pick<SearchSessionDto, 'id' | 'mode' | 'wishlist_id'>,
+): boolean {
+  return Boolean(sess.wishlist_id) || sess.mode === 'wishlist' || sess.id.startsWith('wishlist-');
 }
 
 export function normalizeQueryKey(query: string): string {
@@ -111,23 +113,31 @@ export class SearchStateStore {
     useSseEvent('search.updated', (ev) => {
       const list = this.sessionsRes.current;
       const idx = list.findIndex((s) => s.id === ev.search_id);
+      const evWishlistId = ev.wishlist_id;
+      const evMode = ev.mode;
       if (idx >= 0) {
         const next = list.slice();
+        const prev = next[idx]!;
         next[idx] = {
-          ...next[idx]!,
+          ...prev,
           hit_count: ev.hit_count,
           peer_count: ev.peer_count,
-          preferred_matches: ev.preferred_matches ?? next[idx]!.preferred_matches,
+          preferred_matches: ev.preferred_matches ?? prev.preferred_matches,
           revision: ev.revision,
           idle: ev.idle,
+          ...(evMode ? { mode: evMode } : {}),
+          ...(evWishlistId !== undefined ? { wishlist_id: evWishlistId || undefined } : {}),
         };
         this.sessionsRes.mutate(next);
       } else {
         void this.sessionsRes.refetch();
       }
 
-      if (ev.search_id.startsWith('wishlist-')) {
-        const wId = ev.search_id.slice('wishlist-'.length);
+      const wId =
+        evWishlistId ||
+        (idx >= 0 ? list[idx]!.wishlist_id : undefined) ||
+        (ev.search_id.startsWith('wishlist-') ? ev.search_id.slice('wishlist-'.length) : '');
+      if (wId) {
         const curBundle = this.wishlistsRes.current;
         const wIdx = curBundle.items.findIndex((w) => w.id === wId);
         if (wIdx >= 0) {
@@ -202,12 +212,20 @@ export class SearchStateStore {
   }
 
   upsertSession(sess: SearchSessionDto): void {
-    this.sessionsRes.mutate([sess, ...this.sessions.filter((s) => s.id !== sess.id)]);
+    const idx = this.sessions.findIndex((s) => s.id === sess.id);
+    if (idx >= 0) {
+      const next = this.sessions.slice();
+      next[idx] = sess;
+      this.sessionsRes.mutate(next);
+    } else {
+      this.sessionsRes.mutate([sess, ...this.sessions]);
+    }
     this.markSessionSeen(sess.id, sess.hit_count);
   }
 
   async closeSession(id: string): Promise<boolean> {
     try {
+      const target = this.sessions.find((s) => s.id === id);
       await unwrap(stopSearch({ path: { id } }));
       this.sessionsRes.mutate(this.sessions.filter((s) => s.id !== id));
       if (this.seenHits.current[id] !== undefined) {
@@ -215,13 +233,16 @@ export class SearchStateStore {
         delete next[id];
         this.seenHits.current = next;
       }
-      if (id.startsWith('wishlist-')) {
-        const wId = id.slice('wishlist-'.length);
+      const wId =
+        target?.wishlist_id || (id.startsWith('wishlist-') ? id.slice('wishlist-'.length) : '');
+      if (wId) {
         const curBundle = this.wishlistsRes.current;
         this.wishlistsRes.mutate({
           ...curBundle,
           items: curBundle.items.map((w) =>
-            w.id === wId ? { ...w, hit_count: 0, peer_count: 0, preferred_matches: 0 } : w,
+            w.id === wId
+              ? { ...w, session_id: '', hit_count: 0, peer_count: 0, preferred_matches: 0 }
+              : w,
           ),
         });
       }
@@ -235,7 +256,15 @@ export class SearchStateStore {
   async saveWishlist(body: CreateWishlistRequest): Promise<WishlistDto | null> {
     try {
       const dto = await unwrap(upsertWishlist({ body }));
-      await this.wishlistsRes.refetch();
+      const curBundle = this.wishlistsRes.current;
+      const idx = curBundle.items.findIndex((w) => w.id === dto.id);
+      if (idx >= 0) {
+        const nextItems = curBundle.items.slice();
+        nextItems[idx] = dto;
+        this.wishlistsRes.mutate({ ...curBundle, items: nextItems });
+      } else {
+        this.wishlistsRes.mutate({ ...curBundle, items: [...curBundle.items, dto] });
+      }
       return dto;
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to save wishlist');
@@ -259,24 +288,23 @@ export class SearchStateStore {
         ...curBundle,
         items: curBundle.items.filter((w) => w.id !== id),
       });
-      const sid = `wishlist-${id}`;
       const demoted = res.demoted_session;
       if (demoted) {
-        const nextSeen = { ...this.seenHits.current };
-        if (nextSeen[sid] !== undefined) {
-          nextSeen[demoted.id] = nextSeen[sid];
-          delete nextSeen[sid];
-          this.seenHits.current = nextSeen;
-        }
-        const replaced = this.sessions.some((s) => s.id === sid)
-          ? this.sessions.map((s) => (s.id === sid ? demoted : s))
+        const nextSessions = this.sessions.some(
+          (s) => s.id === demoted.id || s.wishlist_id === id || s.id === `wishlist-${id}`,
+        )
+          ? this.sessions.map((s) =>
+              s.id === demoted.id || s.wishlist_id === id || s.id === `wishlist-${id}`
+                ? demoted
+                : s,
+            )
           : [demoted, ...this.sessions];
-        this.sessionsRes.mutate(replaced);
+        this.sessionsRes.mutate(nextSessions);
         return { ok: true, demotedSession: demoted };
       }
-      if (this.sessions.some((s) => s.id === sid)) {
-        this.sessionsRes.mutate(this.sessions.filter((s) => s.id !== sid));
-      }
+      this.sessionsRes.mutate(
+        this.sessions.filter((s) => s.wishlist_id !== id && s.id !== `wishlist-${id}`),
+      );
       return { ok: true };
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to delete wishlist');
@@ -290,9 +318,13 @@ export class SearchStateStore {
   ): Promise<{ newActiveId?: string }> {
     const trimmed = query.trim();
     if (!trimmed) return {};
-    const existing = this.wishlistForQuery(trimmed);
+    const existing =
+      (sess?.wishlist_id ? this.wishlists.find((w) => w.id === sess.wishlist_id) : undefined) ??
+      this.wishlistForQuery(trimmed);
     if (existing) {
-      const demoteSession = Boolean(sess && sess.id === `wishlist-${existing.id}`);
+      const demoteSession = Boolean(
+        sess && (sess.wishlist_id === existing.id || sess.id === `wishlist-${existing.id}`),
+      );
       const res = await this.removeWishlist(existing.id, { demoteSession });
       if (res.ok) {
         toasts.push(`Removed "${existing.query}" from wishlists`, 'info');
@@ -310,19 +342,22 @@ export class SearchStateStore {
     if (created) {
       toasts.success(`Saved "${created.query}" to wishlists`);
       if (sess) {
-        await this.sessionsRes.refetch();
-        if (created.session_id) {
-          const nextSeen = { ...this.seenHits.current };
-          const oldSeen = nextSeen[sess.id];
-          if (oldSeen !== undefined) {
-            nextSeen[created.session_id] = oldSeen;
-            delete nextSeen[sess.id];
-            this.seenHits.current = nextSeen;
-          }
-          if (this.activeSearchId === sess.id) {
-            this.markSessionSeen(created.session_id, created.hit_count);
-            return { newActiveId: created.session_id };
-          }
+        // Update session in place so tab stays put with zero flicker or reorder.
+        const targetId = created.session_id || sess.id;
+        const nextSessions = this.sessions.map((s) =>
+          s.id === sess.id
+            ? {
+                ...s,
+                id: targetId,
+                mode: 'wishlist' as const,
+                wishlist_id: created.id,
+              }
+            : s,
+        );
+        this.sessionsRes.mutate(nextSessions);
+        if (this.activeSearchId === sess.id && targetId !== sess.id) {
+          this.markSessionSeen(targetId, created.hit_count);
+          return { newActiveId: targetId };
         }
       }
     }

@@ -2,9 +2,11 @@
   import { useInterval } from 'runed';
   import { SvelteSet } from 'svelte/reactivity';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
+  import Pencil from '@lucide/svelte/icons/pencil';
   import Play from '@lucide/svelte/icons/play';
   import Plus from '@lucide/svelte/icons/plus';
   import Trash2 from '@lucide/svelte/icons/trash-2';
+  import EmptyState from '$lib/components/EmptyState.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
   import { unwrap } from '$lib/api/client';
@@ -24,6 +26,9 @@
 
   let newQuery = $state('');
   let autoSearch = $state(true);
+  let editingWishlistId = $state('');
+  let editingQuery = $state('');
+  let editingAuto = $state(true);
   const busyKeys = new SvelteSet<string>();
   let addingWishlist = $state(false);
   let clearingHistory = $state(false);
@@ -39,7 +44,8 @@
   let history = $derived(searchState.history);
   let intervalSec = $derived(searchState.wishlistIntervalSec);
   let nextRunAt = $derived(searchState.wishlistNextRunAt);
-  let loading = $derived(searchState.wishlistsRes.loading && wishlists.length === 0);
+  let wishlistsLoading = $derived(searchState.wishlistsRes.loading && wishlists.length === 0);
+  let historyLoading = $derived(searchState.historyRes.loading && history.length === 0);
 
   let scheduleSummary = $derived.by(() => {
     if (intervalSec <= 0) return '';
@@ -62,6 +68,38 @@
       }
     } finally {
       addingWishlist = false;
+    }
+  }
+
+  function startEdit(w: WishlistDto): void {
+    editingWishlistId = w.id;
+    editingQuery = w.query;
+    editingAuto = w.auto_search;
+  }
+
+  function cancelEdit(): void {
+    editingWishlistId = '';
+  }
+
+  async function saveEdit(w: WishlistDto): Promise<void> {
+    const q = editingQuery.trim();
+    if (!q) return;
+    const key = `edit:${w.id}`;
+    if (busyKeys.has(key)) return;
+    busyKeys.add(key);
+    try {
+      const saved = await searchState.saveWishlist({
+        id: w.id,
+        query: q,
+        auto_search: editingAuto,
+        filter_json: w.filter_json,
+      });
+      if (saved) {
+        editingWishlistId = '';
+        toasts.success(`Updated wishlist "${saved.query}"`);
+      }
+    } finally {
+      busyKeys.delete(key);
     }
   }
 
@@ -175,15 +213,67 @@
           <span class="muted schedule-note tabular-nums">{scheduleSummary}</span>
         {/if}
       </header>
-      {#if loading}
+      {#if wishlistsLoading}
         <LoadingState title="Loading wishlists..." compact />
+      {:else if searchState.wishlistsRes.error && wishlists.length === 0}
+        <EmptyState
+          title="Failed to load wishlists"
+          hint={searchState.wishlistsRes.error instanceof Error
+            ? searchState.wishlistsRes.error.message
+            : 'Unable to reach daemon'}
+          alert
+        >
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            onclick={() => void searchState.wishlistsRes.refetch()}
+          >
+            Retry
+          </button>
+        </EmptyState>
+      {:else if wishlists.length === 0}
+        <EmptyState
+          title="No saved wishlists yet"
+          hint="Add a query above or heart a search tab."
+        />
       {:else}
         <ul class="item-list">
-          {#if wishlists.length === 0}
-            <li class="empty">No saved wishlists yet. Add a query above or heart a search tab.</li>
-          {:else}
-            {#each wishlists as w (w.id)}
-              <li class="item-row">
+          {#each wishlists as w (w.id)}
+            <li class="item-row">
+              {#if editingWishlistId === w.id}
+                <form
+                  class="edit-row"
+                  onsubmit={(e) => {
+                    e.preventDefault();
+                    void saveEdit(w);
+                  }}
+                >
+                  <input
+                    class="field field-sm grow"
+                    type="text"
+                    bind:value={editingQuery}
+                    aria-label="Edit wishlist query"
+                    disabled={busyKeys.has(`edit:${w.id}`)}
+                    onkeydown={(e) => {
+                      if (e.key === 'Escape') cancelEdit();
+                    }}
+                  />
+                  <label class="checkbox-label">
+                    <input type="checkbox" bind:checked={editingAuto} />
+                    Auto
+                  </label>
+                  <button
+                    type="submit"
+                    class="btn btn-sm btn-primary"
+                    disabled={!editingQuery.trim() || busyKeys.has(`edit:${w.id}`)}
+                  >
+                    Save
+                  </button>
+                  <button type="button" class="btn btn-sm btn-ghost" onclick={cancelEdit}>
+                    Cancel
+                  </button>
+                </form>
+              {:else}
                 <div class="item-main">
                   <div class="item-title-line">
                     <strong>{w.query}</strong>
@@ -196,6 +286,9 @@
                           : undefined}
                       >
                         {w.hit_count.toLocaleString()} hit{w.hit_count === 1 ? '' : 's'}
+                        {#if w.peer_count > 0}
+                          · {w.peer_count} peer{w.peer_count === 1 ? '' : 's'}
+                        {/if}
                         {#if w.preferred_matches > 0}
                           · {w.preferred_matches} match
                         {/if}
@@ -207,6 +300,12 @@
                     <time datetime={w.created_at} title={formatFullDateTime(w.created_at)}>
                       {formatDateTime(w.created_at)}
                     </time>
+                    {#if w.last_hit_at}
+                      · Last hit
+                      <time datetime={w.last_hit_at} title={formatFullDateTime(w.last_hit_at)}>
+                        {formatDateTime(w.last_hit_at)}
+                      </time>
+                    {/if}
                   </span>
                 </div>
                 <div class="item-actions">
@@ -219,6 +318,16 @@
                     onclick={() => toggleAuto(w)}
                   >
                     {w.auto_search ? 'Auto: On' : 'Auto: Off'}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-icon"
+                    title="Edit wishlist query"
+                    aria-label="Edit wishlist {w.query}"
+                    disabled={busyKeys.has(`del:${w.id}`)}
+                    onclick={() => startEdit(w)}
+                  >
+                    <Pencil size={12} />
                   </button>
                   <button
                     type="button"
@@ -249,9 +358,9 @@
                     {/if}
                   </button>
                 </div>
-              </li>
-            {/each}
-          {/if}
+              {/if}
+            </li>
+          {/each}
         </ul>
       {/if}
     </section>
@@ -273,58 +382,72 @@
           </button>
         {/if}
       </header>
-      {#if loading}
+      {#if historyLoading}
         <LoadingState title="Loading search history..." compact />
+      {:else if searchState.historyRes.error && history.length === 0}
+        <EmptyState
+          title="Failed to load search history"
+          hint={searchState.historyRes.error instanceof Error
+            ? searchState.historyRes.error.message
+            : 'Unable to reach daemon'}
+          alert
+        >
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            onclick={() => void searchState.historyRes.refetch()}
+          >
+            Retry
+          </button>
+        </EmptyState>
+      {:else if history.length === 0}
+        <EmptyState title="No search history yet" />
       {:else}
         <ul class="item-list">
-          {#if history.length === 0}
-            <li class="empty">No search history yet</li>
-          {:else}
-            {#each history as h (h.query)}
-              <li class="item-row">
-                <div class="item-main">
-                  <span>{h.query}</span>
-                  <time
-                    class="muted"
-                    datetime={h.last_used_at}
-                    title={formatFullDateTime(h.last_used_at)}
-                  >
-                    {formatDateTime(h.last_used_at)}
-                  </time>
-                </div>
-                <div class="item-actions">
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-primary btn-icon"
-                    title="Run search"
-                    aria-label="Run search for {h.query}"
-                    disabled={busyKeys.has(`h:${h.query}`) || busyKeys.has(`hdel:${h.query}`)}
-                    onclick={() => runHistoryQuery(h.query)}
-                  >
-                    {#if busyKeys.has(`h:${h.query}`)}
-                      <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
-                    {:else}
-                      <Play size={12} />
-                    {/if}
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-icon"
-                    title="Remove entry"
-                    aria-label="Remove history entry {h.query}"
-                    disabled={busyKeys.has(`hdel:${h.query}`)}
-                    onclick={() => removeHistory(h.query)}
-                  >
-                    {#if busyKeys.has(`hdel:${h.query}`)}
-                      <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
-                    {:else}
-                      <Trash2 size={12} />
-                    {/if}
-                  </button>
-                </div>
-              </li>
-            {/each}
-          {/if}
+          {#each history as h (h.query)}
+            <li class="item-row">
+              <div class="item-main">
+                <span>{h.query}</span>
+                <time
+                  class="muted"
+                  datetime={h.last_used_at}
+                  title={formatFullDateTime(h.last_used_at)}
+                >
+                  {formatDateTime(h.last_used_at)}
+                </time>
+              </div>
+              <div class="item-actions">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary btn-icon"
+                  title="Run search"
+                  aria-label="Run search for {h.query}"
+                  disabled={busyKeys.has(`h:${h.query}`) || busyKeys.has(`hdel:${h.query}`)}
+                  onclick={() => runHistoryQuery(h.query)}
+                >
+                  {#if busyKeys.has(`h:${h.query}`)}
+                    <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+                  {:else}
+                    <Play size={12} />
+                  {/if}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-icon"
+                  title="Remove entry"
+                  aria-label="Remove history entry {h.query}"
+                  disabled={busyKeys.has(`hdel:${h.query}`)}
+                  onclick={() => removeHistory(h.query)}
+                >
+                  {#if busyKeys.has(`hdel:${h.query}`)}
+                    <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+                  {:else}
+                    <Trash2 size={12} />
+                  {/if}
+                </button>
+              </div>
+            </li>
+          {/each}
         </ul>
       {/if}
     </section>
@@ -412,11 +535,12 @@
     flex-shrink: 0;
   }
 
-  .empty {
-    color: var(--color-text-dim);
-    font-size: 12px;
-    padding: 1.5rem;
-    text-align: center;
+  .edit-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+    width: 100%;
   }
 
   @media (max-width: 820px) {

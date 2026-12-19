@@ -65,11 +65,7 @@
         <div class="title-row">
           <h2 id="user-info-title" class="modal-title">{userInfoModal.username}</h2>
           {#if userInfoModal.peer}
-            <StatusBadge
-              kind="peer"
-              value={userInfoModal.peer.status ||
-                (userInfoModal.peer.online ? 'online' : 'offline')}
-            />
+            <StatusBadge kind="peer" value={userInfoModal.peer.status} />
           {/if}
         </div>
         {#if userInfoModal.peer}

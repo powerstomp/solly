@@ -1,3 +1,4 @@
+import { FiniteStateMachine } from 'runed';
 import {
   SSE_EVENT_TYPES,
   buildSseUrl,
@@ -8,15 +9,41 @@ import {
 import { auth } from './auth.svelte';
 
 export type SseConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
+type SseEvent = 'start' | 'open' | 'error' | 'retry' | 'stop';
 
 class SseStore {
-  state = $state<SseConnectionState>('disconnected');
+  readonly fsm = new FiniteStateMachine<SseConnectionState, SseEvent>('disconnected', {
+    disconnected: {
+      start: 'connecting',
+    },
+    connecting: {
+      open: 'connected',
+      error: 'reconnecting',
+      stop: 'disconnected',
+    },
+    connected: {
+      error: 'reconnecting',
+      stop: 'disconnected',
+      start: 'connecting',
+    },
+    reconnecting: {
+      retry: 'reconnecting',
+      start: 'connecting',
+      open: 'connected',
+      stop: 'disconnected',
+    },
+  });
+
   lastError = $state<string>('');
   private source: EventSource | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private attempt = 0;
   private active = false;
   private listeners = new Map<keyof SseEventMap, Set<SseListener<never>>>();
+
+  get state(): SseConnectionState {
+    return this.fsm.current;
+  }
 
   on<K extends keyof SseEventMap>(type: K, listener: SseListener<K>): () => void {
     let set = this.listeners.get(type);
@@ -57,7 +84,8 @@ class SseStore {
       this.reconnectTimer = null;
     }
     this.disconnectSource();
-    this.state = 'disconnected';
+    this.lastError = '';
+    this.fsm.send('stop');
   }
 
   private disconnectSource(): void {
@@ -72,7 +100,11 @@ class SseStore {
       return;
     }
     this.disconnectSource();
-    this.state = this.attempt > 0 ? 'reconnecting' : 'connecting';
+    if (this.attempt > 0) {
+      this.fsm.send('retry');
+    } else {
+      this.fsm.send('start');
+    }
     this.lastError = '';
 
     const es = new EventSource(buildSseUrl(auth.token));
@@ -80,8 +112,8 @@ class SseStore {
 
     es.onopen = () => {
       this.attempt = 0;
-      this.state = 'connected';
       this.lastError = '';
+      this.fsm.send('open');
     };
 
     for (const evType of SSE_EVENT_TYPES) {
@@ -102,8 +134,8 @@ class SseStore {
       if (!this.active) {
         return;
       }
-      this.state = 'reconnecting';
       this.lastError = 'SSE connection lost';
+      this.fsm.send('error');
       const delay = Math.min(15000, 1000 * 2 ** Math.min(this.attempt, 4));
       this.attempt++;
       this.reconnectTimer = setTimeout(() => {

@@ -262,9 +262,33 @@
 
   {#if loading}
     <LoadingState title="Loading shared directories..." />
+  {:else if (sharesRes.error || configRes.error) && !draft && !sharesRes.current}
+    <EmptyState
+      title="Failed to load shares"
+      hint={(sharesRes.error || configRes.error) instanceof Error
+        ? (sharesRes.error || configRes.error)?.message
+        : 'Unable to reach daemon'}
+      alert
+    >
+      <button
+        type="button"
+        class="btn btn-primary"
+        onclick={() => {
+          void sharesRes.refetch();
+          void configRes.refetch();
+        }}
+      >
+        Retry
+      </button>
+    </EmptyState>
   {:else}
     <div class="shares-scroll">
       <div class="shares-shell">
+        {#if summary.error}
+          <div class="error-banner" role="alert">
+            Last share scan failed: {summary.error}
+          </div>
+        {/if}
         <div class="stats-grid">
           <div class="panel stat-card">
             <span class="stat-label">Shared Files</span>

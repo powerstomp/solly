@@ -76,10 +76,14 @@ class UserInfoModalStore {
       }
     }
 
-    await this.refreshLiveInfo(clean, seq);
+    await this.refreshLiveInfo(clean, seq, false);
   }
 
-  private async refreshLiveInfo(targetUser: string, seq: number): Promise<void> {
+  private async refreshLiveInfo(
+    targetUser: string,
+    seq: number,
+    notifyOnError: boolean,
+  ): Promise<void> {
     this.refreshingInfo = true;
     try {
       const live = await unwrap(requestPeerInfo({ path: { username: targetUser } }));
@@ -88,8 +92,10 @@ class UserInfoModalStore {
       if (live.has_picture && !this.pictureUrl) {
         void this.loadPicture(targetUser, seq);
       }
-    } catch {
-      // Live peer info fails harmlessly when disconnected or peer is offline.
+    } catch (err) {
+      if (seq === this.openSeq && notifyOnError) {
+        toasts.error(err instanceof Error ? err.message : 'Failed to refresh peer info');
+      }
     } finally {
       if (seq === this.openSeq) {
         this.refreshingInfo = false;
@@ -99,12 +105,16 @@ class UserInfoModalStore {
 
   async refreshInfo(): Promise<void> {
     if (!this.username || this.refreshingInfo) return;
-    await this.refreshLiveInfo(this.username, this.openSeq);
+    await this.refreshLiveInfo(this.username, this.openSeq, true);
   }
 
   close(): void {
     this.openSeq++;
     this.isOpen = false;
+    this.loading = false;
+    this.refreshingInfo = false;
+    this.error = '';
+    this.peer = null;
     this.clearPicture();
   }
 

@@ -1,15 +1,21 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { resource, TextareaAutosize, watch } from 'runed';
   import HardDrive from '@lucide/svelte/icons/hard-drive';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
   import Save from '@lucide/svelte/icons/save';
+  import Trash2 from '@lucide/svelte/icons/trash-2';
+  import Upload from '@lucide/svelte/icons/upload';
+  import User from '@lucide/svelte/icons/user';
+  import EmptyState from '$lib/components/EmptyState.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
   import RankingEditor from '$lib/components/RankingEditor.svelte';
   import { unwrap } from '$lib/api/client';
   import { getConfig, patchConfig } from '$lib/api/generated/sdk.gen';
-  import type { ConfigPatchRequest, ConfigView, ShareDir } from '$lib/api/generated/types.gen';
+  import type { ConfigPatchRequest, ConfigView } from '$lib/api/generated/types.gen';
+  import { auth } from '$lib/stores/auth.svelte';
   import { uiPrefs } from '$lib/stores/preferences.svelte';
   import {
     createDefaultRankConfig,
@@ -37,12 +43,105 @@
   let autoJoinText = $state('');
   let originsText = $state('');
   let descEl = $state<HTMLTextAreaElement | undefined>();
+  let picInputEl = $state<HTMLInputElement | undefined>();
+  let picUrl = $state('');
+  let picBusy = $state(false);
   let saving = $state(false);
+
+  function clearPicUrl(): void {
+    if (picUrl) {
+      URL.revokeObjectURL(picUrl);
+      picUrl = '';
+    }
+  }
+
+  async function loadOwnPicture(): Promise<void> {
+    clearPicUrl();
+    if (!draft?.user_info_picture) return;
+    try {
+      const headers: Record<string, string> = {};
+      if (auth.token.trim()) headers['Authorization'] = `Bearer ${auth.token.trim()}`;
+      const res = await fetch('/api/v1/config/picture', { headers });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      picUrl = URL.createObjectURL(blob);
+    } catch {
+      // Optional preview; missing picture is fine.
+    }
+  }
+
+  async function handlePictureUpload(event: Event): Promise<void> {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file || picBusy) return;
+    picBusy = true;
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': file.type || 'application/octet-stream',
+      };
+      if (auth.token.trim()) headers['Authorization'] = `Bearer ${auth.token.trim()}`;
+      const res = await fetch('/api/v1/config/picture', {
+        method: 'POST',
+        headers,
+        body: file,
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => null)) as {
+          detail?: string;
+          title?: string;
+        } | null;
+        throw new Error(body?.detail || body?.title || `Upload failed (${res.status})`);
+      }
+      const updated = (await res.json()) as ConfigView;
+      configRes.mutate(updated);
+      if (draft) draft.user_info_picture = updated.user_info_picture;
+      await loadOwnPicture();
+      toasts.success('Profile picture updated (resized & metadata stripped)');
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to upload profile picture');
+    } finally {
+      picBusy = false;
+    }
+  }
+
+  async function handleRemovePicture(): Promise<void> {
+    if (picBusy) return;
+    picBusy = true;
+    try {
+      const headers: Record<string, string> = {};
+      if (auth.token.trim()) headers['Authorization'] = `Bearer ${auth.token.trim()}`;
+      const res = await fetch('/api/v1/config/picture', {
+        method: 'DELETE',
+        headers,
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => null)) as {
+          detail?: string;
+          title?: string;
+        } | null;
+        throw new Error(body?.detail || body?.title || `Delete failed (${res.status})`);
+      }
+      const updated = (await res.json()) as ConfigView;
+      configRes.mutate(updated);
+      if (draft) draft.user_info_picture = updated.user_info_picture;
+      clearPicUrl();
+      toasts.success('Profile picture removed');
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to remove profile picture');
+    } finally {
+      picBusy = false;
+    }
+  }
 
   new TextareaAutosize({
     element: () => descEl,
     input: () => draft?.user_info_description ?? '',
     maxHeight: 220,
+  });
+
+  onDestroy(() => {
+    clearPicUrl();
   });
 
   function hydrate(cfg: ConfigView): void {
@@ -52,6 +151,7 @@
     clearPassword = false;
     autoJoinText = (cfg.auto_join_rooms ?? []).join(', ');
     originsText = (cfg.allowed_origins ?? []).join(', ');
+    void loadOwnPicture();
   }
 
   const configRes = resource(
@@ -97,8 +197,6 @@
         incomplete_dir: draft.incomplete_dir,
         max_search_results: Number(draft.max_search_results),
         min_search_chars: Number(draft.min_search_chars),
-        search_enabled: draft.search_enabled,
-        reveal_buddy_shares: draft.reveal_buddy_shares,
         upload_slots: Number(draft.upload_slots),
         max_download_speed_kbps: Number(draft.max_download_speed_kbps),
         max_upload_speed_kbps: Number(draft.max_upload_speed_kbps),
@@ -113,20 +211,11 @@
         download_path_template: draft.download_path_template,
         search_rank_spec: serializeRankSpec(rankDraft),
         search_rank_cutoff: rankDraft.matchCutoff,
-        auto_buddy_on_download:
-          draft.auto_buddy_on_download as ConfigPatchRequest['auto_buddy_on_download'],
+        auto_buddy_on_download: draft.auto_buddy_on_download,
         auto_buddy_note: draft.auto_buddy_note ?? '',
-        rescan_on_startup: draft.rescan_on_startup,
         auto_connect: draft.auto_connect,
         auto_join_rooms: splitCommaList(autoJoinText),
         user_info_description: draft.user_info_description ?? '',
-        user_info_picture: draft.user_info_picture ?? '',
-        share_filters: draft.share_filters ?? [],
-        shares: (draft.shares ?? []).map((s): ShareDir => ({
-          virtual_name: s.virtual_name.trim(),
-          path: s.path.trim(),
-          buddy_only: Boolean(s.buddy_only),
-        })),
       };
 
       if (clearPassword) {
@@ -495,6 +584,52 @@
               <span>Allowed Origins (comma-separated)</span>
               <input class="field" type="text" bind:value={originsText} />
             </label>
+            <div class="fg">
+              <span>Profile Picture</span>
+              <div class="pic-row">
+                {#if picUrl}
+                  <img class="pic-preview" src={picUrl} alt="Your avatar" />
+                {:else}
+                  <span class="pic-fallback" aria-hidden="true"><User size={18} /></span>
+                {/if}
+                <div class="pic-actions">
+                  <input
+                    bind:this={picInputEl}
+                    type="file"
+                    accept="image/jpeg,image/png,image/gif"
+                    class="sr-only"
+                    onchange={handlePictureUpload}
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={picBusy}
+                    onclick={() => picInputEl?.click()}
+                  >
+                    {#if picBusy}
+                      <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+                    {:else}
+                      <Upload size={12} />
+                    {/if}
+                    Upload Image
+                  </button>
+                  {#if draft.user_info_picture}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-danger"
+                      disabled={picBusy}
+                      onclick={handleRemovePicture}
+                    >
+                      <Trash2 size={12} />
+                      Remove
+                    </button>
+                  {/if}
+                  <span class="muted pic-hint">
+                    Resized to 512px and metadata stripped on the daemon.
+                  </span>
+                </div>
+              </div>
+            </div>
             <label class="fg">
               <span>User Info Description</span>
               <textarea
@@ -506,6 +641,25 @@
           </fieldset>
         </div>
       </form>
+    {:else if configRes.error}
+      <div class="settings-grid">
+        <div class="settings-col">
+          {@render displayFieldset()}
+        </div>
+        <div class="settings-col">
+          <EmptyState
+            title="Failed to load daemon configuration"
+            hint={configRes.error instanceof Error
+              ? configRes.error.message
+              : 'Unable to reach daemon'}
+            alert
+          >
+            <button type="button" class="btn btn-primary" onclick={() => void configRes.refetch()}>
+              Retry
+            </button>
+          </EmptyState>
+        </div>
+      </div>
     {:else}
       <div class="settings-grid">
         <div class="settings-col">
@@ -525,6 +679,42 @@
     min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
+  }
+
+  .pic-row {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+  }
+
+  .pic-preview,
+  .pic-fallback {
+    width: 3rem;
+    height: 3rem;
+    border-radius: var(--radius-sm);
+    object-fit: cover;
+    border: 1px solid var(--color-border);
+    flex-shrink: 0;
+  }
+
+  .pic-fallback {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background-color: var(--color-surface);
+    color: var(--color-text-dim);
+  }
+
+  .pic-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .pic-hint {
+    width: 100%;
+    font-size: 11.5px;
   }
 
   .settings-grid {

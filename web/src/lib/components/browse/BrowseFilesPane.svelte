@@ -2,6 +2,7 @@
   import Download from '@lucide/svelte/icons/download';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
+  import EmptyState from '$lib/components/EmptyState.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import type { BrowseSearchHitDto, RemoteFileDto } from '$lib/api/generated/types.gen';
   import { formatAudioQuality, formatBytes, formatDuration } from '$lib/utils/format';
@@ -10,6 +11,7 @@
     treeSearchQuery: string;
     searchMatches: BrowseSearchHitDto[];
     searchLoading: boolean;
+    searchError?: unknown;
     currentPath: string;
     currentFolderName: string;
     files: RemoteFileDto[];
@@ -20,12 +22,14 @@
     onOpenSearchFolder: (folderPath: string) => void;
     onDownloadSearchHit: (hit: BrowseSearchHitDto) => void;
     onDownloadFile: (file: RemoteFileDto) => void;
+    onRetrySearch?: () => void;
   }
 
   let {
     treeSearchQuery,
     searchMatches,
     searchLoading,
+    searchError,
     currentPath,
     currentFolderName,
     files,
@@ -36,6 +40,7 @@
     onOpenSearchFolder,
     onDownloadSearchHit,
     onDownloadFile,
+    onRetrySearch,
   }: Props = $props();
 </script>
 
@@ -112,20 +117,34 @@
       </div>
     {/snippet}
 
-    <DataTable
-      rows={searchMatches}
-      rowKey={(m) => `${m.folder_path}\0${m.file.name}`}
-      loading={searchLoading}
-      loadingText="Searching cached share list..."
-      mobileCard={matchMobileCard}
-      columns={[
-        { key: 'name', label: 'File / Folder', width: '58%', cell: matchFileCell },
-        { key: 'quality', label: 'Quality', width: '20%', cell: matchQualCell },
-        { key: 'size', label: 'Size', align: 'right', width: '14%', cell: matchSizeCell },
-        { key: 'dl', label: '', align: 'right', width: '44px', cell: matchDlCell },
-      ] satisfies Array<TableColumn<BrowseSearchHitDto>>}
-      emptyText="No matching files found in cached shares"
-    />
+    {#if searchError && searchMatches.length === 0}
+      <EmptyState
+        title="Share search failed"
+        hint={searchError instanceof Error ? searchError.message : 'Unable to search cached shares'}
+        alert
+      >
+        {#if onRetrySearch}
+          <button type="button" class="btn btn-sm btn-primary" onclick={onRetrySearch}>
+            Retry
+          </button>
+        {/if}
+      </EmptyState>
+    {:else}
+      <DataTable
+        rows={searchMatches}
+        rowKey={(m) => `${m.folder_path}\0${m.file.name}`}
+        loading={searchLoading}
+        loadingText="Searching cached share list..."
+        mobileCard={matchMobileCard}
+        columns={[
+          { key: 'name', label: 'File / Folder', width: '58%', cell: matchFileCell },
+          { key: 'quality', label: 'Quality', width: '20%', cell: matchQualCell },
+          { key: 'size', label: 'Size', align: 'right', width: '14%', cell: matchSizeCell },
+          { key: 'dl', label: '', align: 'right', width: '44px', cell: matchDlCell },
+        ] satisfies Array<TableColumn<BrowseSearchHitDto>>}
+        emptyText="No matching files found in cached shares"
+      />
+    {/if}
   {:else}
     <div class="files-head">
       <span class="files-folder-name" title={currentPath}>{currentFolderName}</span>
