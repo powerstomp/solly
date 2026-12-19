@@ -6,25 +6,24 @@
     "dev": "bun --bun vite dev",
     "build": "bun --bun vite build",
     "preview": "bun --bun vite preview",
-    "gen:api": "bunx openapi-ts",
-    "fmt": "bun fmt src/App.svelte src/main.ts src/app.css src/routes src/lib/components src/lib/stores src/lib/utils src/lib/api/client.ts src/lib/api/clientHelpers.ts src/lib/api/sse.ts tests vite.config.ts openapi-ts.config.ts",
-    "fmt:check": "bun fmt --check src/App.svelte src/main.ts src/app.css src/routes src/lib/components src/lib/stores src/lib/utils src/lib/api/client.ts src/lib/api/clientHelpers.ts src/lib/api/sse.ts tests vite.config.ts openapi-ts.config.ts",
-    "lint": "bunx oxlint src tests",
-    "typecheck": "bun check && bunx svelte-check --tsconfig ./tsconfig.json",
-    "verify": "bun fmt --check && bun check && bunx oxlint src tests && bunx svelte-check --tsconfig ./tsconfig.json && bun test"
+    "gen:api": "bun --bun x openapi-ts",
+    "fmt": "bun fmt",
+    "fmt:check": "bun fmt --no-script --check",
+    "lint": "bun lint --no-script --flavor=oxlint --type-aware",
+    "typecheck": "bun check && bun --bun x svelte-check --tsconfig ./tsconfig.json",
+    "verify": "bun fmt --no-script --check && bun lint --no-script --flavor=oxlint --type-aware --type-check && bun --bun x svelte-check --tsconfig ./tsconfig.json && bun test"
   },
   "dependencies": {
-    "@lucide/svelte": "^1.87.0",
+    "@lucide/svelte": "^1.94.0",
     "runed": "^0.38.0",
-    "svelte": "^5.60.2"
+    "svelte": "^5.61.1"
   },
   "devDependencies": {
     "@hey-api/openapi-ts": "^0.99.0",
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
-    "@types/bun": "^1.4.5",
-    "oxlint": "^1.96.0",
-    "svelte-check": "^4.7.9",
+    "@types/bun": "^1.5.0",
+    "svelte-check": "^4.8.1",
     "typescript": "^6",
-    "vite": "^8.4.1"
+    "vite": "^8.4.4"
   }
 }
