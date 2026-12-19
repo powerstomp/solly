@@ -245,7 +245,7 @@ export function extractLegacySearchRank(raw: unknown): SearchRankConfig | null {
   if (!raw || typeof raw !== 'object') return null;
   const candidate = (raw as { searchRank?: unknown }).searchRank;
   if (!candidate || typeof candidate !== 'object') return null;
-  return normalizeRankConfig(candidate as Partial<SearchRankConfig>);
+  return normalizeRankConfig(candidate);
 }
 
 export function parsePreferredFormats(raw: string): string[] {

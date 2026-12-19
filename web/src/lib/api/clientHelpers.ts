@@ -12,7 +12,7 @@ export class ApiError extends Error {
   }
 }
 
-export function isAbortError(err: unknown): boolean {
+export function isAbortError(err: unknown): err is Error {
   if (!err || typeof err !== 'object') {
     return false;
   }
