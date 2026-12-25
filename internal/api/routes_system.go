@@ -7,6 +7,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 
 	"github.com/powerstomp/solly/internal/config"
+	"github.com/powerstomp/solly/internal/events"
 )
 
 type healthOutput struct {
@@ -73,7 +74,7 @@ func registerSystemRoutes(api huma.API, deps Dependencies) {
 		if deps.Conn != nil {
 			st = deps.Conn.Status(ctx)
 		} else {
-			st = StatusSnapshot{State: "disconnected"}
+			st = StatusSnapshot{State: events.ConnDisconnected}
 		}
 		if deps.Shares != nil && st.SharesCount == 0 {
 			sh := deps.Shares.Summary(ctx)
@@ -97,6 +98,7 @@ func registerSystemRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodPost,
 		Path:        "/api/v1/connection/connect",
 		Summary:     "Connect to the Soulseek server",
+		Errors:      []int{http.StatusServiceUnavailable},
 		Tags:        []string{"System"},
 	}, func(ctx context.Context, _ *struct{}) (*statusMessageOutput, error) {
 		if deps.Conn == nil {
@@ -113,6 +115,7 @@ func registerSystemRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodPost,
 		Path:        "/api/v1/connection/disconnect",
 		Summary:     "Disconnect from the Soulseek server",
+		Errors:      []int{http.StatusServiceUnavailable},
 		Tags:        []string{"System"},
 	}, func(ctx context.Context, _ *struct{}) (*statusMessageOutput, error) {
 		if deps.Conn == nil {
@@ -146,6 +149,7 @@ func registerSystemRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodPut,
 		Path:        "/api/v1/config",
 		Summary:     "Validate, save, and apply full daemon configuration",
+		Errors:      []int{http.StatusBadRequest, http.StatusServiceUnavailable},
 		Tags:        []string{"Config"},
 	}, func(ctx context.Context, in *updateConfigInput) (*configOutput, error) {
 		if deps.Config == nil {
@@ -163,6 +167,7 @@ func registerSystemRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodPatch,
 		Path:        "/api/v1/config",
 		Summary:     "Partially update, save, and apply daemon configuration",
+		Errors:      []int{http.StatusBadRequest, http.StatusServiceUnavailable},
 		Tags:        []string{"Config"},
 	}, func(ctx context.Context, in *patchConfigInput) (*configOutput, error) {
 		if deps.Config == nil {
@@ -180,6 +185,7 @@ func registerSystemRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodGet,
 		Path:        "/api/v1/config/picture",
 		Summary:     "Get the daemon's normalized profile picture",
+		Errors:      []int{http.StatusNotFound, http.StatusServiceUnavailable},
 		Tags:        []string{"Config"},
 	}, func(ctx context.Context, _ *struct{}) (*huma.StreamResponse, error) {
 		pps, ok := deps.Config.(ProfilePictureService)
@@ -207,6 +213,7 @@ func registerSystemRoutes(api huma.API, deps Dependencies) {
 		Path:         "/api/v1/config/picture",
 		Summary:      "Upload, validate, resize, and store the daemon's profile picture",
 		MaxBodyBytes: 8 << 20,
+		Errors:       []int{http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusServiceUnavailable},
 		Tags:         []string{"Config"},
 	}, func(ctx context.Context, in *uploadProfilePictureInput) (*configOutput, error) {
 		pps, ok := deps.Config.(ProfilePictureService)
@@ -264,9 +271,6 @@ func registerShareRoutes(api huma.API, deps Dependencies) {
 			return nil, mapErr(ErrUnavailable)
 		}
 		summary := deps.Shares.Summary(ctx)
-		if summary.Roots == nil {
-			summary.Roots = []config.ShareDir{}
-		}
 		return &sharesOutput{Body: summary}, nil
 	})
 
@@ -275,6 +279,7 @@ func registerShareRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodPost,
 		Path:        "/api/v1/shares/rescan",
 		Summary:     "Trigger a local share catalog rescan",
+		Errors:      []int{http.StatusConflict, http.StatusServiceUnavailable},
 		Tags:        []string{"Shares"},
 	}, func(ctx context.Context, in *rescanSharesInput) (*statusMessageOutput, error) {
 		if deps.Shares == nil {
@@ -290,12 +295,6 @@ func registerShareRoutes(api huma.API, deps Dependencies) {
 func redactConfig(cfg config.Config) ConfigView {
 	view := cfg.Clone()
 	hasPass := view.Password != ""
-	if view.Shares == nil {
-		view.Shares = []config.ShareDir{}
-	}
-	if view.ShareFilters == nil {
-		view.ShareFilters = []string{}
-	}
 	return ConfigView{
 		ServerAddr:              view.ServerAddr,
 		Username:                view.Username,

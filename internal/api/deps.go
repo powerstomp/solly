@@ -21,23 +21,41 @@ var (
 	ErrTimeout      = errors.New("timeout")
 )
 
+// PeerStatus identifies a peer's Soulseek availability status on the wire.
+type PeerStatus string
+
+const (
+	PeerStatusOnline  PeerStatus = "online"
+	PeerStatusAway    PeerStatus = "away"
+	PeerStatusOffline PeerStatus = "offline"
+	PeerStatusUnknown PeerStatus = "unknown"
+)
+
+// ChatKind identifies whether a chat message is from a room or private chat.
+type ChatKind string
+
+const (
+	ChatKindRoom ChatKind = "room"
+	ChatKindPM   ChatKind = "pm"
+)
+
 // StatusSnapshot summarizes daemon runtime and Soulseek network state.
 type StatusSnapshot struct {
-	State            string `json:"state" enum:"disconnected,connecting,handshaking,online,reconnecting,auth_failed,shutting_down,unknown"`
-	Online           bool   `json:"online"`
-	Username         string `json:"username,omitempty"`
-	ServerAddr       string `json:"server_addr,omitempty"`
-	ListenPort       uint16 `json:"listen_port,omitempty"`
-	NeedSetup        bool   `json:"need_setup"`
-	SharesCount      int    `json:"shares_count"`
-	SharesScanning   bool   `json:"shares_scanning"`
-	ActiveDownloads  int    `json:"active_downloads"`
-	ActiveUploads    int    `json:"active_uploads"`
-	ErroredDownloads int    `json:"errored_downloads"`
-	ErroredUploads   int    `json:"errored_uploads"`
-	DownloadBps      uint64 `json:"download_bps"`
-	UploadBps        uint64 `json:"upload_bps"`
-	Error            string `json:"error,omitempty"`
+	State            events.ConnState `json:"state" enum:"disconnected,connecting,handshaking,online,reconnecting,auth_failed,shutting_down,unknown"`
+	Online           bool             `json:"online"`
+	Username         string           `json:"username,omitempty"`
+	ServerAddr       string           `json:"server_addr,omitempty"`
+	ListenPort       uint16           `json:"listen_port,omitempty"`
+	NeedSetup        bool             `json:"need_setup"`
+	SharesCount      int              `json:"shares_count"`
+	SharesScanning   bool             `json:"shares_scanning"`
+	ActiveDownloads  int              `json:"active_downloads"`
+	ActiveUploads    int              `json:"active_uploads"`
+	ErroredDownloads int              `json:"errored_downloads"`
+	ErroredUploads   int              `json:"errored_uploads"`
+	DownloadBps      uint64           `json:"download_bps"`
+	UploadBps        uint64           `json:"upload_bps"`
+	Error            string           `json:"error,omitempty"`
 }
 
 // ConfigView exposes configuration with password redacted.
@@ -48,8 +66,8 @@ type ConfigView struct {
 	PasswordSet             bool              `json:"password_set"`
 	ListenPort              uint16            `json:"listen_port"`
 	HTTPListenAddr          string            `json:"http_listen_addr"`
-	HTTPAuthToken           string            `json:"http_auth_token,omitempty"`
-	AllowedOrigins          []string          `json:"allowed_origins,omitempty"`
+	HTTPAuthToken           string            `json:"http_auth_token"`
+	AllowedOrigins          []string          `json:"allowed_origins"`
 	DataDir                 string            `json:"data_dir"`
 	DownloadDir             string            `json:"download_dir"`
 	IncompleteDir           string            `json:"incomplete_dir"`
@@ -72,12 +90,12 @@ type ConfigView struct {
 	SearchRankSpec          string            `json:"search_rank_spec"`
 	SearchRankCutoff        int               `json:"search_rank_cutoff"`
 	AutoBuddyOnDownload     string            `json:"auto_buddy_on_download" enum:"off,enqueue,complete"`
-	AutoBuddyNote           string            `json:"auto_buddy_note,omitempty"`
+	AutoBuddyNote           string            `json:"auto_buddy_note"`
 	RescanOnStartup         bool              `json:"rescan_on_startup"`
 	AutoConnect             bool              `json:"auto_connect"`
-	AutoJoinRooms           []string          `json:"auto_join_rooms,omitempty"`
-	UserInfoDescription     string            `json:"user_info_description,omitempty"`
-	UserInfoPicture         string            `json:"user_info_picture,omitempty"`
+	AutoJoinRooms           []string          `json:"auto_join_rooms"`
+	UserInfoDescription     string            `json:"user_info_description"`
+	UserInfoPicture         string            `json:"user_info_picture"`
 	ShareFilters            []string          `json:"share_filters"`
 	Shares                  []config.ShareDir `json:"shares"`
 }
@@ -90,8 +108,8 @@ type ConfigUpdateRequest struct {
 	ClearPassword           bool              `json:"clear_password,omitempty"`
 	ListenPort              uint16            `json:"listen_port"`
 	HTTPListenAddr          string            `json:"http_listen_addr"`
-	HTTPAuthToken           string            `json:"http_auth_token,omitempty"`
-	AllowedOrigins          []string          `json:"allowed_origins,omitempty"`
+	HTTPAuthToken           string            `json:"http_auth_token"`
+	AllowedOrigins          []string          `json:"allowed_origins"`
 	DataDir                 string            `json:"data_dir"`
 	DownloadDir             string            `json:"download_dir"`
 	IncompleteDir           string            `json:"incomplete_dir"`
@@ -114,12 +132,12 @@ type ConfigUpdateRequest struct {
 	SearchRankSpec          string            `json:"search_rank_spec,omitempty"`
 	SearchRankCutoff        int               `json:"search_rank_cutoff,omitempty"`
 	AutoBuddyOnDownload     string            `json:"auto_buddy_on_download,omitempty" enum:",off,enqueue,complete"`
-	AutoBuddyNote           string            `json:"auto_buddy_note,omitempty"`
+	AutoBuddyNote           string            `json:"auto_buddy_note"`
 	RescanOnStartup         bool              `json:"rescan_on_startup"`
 	AutoConnect             bool              `json:"auto_connect"`
-	AutoJoinRooms           []string          `json:"auto_join_rooms,omitempty"`
-	UserInfoDescription     string            `json:"user_info_description,omitempty"`
-	UserInfoPicture         string            `json:"user_info_picture,omitempty"`
+	AutoJoinRooms           []string          `json:"auto_join_rooms"`
+	UserInfoDescription     string            `json:"user_info_description"`
+	UserInfoPicture         string            `json:"user_info_picture"`
 	ShareFilters            []string          `json:"share_filters"`
 	Shares                  []config.ShareDir `json:"shares"`
 }
@@ -334,63 +352,63 @@ type SharesSummary struct {
 	FileCount          int               `json:"file_count"`
 	TotalSize          uint64            `json:"total_size"`
 	Scanning           bool              `json:"scanning"`
-	LastScanAt         *time.Time        `json:"last_scan_at,omitempty"`
+	LastScanAt         time.Time         `json:"last_scan_at,omitzero"`
 	LastScanDurationMs int64             `json:"last_scan_duration_ms,omitempty"`
 	Error              string            `json:"error,omitempty"`
 }
 
 // RuntimeDiagnosticsDTO exposes daemon network, search, cache, and Go runtime metrics.
 type RuntimeDiagnosticsDTO struct {
-	State               string     `json:"state"`
-	ListenPort          uint16     `json:"listen_port"`
-	ActivePeers         int        `json:"active_peers"`
-	HasDistribParent    bool       `json:"has_distrib_parent"`
-	IsServerParent      bool       `json:"is_server_parent"`
-	DistribBranchLevel  int32      `json:"distrib_branch_level"`
-	DistribBranchRoot   string     `json:"distrib_branch_root,omitempty"`
-	DistribChildren     int        `json:"distrib_children"`
-	InboundQueriesPerS  float64    `json:"inbound_queries_per_sec"`
-	InboundQueriesTotal uint64     `json:"inbound_queries_total"`
-	InboundRepliesTotal uint64     `json:"inbound_replies_total"`
-	InboundDroppedTotal uint64     `json:"inbound_dropped_total"`
-	InboundSkippedTotal uint64     `json:"inbound_skipped_total"`
-	EventsDroppedTotal  uint64     `json:"events_dropped_total"`
-	SearchEvalQueue     int        `json:"search_eval_queue"`
-	SearchSendQueue     int        `json:"search_send_queue"`
-	SearchSessions      int        `json:"search_sessions"`
-	BrowseCacheUsers    int        `json:"browse_cache_users"`
-	BrowseCacheBytes    int64      `json:"browse_cache_bytes"`
-	WishlistIntervalSec int        `json:"wishlist_interval_sec"`
-	NextWishlistAt      *time.Time `json:"next_wishlist_at,omitempty"`
-	LastScanDurationMs  int64      `json:"last_scan_duration_ms,omitempty"`
-	Goroutines          int        `json:"goroutines"`
-	HeapAllocBytes      uint64     `json:"heap_alloc_bytes"`
+	State               string    `json:"state"`
+	ListenPort          uint16    `json:"listen_port"`
+	ActivePeers         int       `json:"active_peers"`
+	HasDistribParent    bool      `json:"has_distrib_parent"`
+	IsServerParent      bool      `json:"is_server_parent"`
+	DistribBranchLevel  int32     `json:"distrib_branch_level"`
+	DistribBranchRoot   string    `json:"distrib_branch_root,omitempty"`
+	DistribChildren     int       `json:"distrib_children"`
+	InboundQueriesPerS  float64   `json:"inbound_queries_per_sec"`
+	InboundQueriesTotal uint64    `json:"inbound_queries_total"`
+	InboundRepliesTotal uint64    `json:"inbound_replies_total"`
+	InboundDroppedTotal uint64    `json:"inbound_dropped_total"`
+	InboundSkippedTotal uint64    `json:"inbound_skipped_total"`
+	EventsDroppedTotal  uint64    `json:"events_dropped_total"`
+	SearchEvalQueue     int       `json:"search_eval_queue"`
+	SearchSendQueue     int       `json:"search_send_queue"`
+	SearchSessions      int       `json:"search_sessions"`
+	BrowseCacheUsers    int       `json:"browse_cache_users"`
+	BrowseCacheBytes    int64     `json:"browse_cache_bytes"`
+	WishlistIntervalSec int       `json:"wishlist_interval_sec"`
+	NextWishlistAt      time.Time `json:"next_wishlist_at,omitzero"`
+	LastScanDurationMs  int64     `json:"last_scan_duration_ms,omitempty"`
+	Goroutines          int       `json:"goroutines"`
+	HeapAllocBytes      uint64    `json:"heap_alloc_bytes"`
 }
 
 // SearchSessionDTO describes an outbound search session.
 type SearchSessionDTO struct {
-	ID               string    `json:"id"`
-	Token            uint32    `json:"token"`
-	Query            string    `json:"query"`
-	Mode             string    `json:"mode" enum:"global,room,buddy,user,wishlist"`
-	Room             string    `json:"room,omitempty"`
-	Username         string    `json:"username,omitempty"`
-	WishlistID       string    `json:"wishlist_id,omitempty"`
-	Idle             bool      `json:"idle"`
-	Revision         uint64    `json:"revision"`
-	HitCount         int       `json:"hit_count"`
-	PeerCount        int       `json:"peer_count"`
-	PreferredMatches int       `json:"preferred_matches"`
-	CreatedAt        time.Time `json:"created_at"`
-	LastHitAt        time.Time `json:"last_hit_at"`
+	ID               string            `json:"id"`
+	Token            uint32            `json:"token"`
+	Query            string            `json:"query"`
+	Mode             events.SearchMode `json:"mode" enum:"global,room,buddy,user,wishlist"`
+	Room             string            `json:"room,omitempty"`
+	Username         string            `json:"username,omitempty"`
+	WishlistID       string            `json:"wishlist_id,omitempty"`
+	Idle             bool              `json:"idle" doc:"True once 15s have elapsed since the last hit (or search creation if no hits). Soulseek has no explicit end-of-search packet."`
+	Revision         uint64            `json:"revision"`
+	HitCount         int               `json:"hit_count"`
+	PeerCount        int               `json:"peer_count"`
+	PreferredMatches int               `json:"preferred_matches"`
+	CreatedAt        time.Time         `json:"created_at"`
+	LastHitAt        time.Time         `json:"last_hit_at,omitzero"`
 }
 
 // StartSearchRequest starts a new outbound search.
 type StartSearchRequest struct {
-	Query    string `json:"query" minLength:"1"`
-	Mode     string `json:"mode,omitempty" enum:"global,room,buddy,user"`
-	Room     string `json:"room,omitempty"`
-	Username string `json:"username,omitempty"`
+	Query    string            `json:"query" minLength:"1"`
+	Mode     events.SearchMode `json:"mode,omitempty" enum:"global,room,buddy,user" doc:"Defaults to global. buddy sends a global FileSearch and keeps only responses from peers marked as buddies."`
+	Room     string            `json:"room,omitempty" doc:"Target chatroom name when mode is room."`
+	Username string            `json:"username,omitempty" doc:"Target peer username when mode is user."`
 }
 
 // SearchResultsQuery specifies pagination, sorting, and filtering for search results.
@@ -494,25 +512,24 @@ type SearchGroupedResultsPage struct {
 
 // WishlistDTO represents a saved wishlist query.
 type WishlistDTO struct {
-	ID               string     `json:"id"`
-	Query            string     `json:"query"`
-	AutoSearch       bool       `json:"auto_search"`
-	FilterJSON       string     `json:"filter_json"`
-	CreatedAt        time.Time  `json:"created_at"`
-	SessionID        string     `json:"session_id,omitempty"`
-	HitCount         int        `json:"hit_count"`
-	PeerCount        int        `json:"peer_count"`
-	PreferredMatches int        `json:"preferred_matches"`
-	Revision         uint64     `json:"revision"`
-	LastHitAt        *time.Time `json:"last_hit_at,omitempty"`
-	Deleted          bool       `json:"deleted,omitempty"`
+	ID               string    `json:"id"`
+	Query            string    `json:"query"`
+	AutoSearch       bool      `json:"auto_search"`
+	CreatedAt        time.Time `json:"created_at"`
+	SessionID        string    `json:"session_id,omitempty"`
+	HitCount         int       `json:"hit_count"`
+	PeerCount        int       `json:"peer_count"`
+	PreferredMatches int       `json:"preferred_matches"`
+	Revision         uint64    `json:"revision"`
+	LastHitAt        time.Time `json:"last_hit_at,omitzero"`
+	Deleted          bool      `json:"deleted,omitempty"`
 }
 
 // WishlistListMeta summarizes wishlist runner scheduling state.
 type WishlistListMeta struct {
 	Items       []WishlistDTO `json:"items"`
 	IntervalSec int           `json:"interval_sec"`
-	NextRunAt   *time.Time    `json:"next_run_at,omitempty"`
+	NextRunAt   time.Time     `json:"next_run_at,omitzero"`
 }
 
 // CreateWishlistRequest creates or updates a wishlist entry.
@@ -520,8 +537,7 @@ type CreateWishlistRequest struct {
 	ID           string `json:"id,omitempty"`
 	Query        string `json:"query" minLength:"1"`
 	AutoSearch   *bool  `json:"auto_search,omitempty"`
-	FilterJSON   string `json:"filter_json,omitempty"`
-	FromSearchID string `json:"from_search_id,omitempty"`
+	FromSearchID string `json:"from_search_id,omitempty" doc:"Optional active manual search ID to promote in place into this wishlist."`
 }
 
 // SearchHistoryDTO represents a past outbound search timestamp.
@@ -599,16 +615,16 @@ type BrowseSearchDTO struct {
 // DownloadFolderRequest requests downloading all or selected files in a remote folder.
 type DownloadFolderRequest struct {
 	FolderPath string   `json:"folder_path" minLength:"1"`
-	DestSubdir string   `json:"dest_subdir,omitempty"`
-	Recursive  bool     `json:"recursive,omitempty"`
-	Exts       []string `json:"exts,omitempty"`
-	Files      []string `json:"files,omitempty"`
+	DestSubdir string   `json:"dest_subdir,omitempty" doc:"Optional relative subdirectory inside download_dir (e.g. staging/job-1); parent traversal and absolute paths are rejected."`
+	Recursive  bool     `json:"recursive,omitempty" doc:"Include nested subfolders when present in the cached browse tree."`
+	Exts       []string `json:"exts,omitempty" doc:"Optional extension allowlist (case-insensitive, leading dot optional), e.g. [\"flac\", \"cue\"]."`
+	Files      []string `json:"files,omitempty" doc:"Optional exact filename allowlist inside the matched folder(s) for batch-downloading selected tracks."`
 }
 
 // ChatMessageDTO represents a room or private chat message.
 type ChatMessageDTO struct {
 	ID         int64     `json:"id"`
-	Kind       string    `json:"kind" enum:"room,pm"`
+	Kind       ChatKind  `json:"kind" enum:"room,pm"`
 	Channel    string    `json:"channel"`
 	Sender     string    `json:"sender"`
 	Body       string    `json:"body"`
@@ -631,19 +647,19 @@ type RoomInfo struct {
 
 // PeerDTO represents peer relationship flags, note, and optional live stats/info.
 type PeerDTO struct {
-	Username    string    `json:"username"`
-	IsBuddy     bool      `json:"is_buddy"`
-	IsBanned    bool      `json:"is_banned"`
-	IsIgnored   bool      `json:"is_ignored"`
-	Note        string    `json:"note"`
-	Online      bool      `json:"online"`
-	Status      string    `json:"status" enum:"online,away,offline,unknown"`
-	UploadSpeed uint32    `json:"upload_speed,omitempty"`
-	FilesCount  uint32    `json:"files_count,omitempty"`
-	DirsCount   uint32    `json:"dirs_count,omitempty"`
-	Description string    `json:"description,omitempty"`
-	HasPicture  bool      `json:"has_picture,omitempty"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	Username    string     `json:"username"`
+	IsBuddy     bool       `json:"is_buddy"`
+	IsBanned    bool       `json:"is_banned"`
+	IsIgnored   bool       `json:"is_ignored"`
+	Note        string     `json:"note"`
+	Online      bool       `json:"online"`
+	Status      PeerStatus `json:"status" enum:"online,away,offline,unknown"`
+	UploadSpeed uint32     `json:"upload_speed"`
+	FilesCount  uint32     `json:"files_count"`
+	DirsCount   uint32     `json:"dirs_count"`
+	Description string     `json:"description,omitempty"`
+	HasPicture  bool       `json:"has_picture"`
+	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
 // PeerUpdateRequest updates buddy/ban/ignore/note settings for a peer.
@@ -743,7 +759,7 @@ type DiagnosticsService interface {
 
 // WishlistScheduleProvider optionally supplies wishlist auto-search cadence to list-wishlists.
 type WishlistScheduleProvider interface {
-	WishlistSchedule(ctx context.Context) (intervalSec int, nextRunAt *time.Time)
+	WishlistSchedule(ctx context.Context) (intervalSec int, nextRunAt time.Time)
 }
 
 // Dependencies holds the service implementations wired into the HTTP API.

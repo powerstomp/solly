@@ -90,7 +90,7 @@ type Daemon struct {
 
 	sharesMu           sync.Mutex
 	sharesScanning     bool
-	lastScanAt         *time.Time
+	lastScanAt         time.Time
 	lastScanDurationMs int64
 	lastScanErr        string
 	browseMu           sync.Mutex
@@ -674,7 +674,7 @@ func (d *Daemon) finishShareScan(ctx context.Context, force bool) error {
 
 	now := time.Now().UTC()
 	d.sharesMu.Lock()
-	d.lastScanAt = &now
+	d.lastScanAt = now
 	d.lastScanDurationMs = scanDurationMs
 	d.lastScanErr = ""
 	d.sharesMu.Unlock()
@@ -720,7 +720,7 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 				d.log.Info("Soulseek state transition", "state", state.String(), "slsk_port", lp)
 			}
 			d.broker.Publish(events.TypeConnStatus, events.ConnStatusPayload{
-				State:      state.String(),
+				State:      events.ConnState(state.String()),
 				Username:   cfg.Username,
 				ServerAddr: cfg.ServerAddr,
 				ListenPort: lp,
@@ -776,6 +776,9 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 
 		OnFileSearchResponse: func(username string, msg *slsk.FileSearchResponse) {
 			if d.bg.Closing() {
+				return
+			}
+			if sess, ok := d.searchMgr.GetByToken(msg.Token); ok && sess.Mode == search.ModeBuddy && !d.policy.IsBuddy(username) {
 				return
 			}
 			d.log.Debug("received outbound search response", "user", username, "token", msg.Token, "public", len(msg.PublicFiles), "private", len(msg.PrivateFiles), "slot_available", msg.SlotAvailable)

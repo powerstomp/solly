@@ -163,21 +163,20 @@ func pickNextAutoWishlist(entries []store.WishlistEntry, lastID string) (store.W
 	return store.WishlistEntry{}, false
 }
 
-func (w *wishlistRunner) ScheduleInfo() (intervalSec int, nextRunAt *time.Time) {
+func (w *wishlistRunner) ScheduleInfo() (intervalSec int, nextRunAt time.Time) {
 	w.mu.Lock()
 	iv := w.interval
 	last := w.lastRunAt
 	running := w.cancel != nil
 	w.mu.Unlock()
 	if iv <= 0 {
-		return 0, nil
+		return 0, time.Time{}
 	}
 	sec := int(iv / time.Second)
 	if !running || last.IsZero() {
-		return sec, nil
+		return sec, time.Time{}
 	}
-	next := last.Add(iv).UTC()
-	return sec, &next
+	return sec, last.Add(iv).UTC()
 }
 
 func (w *wishlistRunner) OpenSession(ctx context.Context, entry store.WishlistEntry) (*search.Session, error) {

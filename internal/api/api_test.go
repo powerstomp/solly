@@ -26,9 +26,9 @@ type stubConn struct {
 func (s *stubConn) Status(_ context.Context) StatusSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := "disconnected"
+	st := events.ConnDisconnected
 	if s.online {
-		st = "online"
+		st = events.ConnOnline
 	}
 	return StatusSnapshot{
 		State:      st,
@@ -251,7 +251,6 @@ func (s *stubSearch) UpsertWishlist(_ context.Context, req CreateWishlistRequest
 		ID:         id,
 		Query:      req.Query,
 		AutoSearch: true,
-		FilterJSON: "{}",
 		CreatedAt:  time.Now(),
 	}
 	s.wishes[id] = w
@@ -1066,5 +1065,74 @@ func TestDebugPprofSecurityGateAndBrowseEndpoints(t *testing.T) {
 	}
 	if err := mapErr(ErrTimeout); err == nil || err.(interface{ GetStatus() int }).GetStatus() != http.StatusGatewayTimeout {
 		t.Fatalf("mapErr(ErrTimeout) unexpected: %v", err)
+	}
+}
+
+func TestGetTransferEndpoint(t *testing.T) {
+	ctx := t.Context()
+	mem := transfers.NewMemoryStore()
+	mgr := transfers.NewManager(transfers.WithDependencies(transfers.Dependencies{Store: mem}))
+	mgr.SetOnline(ctx, false)
+	defer func() { _ = mgr.Close(ctx) }()
+
+	enq, err := mgr.EnqueueDownload(ctx, transfers.DownloadRequest{
+		Username: "bob",
+		VirtPath: `music\test.flac`,
+		Paused:   true,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueDownload: %v", err)
+	}
+
+	// Seed a cold completed download directly into the backing store (not in manager memory).
+	coldID := "cold-dl-1"
+	if err := mem.UpsertTransfer(ctx, transfers.PersistenceRecord{
+		ID:        coldID,
+		Dir:       transfers.DirDownload,
+		State:     transfers.StateCompleted,
+		Username:  "alice",
+		VirtPath:  `music\cold.flac`,
+		LocalPath: "/tmp/cold (1).flac",
+		Size:      123,
+		BytesDone: 123,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("UpsertTransfer cold: %v", err)
+	}
+
+	srv := httptest.NewServer(NewHandler(WithDependencies(Dependencies{Transfers: mgr})))
+	defer srv.Close()
+
+	// Live hit
+	resp := doJSON(t, http.MethodGet, srv.URL+"/api/v1/transfers/download/"+enq.ID, "", nil)
+	var gotTx transfers.Snapshot
+	_ = json.NewDecoder(resp.Body).Decode(&gotTx)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || gotTx.ID != enq.ID || gotTx.Direction != events.TransferDirDownload {
+		t.Fatalf("GET live transfer unexpected: status=%d snap=%+v", resp.StatusCode, gotTx)
+	}
+
+	// Cold store fallback
+	resp = doJSON(t, http.MethodGet, srv.URL+"/api/v1/transfers/download/"+coldID, "", nil)
+	var gotCold transfers.Snapshot
+	_ = json.NewDecoder(resp.Body).Decode(&gotCold)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || gotCold.ID != coldID || gotCold.LocalPath != "/tmp/cold (1).flac" || gotCold.StateName != events.TransferStateCompleted {
+		t.Fatalf("GET cold transfer unexpected: status=%d snap=%+v", resp.StatusCode, gotCold)
+	}
+
+	// Wrong direction -> 404
+	resp = doJSON(t, http.MethodGet, srv.URL+"/api/v1/transfers/upload/"+enq.ID, "", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET wrong direction status = %d, want 404", resp.StatusCode)
+	}
+
+	// Missing -> 404
+	resp = doJSON(t, http.MethodGet, srv.URL+"/api/v1/transfers/download/missing-id", "", nil)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET missing transfer status = %d, want 404", resp.StatusCode)
 	}
 }

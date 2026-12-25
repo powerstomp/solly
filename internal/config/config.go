@@ -2,7 +2,8 @@
 package config
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net"
@@ -19,7 +20,7 @@ import (
 type ShareDir struct {
 	VirtualName string `json:"virtual_name"`
 	Path        string `json:"path"`
-	BuddyOnly   bool   `json:"buddy_only,omitempty"`
+	BuddyOnly   bool   `json:"buddy_only"`
 }
 
 // VirtualPrefix returns the normalized Soulseek virtual root prefix ending with a backslash.
@@ -140,7 +141,7 @@ func (c Config) Save(path string) error {
 		return err
 	}
 
-	data, err := json.MarshalIndent(c, "", "  ")
+	data, err := json.Marshal(c, jsontext.WithIndent("  "))
 	if err != nil {
 		return err
 	}

@@ -51,13 +51,21 @@ const (
 	DirUpload
 )
 
+// Wire returns the typed wire representation of Direction.
+func (d Direction) Wire() events.TransferDirection {
+	if d == DirUpload {
+		return events.TransferDirUpload
+	}
+	return events.TransferDirDownload
+}
+
 // String returns the canonical string name of Direction.
 func (d Direction) String() string {
 	switch d {
 	case DirDownload:
-		return "download"
+		return string(events.TransferDirDownload)
 	case DirUpload:
-		return "upload"
+		return string(events.TransferDirUpload)
 	default:
 		return "unknown"
 	}
@@ -74,22 +82,30 @@ const (
 	StateErrored
 )
 
-// String returns the canonical string name of State.
-func (s State) String() string {
+// Wire returns the typed wire representation of State.
+func (s State) Wire() events.TransferState {
 	switch s {
 	case StateQueued:
-		return "queued"
+		return events.TransferStateQueued
 	case StateTransferring:
-		return "transferring"
+		return events.TransferStateTransferring
 	case StatePaused:
-		return "paused"
+		return events.TransferStatePaused
 	case StateCompleted:
-		return "completed"
+		return events.TransferStateCompleted
 	case StateErrored:
-		return "errored"
+		return events.TransferStateErrored
 	default:
-		return "unknown"
+		return ""
 	}
+}
+
+// String returns the canonical string name of State.
+func (s State) String() string {
+	if w := s.Wire(); w != "" {
+		return string(w)
+	}
+	return "unknown"
 }
 
 // Key uniquely identifies a transfer by direction, peer, and virtual path.
@@ -156,9 +172,9 @@ func (t *Transfer) snapshot() Snapshot {
 	return Snapshot{
 		ID:        t.ID,
 		Dir:       t.Dir,
-		Direction: t.Dir.String(),
+		Direction: t.Dir.Wire(),
 		State:     t.State,
-		StateName: t.State.String(),
+		StateName: t.State.Wire(),
 		Username:  t.Username,
 		VirtPath:  t.VirtPath,
 		LocalPath: t.LocalPath,
@@ -175,8 +191,8 @@ func (t *Transfer) snapshot() Snapshot {
 func (t *Transfer) eventPayload() events.TransferPayload {
 	return events.TransferPayload{
 		ID:        t.ID,
-		Direction: t.Dir.String(),
-		State:     t.State.String(),
+		Direction: t.Dir.Wire(),
+		State:     t.State.Wire(),
 		Username:  t.Username,
 		VirtPath:  t.VirtPath,
 		LocalPath: t.LocalPath,
@@ -207,21 +223,21 @@ func (t *Transfer) persistenceRecord() PersistenceRecord {
 
 // Snapshot is a race-free point-in-time copy of a Transfer.
 type Snapshot struct {
-	ID        string    `json:"id"`
-	Dir       Direction `json:"-"`
-	Direction string    `json:"direction"`
-	State     State     `json:"-"`
-	StateName string    `json:"state"`
-	Username  string    `json:"username"`
-	VirtPath  string    `json:"virt_path"`
-	LocalPath string    `json:"local_path"`
-	Size      uint64    `json:"size"`
-	BytesDone uint64    `json:"bytes_done"`
-	SpeedBps  uint64    `json:"speed_bps"`
-	QueuePos  uint32    `json:"queue_pos"`
-	Err       string    `json:"error,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID        string                   `json:"id"`
+	Dir       Direction                `json:"-"`
+	Direction events.TransferDirection `json:"direction" enum:"download,upload"`
+	State     State                    `json:"-"`
+	StateName events.TransferState     `json:"state" enum:"queued,transferring,paused,completed,errored"`
+	Username  string                   `json:"username"`
+	VirtPath  string                   `json:"virt_path" doc:"Remote peer virtual path (uses the peer's separator, typically backslash)."`
+	LocalPath string                   `json:"local_path" doc:"Canonical absolute local destination path; updated if a filename collision adds a numeric suffix."`
+	Size      uint64                   `json:"size" doc:"Expected file size in bytes (0 if unknown when enqueued)."`
+	BytesDone uint64                   `json:"bytes_done"`
+	SpeedBps  uint64                   `json:"speed_bps"`
+	QueuePos  uint32                   `json:"queue_pos"`
+	Err       string                   `json:"error,omitempty"`
+	CreatedAt time.Time                `json:"created_at"`
+	UpdatedAt time.Time                `json:"updated_at"`
 }
 
 // PeerSender sends Soulseek transfer control messages to peers and the server.
@@ -272,8 +288,9 @@ type PersistenceRecord struct {
 // TransferStore persists transfer state, checkpoints, and cold history queries.
 type TransferStore interface {
 	UpsertTransfer(ctx context.Context, rec PersistenceRecord) error
-	UpdateTransferProgress(ctx context.Context, id string, state State, bytesDone uint64, errMsg string, updatedAt time.Time) error
+	UpdateTransferProgress(ctx context.Context, id string, state State, bytesDone uint64, localPath, errMsg string, updatedAt time.Time) error
 	UpdateTransferCheckpoints(ctx context.Context, cps []PersistenceRecord) error
+	GetTransfer(ctx context.Context, id string) (PersistenceRecord, bool, error)
 	DeleteTransfer(ctx context.Context, id string) error
 	DeleteTransferByDir(ctx context.Context, dir Direction, id string) (bool, error)
 	DeleteTransfersFiltered(ctx context.Context, dir Direction, states []State, userQuery string) error
@@ -776,7 +793,7 @@ func (m *Manager) finishTransition(ctx context.Context, res transitionResult, is
 			if isUpsert {
 				_ = m.deps.Store.UpsertTransfer(ctx, res.rec)
 			} else {
-				_ = m.deps.Store.UpdateTransferProgress(ctx, res.rec.ID, res.rec.State, res.rec.BytesDone, res.rec.Err, res.rec.UpdatedAt)
+				_ = m.deps.Store.UpdateTransferProgress(ctx, res.rec.ID, res.rec.State, res.rec.BytesDone, res.rec.LocalPath, res.rec.Err, res.rec.UpdatedAt)
 			}
 			res.tr.lastPersistedSeq = res.seq
 		}
@@ -1028,9 +1045,9 @@ func snapshotFromRecord(r PersistenceRecord) Snapshot {
 	return Snapshot{
 		ID:        r.ID,
 		Dir:       r.Dir,
-		Direction: r.Dir.String(),
+		Direction: r.Dir.Wire(),
 		State:     r.State,
-		StateName: r.State.String(),
+		StateName: r.State.Wire(),
 		Username:  r.Username,
 		VirtPath:  r.VirtPath,
 		LocalPath: r.LocalPath,
@@ -1069,7 +1086,7 @@ func (m *Manager) Count() int {
 	return len(m.byID)
 }
 
-// Get returns a snapshot of a transfer by ID.
+// Get returns a snapshot of a transfer by ID from memory.
 func (m *Manager) Get(id string) (Snapshot, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -1078,6 +1095,33 @@ func (m *Manager) Get(id string) (Snapshot, bool) {
 		return Snapshot{}, false
 	}
 	return m.snapshotLocked(tr), true
+}
+
+// GetByDir returns a transfer snapshot by direction and ID, checking live memory
+// first and falling back to persistent storage for evicted completed transfers.
+func (m *Manager) GetByDir(ctx context.Context, dir Direction, id string) (Snapshot, bool, error) {
+	m.mu.RLock()
+	tr, ok := m.byID[id]
+	if ok {
+		if tr.Dir != dir {
+			m.mu.RUnlock()
+			return Snapshot{}, false, nil
+		}
+		snap := m.snapshotLocked(tr)
+		m.mu.RUnlock()
+		return snap, true, nil
+	}
+	store := m.deps.Store
+	m.mu.RUnlock()
+
+	if store == nil {
+		return Snapshot{}, false, nil
+	}
+	rec, found, err := store.GetTransfer(ctx, id)
+	if err != nil || !found || rec.Dir != dir {
+		return Snapshot{}, false, err
+	}
+	return snapshotFromRecord(rec), true, nil
 }
 
 // ListDownloads returns snapshots of all tracked downloads sorted newest first.

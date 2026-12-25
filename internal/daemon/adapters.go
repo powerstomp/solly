@@ -126,11 +126,12 @@ func (a transferStoreAdapter) UpsertTransfer(ctx context.Context, rec transfers.
 	})
 }
 
-func (a transferStoreAdapter) UpdateTransferProgress(ctx context.Context, id string, state transfers.State, bytesDone uint64, errMsg string, updatedAt time.Time) error {
+func (a transferStoreAdapter) UpdateTransferProgress(ctx context.Context, id string, state transfers.State, bytesDone uint64, localPath, errMsg string, updatedAt time.Time) error {
 	err := a.db.UpdateTransferState(ctx, store.TransferCheckpoint{
 		ID:        id,
 		State:     uint8(state),
 		BytesDone: bytesDone,
+		LocalPath: localPath,
 		Error:     errMsg,
 		UpdatedAt: updatedAt,
 	})
@@ -150,11 +151,20 @@ func (a transferStoreAdapter) UpdateTransferCheckpoints(ctx context.Context, cps
 			ID:        c.ID,
 			State:     uint8(c.State),
 			BytesDone: c.BytesDone,
+			LocalPath: c.LocalPath,
 			Error:     c.Err,
 			UpdatedAt: c.UpdatedAt,
 		}
 	}
 	return a.db.UpdateTransferCheckpoints(ctx, out)
+}
+
+func (a transferStoreAdapter) GetTransfer(ctx context.Context, id string) (transfers.PersistenceRecord, bool, error) {
+	rec, ok, err := a.db.GetTransfer(ctx, id)
+	if err != nil || !ok {
+		return transfers.PersistenceRecord{}, ok, err
+	}
+	return persistenceRecordsFromStore([]store.TransferRecord{rec})[0], true, nil
 }
 
 func (a transferStoreAdapter) DeleteTransfer(ctx context.Context, id string) error {

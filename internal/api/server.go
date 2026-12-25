@@ -1,7 +1,9 @@
 package api
 
 import (
+	"encoding/json/v2"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/pprof"
 	"strings"
@@ -13,6 +15,20 @@ import (
 	"github.com/powerstomp/solly/internal/slsk"
 	"github.com/powerstomp/solly/internal/transfers"
 )
+
+func init() {
+	// Emit non-nullable JSON arrays in OpenAPI globally; encoding/json/v2 marshals nil slices as [].
+	huma.DefaultArrayNullable = false
+}
+
+var jsonV2Format = huma.Format{
+	Marshal: func(w io.Writer, v any) error {
+		return json.MarshalWrite(w, v)
+	},
+	Unmarshal: func(data []byte, v any) error {
+		return json.Unmarshal(data, v)
+	},
+}
 
 // Option customizes API construction.
 type Option func(*options)
@@ -72,6 +88,8 @@ func NewAPI(opts ...Option) (http.Handler, huma.API) {
 	mux := http.NewServeMux()
 	humaCfg := huma.DefaultConfig("solly", buildinfo.Current())
 	humaCfg.Info.Description = "Headless Soulseek daemon control plane and SSE stream"
+	humaCfg.Formats["application/json"] = jsonV2Format
+	humaCfg.Formats["json"] = jsonV2Format
 	if cfg.security.AuthToken != "" {
 		humaCfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
 			"bearerAuth": {

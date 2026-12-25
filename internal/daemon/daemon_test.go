@@ -166,18 +166,37 @@ func TestDaemonWiringSharesAPIAndShutdown(t *testing.T) {
 		t.Fatal("expected alice cached as buddy")
 	}
 
-	// Start search & enqueue download via REST API.
+	// Start search while offline fails fast with 503; enqueue download works offline.
 	sReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/v1/searches", bytes.NewReader([]byte(`{"query":"miles davis"}`)))
 	sReq.Header.Set("Content-Type", "application/json")
 	resp, err = http.DefaultClient.Do(sReq)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var sess api.SearchSessionDTO
-	_ = json.NewDecoder(resp.Body).Decode(&sess)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated || sess.Query != "miles davis" {
-		t.Fatalf("start search failed: status=%d sess=%+v", resp.StatusCode, sess)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("start search offline status = %d, want 503", resp.StatusCode)
+	}
+
+	// Verify ModeBuddy keeps responses from buddies and drops non-buddy responses.
+	buddySess, err := d.searchMgr.StartSession("miles davis", search.ModeBuddy)
+	if err != nil {
+		t.Fatalf("StartSession ModeBuddy: %v", err)
+	}
+	d.slskHandlers().OnFileSearchResponse("stranger", &slsk.FileSearchResponse{
+		Token: buddySess.Token,
+		PublicFiles: []slsk.SharedFile{
+			{Path: `Music\Miles\01.flac`, Size: 100},
+		},
+	})
+	d.slskHandlers().OnFileSearchResponse("alice", &slsk.FileSearchResponse{
+		Token: buddySess.Token,
+		PublicFiles: []slsk.SharedFile{
+			{Path: `Music\Miles\02.flac`, Size: 200},
+		},
+	})
+	if got := buddySess.HitCount(); got != 1 {
+		t.Fatalf("ModeBuddy HitCount = %d, want 1 (buddy-only)", got)
 	}
 
 	// Verify shutdown stops inbound search responses first and closes cleanly.
@@ -298,9 +317,9 @@ func TestDaemonWishlistAutoSearchScheduler(t *testing.T) {
 	// Seed two auto_search wishlists and one disabled wishlist.
 	base := time.UnixMilli(1000).UTC()
 	for _, w := range []store.WishlistEntry{
-		{ID: "w1", Query: "autechre amber", AutoSearch: true, FilterJSON: "{}", CreatedAt: base},
-		{ID: "w2", Query: "skip me", AutoSearch: false, FilterJSON: "{}", CreatedAt: base.Add(time.Millisecond)},
-		{ID: "w3", Query: "boards of canada", AutoSearch: true, FilterJSON: "{}", CreatedAt: base.Add(2 * time.Millisecond)},
+		{ID: "w1", Query: "autechre amber", AutoSearch: true, CreatedAt: base},
+		{ID: "w2", Query: "skip me", AutoSearch: false, CreatedAt: base.Add(time.Millisecond)},
+		{ID: "w3", Query: "boards of canada", AutoSearch: true, CreatedAt: base.Add(2 * time.Millisecond)},
 	} {
 		if err := d.db.UpsertWishlist(ctx, w); err != nil {
 			t.Fatal(err)
@@ -535,7 +554,7 @@ func TestConnectSurvivesHTTPRequestCancellationAndRetriesAfterAuthFailure(t *tes
 
 	evCh, unsub := d.broker.Subscribe(16)
 	defer unsub()
-	waitConnState := func(want string) events.ConnStatusPayload {
+	waitConnState := func(want events.ConnState) events.ConnStatusPayload {
 		t.Helper()
 		timeout := time.After(3 * time.Second)
 		for {
@@ -1165,13 +1184,17 @@ func TestWishlistPromoteDemoteAndNestedRecursiveDownload(t *testing.T) {
 	}()
 
 	svc := searchService{d: d}
-	started, err := svc.StartSearch(ctx, api.StartSearchRequest{
+	if _, err := svc.StartSearch(ctx, api.StartSearchRequest{
 		Query: "boards of canada",
-		Mode:  "global",
-	})
-	if err != nil {
-		t.Fatalf("StartSearch: %v", err)
+		Mode:  events.SearchModeGlobal,
+	}); !errors.Is(err, api.ErrUnavailable) {
+		t.Fatalf("expected StartSearch while offline to return ErrUnavailable, got %v", err)
 	}
+	sess, err := d.searchMgr.StartSession("boards of canada", search.ModeGlobal)
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	started := svc.sessionDTO(sess, d.snapshotConfig())
 	d.searchMgr.AddResponse(started.Token, search.PeerResponse{
 		Username: "peer1",
 		Files: []search.ResponseFile{

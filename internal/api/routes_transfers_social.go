@@ -6,18 +6,19 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 
+	"github.com/powerstomp/solly/internal/events"
 	"github.com/powerstomp/solly/internal/transfers"
 )
 
 type listTransfersInput struct {
-	Direction string `path:"direction" enum:"download,upload"`
-	State     string `query:"state" enum:",queued,transferring,paused,completed,errored"`
-	User      string `query:"q"`
-	Grouped   bool   `query:"grouped"`
-	Sort      string `query:"sort" enum:",status,created,recent,user"`
-	Dir       string `query:"dir" enum:",asc,desc"`
-	Limit     int    `query:"limit" minimum:"0" maximum:"500"`
-	Offset    int    `query:"offset" minimum:"0" default:"0"`
+	Direction events.TransferDirection `path:"direction" enum:"download,upload"`
+	State     events.TransferState     `query:"state" enum:",queued,transferring,paused,completed,errored"`
+	User      string                   `query:"q"`
+	Grouped   bool                     `query:"grouped"`
+	Sort      string                   `query:"sort" enum:",status,created,recent,user"`
+	Dir       string                   `query:"dir" enum:",asc,desc"`
+	Limit     int                      `query:"limit" minimum:"0" maximum:"500"`
+	Offset    int                      `query:"offset" minimum:"0" default:"0"`
 }
 
 type listTransfersOutput struct {
@@ -34,9 +35,9 @@ type listTransfersOutput struct {
 type enqueueDownloadInput struct {
 	Body struct {
 		Username   string `json:"username" minLength:"1"`
-		VirtPath   string `json:"virt_path" minLength:"1"`
-		DestSubdir string `json:"dest_subdir,omitempty"`
-		Size       uint64 `json:"size,omitempty"`
+		VirtPath   string `json:"virt_path" minLength:"1" doc:"Remote peer virtual path as returned by search or browse endpoints."`
+		DestSubdir string `json:"dest_subdir,omitempty" doc:"Optional relative subdirectory inside download_dir (e.g. staging/job-1); parent traversal and absolute paths are rejected."`
+		Size       uint64 `json:"size,omitempty" doc:"Expected file size in bytes. Pass size from search/browse hits to enable exact-size completion verification and already-downloaded skipping."`
 		Paused     bool   `json:"paused,omitempty"`
 	}
 }
@@ -46,21 +47,21 @@ type transferOutput struct {
 }
 
 type transferIDInput struct {
-	Direction string `path:"direction" enum:"download,upload"`
-	ID        string `path:"id" minLength:"1"`
+	Direction events.TransferDirection `path:"direction" enum:"download,upload"`
+	ID        string                   `path:"id" minLength:"1"`
 }
 
 type deleteTransferInput struct {
-	Direction        string `path:"direction" enum:"download,upload"`
-	ID               string `path:"id" minLength:"1"`
-	DeleteIncomplete bool   `query:"delete_incomplete"`
+	Direction        events.TransferDirection `path:"direction" enum:"download,upload"`
+	ID               string                   `path:"id" minLength:"1"`
+	DeleteIncomplete bool                     `query:"delete_incomplete"`
 }
 
 type clearTransfersInput struct {
-	Direction string `path:"direction" enum:"download,upload"`
+	Direction events.TransferDirection `path:"direction" enum:"download,upload"`
 	Body      struct {
-		States []string `json:"states,omitempty"`
-		User   string   `json:"user,omitempty"`
+		States []events.TransferState `json:"states,omitempty" enum:"queued,transferring,paused,completed,errored"`
+		User   string                 `json:"user,omitempty"`
 	}
 }
 
@@ -153,11 +154,35 @@ func registerTransferRoutes(api huma.API, deps Dependencies) {
 	})
 
 	huma.Register(api, huma.Operation{
+		OperationID: "get-transfer",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/transfers/{direction}/{id}",
+		Summary:     "Get a single download or upload transfer by ID",
+		Description: "Checks live in-memory transfers first and falls back to SQLite for evicted completed transfers.",
+		Errors:      []int{http.StatusNotFound, http.StatusServiceUnavailable},
+		Tags:        []string{"Transfers"},
+	}, func(ctx context.Context, in *transferIDInput) (*transferOutput, error) {
+		if deps.Transfers == nil {
+			return nil, mapErr(ErrUnavailable)
+		}
+		snap, ok, err := deps.Transfers.GetByDir(ctx, parseTransferDirection(in.Direction), in.ID)
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		if !ok {
+			return nil, mapErr(transfers.ErrTransferNotFound)
+		}
+		return &transferOutput{Body: snap}, nil
+	})
+
+	huma.Register(api, huma.Operation{
 		OperationID:   "enqueue-download",
 		Method:        http.MethodPost,
 		Path:          "/api/v1/transfers/download",
 		Summary:       "Enqueue a file download from a remote peer",
+		Description:   "Idempotent on (username, virt_path) while tracked. Always pass size from search/browse hits when available so already-complete files can be skipped and completion is verified against exact byte count.",
 		DefaultStatus: http.StatusCreated,
+		Errors:        []int{http.StatusBadRequest, http.StatusServiceUnavailable},
 		Tags:          []string{"Transfers"},
 	}, func(ctx context.Context, in *enqueueDownloadInput) (*transferOutput, error) {
 		if deps.Transfers == nil {
@@ -181,6 +206,7 @@ func registerTransferRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodPost,
 		Path:        "/api/v1/transfers/{direction}/{id}/pause",
 		Summary:     "Pause an active or queued transfer",
+		Errors:      []int{http.StatusNotFound, http.StatusConflict, http.StatusServiceUnavailable},
 		Tags:        []string{"Transfers"},
 	}, func(ctx context.Context, in *transferIDInput) (*statusMessageOutput, error) {
 		if deps.Transfers == nil {
@@ -203,6 +229,7 @@ func registerTransferRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodPost,
 		Path:        "/api/v1/transfers/{direction}/{id}/resume",
 		Summary:     "Resume a paused transfer",
+		Errors:      []int{http.StatusNotFound, http.StatusConflict, http.StatusServiceUnavailable},
 		Tags:        []string{"Transfers"},
 	}, func(ctx context.Context, in *transferIDInput) (*statusMessageOutput, error) {
 		if deps.Transfers == nil {
@@ -225,6 +252,7 @@ func registerTransferRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodPost,
 		Path:        "/api/v1/transfers/{direction}/{id}/retry",
 		Summary:     "Retry an errored or paused transfer",
+		Errors:      []int{http.StatusNotFound, http.StatusConflict, http.StatusServiceUnavailable},
 		Tags:        []string{"Transfers"},
 	}, func(ctx context.Context, in *transferIDInput) (*statusMessageOutput, error) {
 		if deps.Transfers == nil {
@@ -247,6 +275,7 @@ func registerTransferRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodDelete,
 		Path:        "/api/v1/transfers/{direction}/{id}",
 		Summary:     "Cancel and remove a transfer",
+		Errors:      []int{http.StatusNotFound, http.StatusServiceUnavailable},
 		Tags:        []string{"Transfers"},
 	}, func(ctx context.Context, in *deleteTransferInput) (*statusMessageOutput, error) {
 		if deps.Transfers == nil {
@@ -269,6 +298,7 @@ func registerTransferRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodPost,
 		Path:        "/api/v1/transfers/{direction}/clear",
 		Summary:     "Clear transfers matching optional states",
+		Errors:      []int{http.StatusBadRequest, http.StatusServiceUnavailable},
 		Tags:        []string{"Transfers"},
 	}, func(ctx context.Context, in *clearTransfersInput) (*statusMessageOutput, error) {
 		if deps.Transfers == nil {
@@ -290,8 +320,8 @@ func registerTransferRoutes(api huma.API, deps Dependencies) {
 	})
 }
 
-func parseTransferDirection(name string) transfers.Direction {
-	if name == "upload" {
+func parseTransferDirection(name events.TransferDirection) transfers.Direction {
+	if name == events.TransferDirUpload {
 		return transfers.DirUpload
 	}
 	return transfers.DirDownload
@@ -311,15 +341,6 @@ func registerChatRoutes(api huma.API, deps Dependencies) {
 		rooms, err := deps.Chat.ListRooms(ctx)
 		if err != nil {
 			return nil, mapErr(err)
-		}
-		if rooms.Joined == nil {
-			rooms.Joined = []string{}
-		}
-		if rooms.Available == nil {
-			rooms.Available = []RoomInfo{}
-		}
-		if rooms.PmPeers == nil {
-			rooms.PmPeers = []string{}
 		}
 		return &listRoomsOutput{Body: rooms}, nil
 	})
@@ -370,9 +391,6 @@ func registerChatRoutes(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, mapErr(err)
 		}
-		if items == nil {
-			items = []ChatMessageDTO{}
-		}
 		out := &listChatMessagesOutput{}
 		out.Body.Items = items
 		return out, nil
@@ -409,9 +427,6 @@ func registerChatRoutes(api huma.API, deps Dependencies) {
 		items, err := deps.Chat.ListPMs(ctx, in.Username, in.BeforeID, in.Limit, in.Offset)
 		if err != nil {
 			return nil, mapErr(err)
-		}
-		if items == nil {
-			items = []ChatMessageDTO{}
 		}
 		out := &listChatMessagesOutput{}
 		out.Body.Items = items
@@ -450,9 +465,6 @@ func registerChatRoutes(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, mapErr(err)
 		}
-		if items == nil {
-			items = []ChatMessageDTO{}
-		}
 		out := &listChatMessagesOutput{}
 		out.Body.Items = items
 		return out, nil
@@ -473,9 +485,6 @@ func registerPeerRoutes(api huma.API, deps Dependencies) {
 		items, err := deps.Peers.ListPeers(ctx, in.Filter)
 		if err != nil {
 			return nil, mapErr(err)
-		}
-		if items == nil {
-			items = []PeerDTO{}
 		}
 		out := &listPeersOutput{}
 		out.Body.Items = items
@@ -586,7 +595,7 @@ func handleListTransfers(
 	}
 	var statePtr *transfers.State
 	if in.State != "" {
-		states, err := parseTransferStates([]string{in.State})
+		states, err := parseTransferStates([]events.TransferState{in.State})
 		if err != nil {
 			return nil, mapErr(err)
 		}
@@ -628,9 +637,6 @@ func handleListTransfers(
 	if err != nil {
 		return nil, mapErr(err)
 	}
-	if page.Items == nil {
-		page.Items = []transfers.Snapshot{}
-	}
 	out := &listTransfersOutput{}
 	out.Body.Items = page.Items
 	out.Body.Total = page.Total
@@ -646,22 +652,22 @@ func handleListTransfers(
 	return out, nil
 }
 
-func parseTransferStates(names []string) ([]transfers.State, error) {
+func parseTransferStates(names []events.TransferState) ([]transfers.State, error) {
 	if len(names) == 0 {
 		return nil, nil
 	}
 	out := make([]transfers.State, 0, len(names))
 	for _, name := range names {
 		switch name {
-		case "queued":
+		case events.TransferStateQueued:
 			out = append(out, transfers.StateQueued)
-		case "transferring":
+		case events.TransferStateTransferring:
 			out = append(out, transfers.StateTransferring)
-		case "paused":
+		case events.TransferStatePaused:
 			out = append(out, transfers.StatePaused)
-		case "completed":
+		case events.TransferStateCompleted:
 			out = append(out, transfers.StateCompleted)
-		case "errored":
+		case events.TransferStateErrored:
 			out = append(out, transfers.StateErrored)
 		default:
 			return nil, ErrInvalidInput

@@ -147,7 +147,7 @@ func (s connService) Status(_ context.Context) api.StatusSnapshot {
 		lp = nm.ListenPort()
 	}
 	return api.StatusSnapshot{
-		State:      st.String(),
+		State:      events.ConnState(st.String()),
 		Online:     st == slsk.StateOnline,
 		Username:   cfg.Username,
 		ServerAddr: cfg.ServerAddr,
@@ -346,32 +346,32 @@ type searchService struct {
 	d *Daemon
 }
 
-func searchModeName(m search.Mode) string {
+func searchModeName(m search.Mode) events.SearchMode {
 	switch m {
 	case search.ModeGlobal:
-		return "global"
+		return events.SearchModeGlobal
 	case search.ModeRoom:
-		return "room"
+		return events.SearchModeRoom
 	case search.ModeBuddy:
-		return "buddy"
+		return events.SearchModeBuddy
 	case search.ModeUser:
-		return "user"
+		return events.SearchModeUser
 	case search.ModeWishlist:
-		return "wishlist"
+		return events.SearchModeWishlist
 	default:
-		return "global"
+		return events.SearchModeGlobal
 	}
 }
 
-func parseSearchMode(s string) search.Mode {
+func parseSearchMode(s events.SearchMode) search.Mode {
 	switch s {
-	case "room":
+	case events.SearchModeRoom:
 		return search.ModeRoom
-	case "buddy":
+	case events.SearchModeBuddy:
 		return search.ModeBuddy
-	case "user":
+	case events.SearchModeUser:
 		return search.ModeUser
-	case "wishlist":
+	case events.SearchModeWishlist:
 		return search.ModeWishlist
 	default:
 		return search.ModeGlobal
@@ -433,6 +433,10 @@ func (s searchService) GetSearch(_ context.Context, id string) (api.SearchSessio
 }
 
 func (s searchService) StartSearch(ctx context.Context, req api.StartSearchRequest) (api.SearchSessionDTO, error) {
+	nm := s.d.currentNet()
+	if nm == nil || nm.State() != slsk.StateOnline {
+		return api.SearchSessionDTO{}, fmt.Errorf("%w: not connected to Soulseek server", api.ErrUnavailable)
+	}
 	mode := parseSearchMode(req.Mode)
 	sess, err := s.d.searchMgr.StartSession(req.Query, mode)
 	if err != nil {
@@ -444,28 +448,26 @@ func (s searchService) StartSearch(ctx context.Context, req api.StartSearchReque
 	case search.ModeUser:
 		sess.SetTarget(req.Username)
 	}
-	_ = s.d.db.RecordSearchHistory(ctx, sess.Query, time.Now().UTC())
 
-	if nm := s.d.currentNet(); nm != nil && nm.State() == slsk.StateOnline {
-		var sendErr error
-		switch mode {
-		case search.ModeRoom:
-			sendErr = nm.SendServer(ctx, &slsk.RoomSearch{RoomName: req.Room, Token: sess.Token, SearchTerm: sess.Query})
-		case search.ModeUser:
-			sendErr = nm.SendServer(ctx, &slsk.UserSearch{Username: req.Username, Token: sess.Token, SearchTerm: sess.Query})
-		case search.ModeWishlist:
-			sendErr = nm.SendServer(ctx, &slsk.WishlistSearch{Token: sess.Token, SearchTerm: sess.Query})
-		default:
-			sendErr = nm.SendServer(ctx, &slsk.FileSearch{Token: sess.Token, SearchTerm: sess.Query})
-		}
-		if sendErr != nil {
-			s.d.log.Warn("send outbound search", "err", sendErr)
-		} else {
-			s.d.log.Debug("outbound search sent", "id", sess.ID, "mode", mode, "token", sess.Token, "query", sess.Query)
-		}
-	} else {
-		s.d.log.Debug("outbound search created while offline", "id", sess.ID, "mode", mode, "query", sess.Query)
+	var sendErr error
+	switch mode {
+	case search.ModeRoom:
+		sendErr = nm.SendServer(ctx, &slsk.RoomSearch{RoomName: req.Room, Token: sess.Token, SearchTerm: sess.Query})
+	case search.ModeUser:
+		sendErr = nm.SendServer(ctx, &slsk.UserSearch{Username: req.Username, Token: sess.Token, SearchTerm: sess.Query})
+	case search.ModeWishlist:
+		sendErr = nm.SendServer(ctx, &slsk.WishlistSearch{Token: sess.Token, SearchTerm: sess.Query})
+	default:
+		sendErr = nm.SendServer(ctx, &slsk.FileSearch{Token: sess.Token, SearchTerm: sess.Query})
 	}
+	if sendErr != nil {
+		nm.UnregisterSearchToken(sess.Token)
+		s.d.searchMgr.Remove(sess.ID)
+		s.d.log.Warn("send outbound search", "err", sendErr)
+		return api.SearchSessionDTO{}, sendErr
+	}
+	_ = s.d.db.RecordSearchHistory(ctx, sess.Query, time.Now().UTC())
+	s.d.log.Debug("outbound search sent", "id", sess.ID, "mode", mode, "token", sess.Token, "query", sess.Query)
 
 	return s.sessionDTO(sess, s.d.snapshotConfig()), nil
 }
@@ -640,14 +642,13 @@ func (s searchService) wishlistDTO(r store.WishlistEntry, cfg config.Config) api
 		ID:               r.ID,
 		Query:            r.Query,
 		AutoSearch:       r.AutoSearch,
-		FilterJSON:       r.FilterJSON,
 		CreatedAt:        r.CreatedAt,
 		SessionID:        "",
 		HitCount:         0,
 		PeerCount:        0,
 		PreferredMatches: 0,
 		Revision:         0,
-		LastHitAt:        nil,
+		LastHitAt:        time.Time{},
 		Deleted:          false,
 	}
 	if sess, ok := s.d.searchMgr.GetByWishlistID(r.ID); ok {
@@ -657,10 +658,7 @@ func (s searchService) wishlistDTO(r store.WishlistEntry, cfg config.Config) api
 		dto.PeerCount = sum.PeerCount
 		dto.PreferredMatches = sess.PreferredMatchCount(cfg.SearchRankSpec, cfg.SearchRankCutoff, s.d.policy.IsBuddy)
 		dto.Revision = sum.Revision
-		if !sum.LastHitAt.IsZero() {
-			t := sum.LastHitAt
-			dto.LastHitAt = &t
-		}
+		dto.LastHitAt = sum.LastHitAt
 	}
 	return dto
 }
@@ -678,7 +676,7 @@ func (s searchService) ListWishlists(ctx context.Context) ([]api.WishlistDTO, er
 	return out, nil
 }
 
-func (s searchService) WishlistSchedule(_ context.Context) (int, *time.Time) {
+func (s searchService) WishlistSchedule(_ context.Context) (int, time.Time) {
 	return s.d.wishlist.ScheduleInfo()
 }
 
@@ -709,15 +707,10 @@ func (s searchService) UpsertWishlist(ctx context.Context, req api.CreateWishlis
 	if req.AutoSearch != nil {
 		auto = *req.AutoSearch
 	}
-	filterJSON := req.FilterJSON
-	if strings.TrimSpace(filterJSON) == "" {
-		filterJSON = "{}"
-	}
 	entry := store.WishlistEntry{
 		ID:         id,
 		Query:      trimmedQuery,
 		AutoSearch: auto,
-		FilterJSON: filterJSON,
 		CreatedAt:  createdAt,
 	}
 	if err := s.d.db.UpsertWishlist(ctx, entry); err != nil {
@@ -838,14 +831,13 @@ func (s searchService) DeleteWishlist(ctx context.Context, id string, demoteSess
 		ID:               id,
 		Query:            "",
 		AutoSearch:       false,
-		FilterJSON:       "",
 		CreatedAt:        time.Time{},
 		SessionID:        "",
 		HitCount:         0,
 		PeerCount:        0,
 		PreferredMatches: 0,
 		Revision:         0,
-		LastHitAt:        nil,
+		LastHitAt:        time.Time{},
 		Deleted:          true,
 	})
 	return demoted, nil
@@ -1396,7 +1388,7 @@ func (s chatService) SayRoom(ctx context.Context, room, body string) (api.ChatMe
 	})
 	return api.ChatMessageDTO{
 		ID:         id,
-		Kind:       "room",
+		Kind:       api.ChatKindRoom,
 		Channel:    room,
 		Sender:     sender,
 		Body:       body,
@@ -1450,7 +1442,7 @@ func (s chatService) SendPM(ctx context.Context, username, body string) (api.Cha
 	})
 	return api.ChatMessageDTO{
 		ID:         id,
-		Kind:       "pm",
+		Kind:       api.ChatKindPM,
 		Channel:    username,
 		Sender:     sender,
 		Body:       body,
@@ -1499,9 +1491,9 @@ func (s chatService) SearchMessages(ctx context.Context, query, kind, channel st
 func toChatDTOs(rows []store.ChatMessage) []api.ChatMessageDTO {
 	out := make([]api.ChatMessageDTO, len(rows))
 	for i, r := range rows {
-		kind := "room"
+		kind := api.ChatKindRoom
 		if r.Kind == store.ChatPrivate {
-			kind = "pm"
+			kind = api.ChatKindPM
 		}
 		out[i] = api.ChatMessageDTO{
 			ID:         r.ID,
@@ -1676,7 +1668,7 @@ func (s peerService) enrichPeer(rec store.PeerRecord) api.PeerDTO {
 		IsIgnored:   rec.IsIgnored,
 		Note:        rec.Note,
 		Online:      false,
-		Status:      "unknown",
+		Status:      api.PeerStatusUnknown,
 		UploadSpeed: 0,
 		FilesCount:  0,
 		DirsCount:   0,
@@ -1694,13 +1686,13 @@ func (s peerService) enrichPeer(rec store.PeerRecord) api.PeerDTO {
 			switch st.Status {
 			case slsk.StatusOnline:
 				dto.Online = true
-				dto.Status = "online"
+				dto.Status = api.PeerStatusOnline
 			case slsk.StatusAway:
 				dto.Online = true
-				dto.Status = "away"
+				dto.Status = api.PeerStatusAway
 			default:
 				dto.Online = false
-				dto.Status = "offline"
+				dto.Status = api.PeerStatusOffline
 			}
 		}
 	}

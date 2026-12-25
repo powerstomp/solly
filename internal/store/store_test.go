@@ -214,6 +214,29 @@ func TestTransfersCRUDAndCheckpoints(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpdateTransferCheckpoints failed: %v", err)
 	}
+	if err := db.UpdateTransferState(ctx, TransferCheckpoint{
+		ID:        "tx-1",
+		State:     6,
+		BytesDone: 2048,
+		LocalPath: "/dl/track (1).flac",
+		UpdatedAt: time.UnixMilli(5100).UTC(),
+	}); err != nil {
+		t.Fatalf("UpdateTransferState local_path update failed: %v", err)
+	}
+	if got, ok, err := db.GetTransfer(ctx, "tx-1"); err != nil || !ok || got.LocalPath != "/dl/track (1).flac" {
+		t.Fatalf("expected updated LocalPath '/dl/track (1).flac', got ok=%v err=%v rec=%+v", ok, err, got)
+	}
+	if err := db.UpdateTransferState(ctx, TransferCheckpoint{
+		ID:        "tx-1",
+		State:     6,
+		BytesDone: 2048,
+		UpdatedAt: time.UnixMilli(5200).UTC(),
+	}); err != nil {
+		t.Fatalf("UpdateTransferState empty local_path update failed: %v", err)
+	}
+	if got, ok, err := db.GetTransfer(ctx, "tx-1"); err != nil || !ok || got.LocalPath != "/dl/track (1).flac" {
+		t.Fatalf("expected preserved LocalPath '/dl/track (1).flac', got ok=%v err=%v rec=%+v", ok, err, got)
+	}
 
 	dlDir := uint8(0)
 	dlCompleted := uint8(6)
@@ -478,7 +501,7 @@ func TestSearchHistoryWishlistsAndPeers(t *testing.T) {
 		t.Fatalf("UpsertWishlist failed: %v", err)
 	}
 	gotW, ok, err := db.GetWishlist(ctx, "w1")
-	if err != nil || !ok || gotW.FilterJSON != "{}" || !gotW.AutoSearch {
+	if err != nil || !ok || !gotW.AutoSearch {
 		t.Fatalf("GetWishlist mismatch: ok=%v err=%v got=%+v", ok, err, gotW)
 	}
 	gotByQ, okByQ, err := db.GetWishlistByQuery(ctx, " autechre amber flac ")
@@ -490,12 +513,11 @@ func TestSearchHistoryWishlistsAndPeers(t *testing.T) {
 		t.Fatal("expected unique constraint error on duplicate wishlist query")
 	}
 	w1.AutoSearch = false
-	w1.FilterJSON = `{"ext":"flac"}`
 	if err := db.UpsertWishlist(ctx, w1); err != nil {
 		t.Fatalf("UpsertWishlist update failed: %v", err)
 	}
 	ws, err := db.ListWishlists(ctx)
-	if err != nil || len(ws) != 1 || ws[0].AutoSearch || ws[0].FilterJSON != `{"ext":"flac"}` {
+	if err != nil || len(ws) != 1 || ws[0].AutoSearch {
 		t.Fatalf("ListWishlists mismatch: %+v err=%v", ws, err)
 	}
 	if err := db.DeleteWishlist(ctx, "w1"); err != nil {
@@ -757,15 +779,15 @@ func TestSchemaMigrationsAndUpgrades(t *testing.T) {
 	}
 	_ = legacy.Close()
 
-	// Opening via store.Open must upgrade user_version to latest (3) while preserving existing rows.
+	// Opening via store.Open must upgrade user_version to latest (4) while preserving existing rows.
 	db, err := Open(ctx, dbPath)
 	if err != nil {
 		t.Fatalf("Open legacy DB failed: %v", err)
 	}
 	ver, err := db.SchemaVersion(ctx)
-	if err != nil || ver != 3 {
+	if err != nil || ver != 4 {
 		_ = db.Close()
-		t.Fatalf("SchemaVersion = (%d, %v), want (3, nil)", ver, err)
+		t.Fatalf("SchemaVersion = (%d, %v), want (4, nil)", ver, err)
 	}
 	history, err := db.ListSearchHistory(ctx, 10)
 	if err != nil || len(history) != 1 || history[0].Query != "boards of canada" {
@@ -783,29 +805,35 @@ func TestSchemaMigrationsAndUpgrades(t *testing.T) {
 		_ = db.Close()
 		t.Fatal(err)
 	}
+	v4SQL, err := migrationsFS.ReadFile("migrations/0004_drop_wishlist_filter_json.sql")
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
 
-	// Simulate applying a v4 migration on top of v3.
+	// Simulate applying a v5 migration on top of v4.
 	fsys := fstest.MapFS{
-		"migrations/0001_init.sql":                 {Data: initSQL},
-		"migrations/0002_wishlist_results.sql":     {Data: v2SQL},
-		"migrations/0003_transfer_created_idx.sql": {Data: v3SQL},
-		"migrations/0004_add_note.sql":             {Data: []byte(`ALTER TABLE search_history ADD COLUMN tag TEXT NOT NULL DEFAULT '';`)},
+		"migrations/0001_init.sql":                      {Data: initSQL},
+		"migrations/0002_wishlist_results.sql":          {Data: v2SQL},
+		"migrations/0003_transfer_created_idx.sql":      {Data: v3SQL},
+		"migrations/0004_drop_wishlist_filter_json.sql": {Data: v4SQL},
+		"migrations/0005_add_note.sql":                  {Data: []byte(`ALTER TABLE search_history ADD COLUMN tag TEXT NOT NULL DEFAULT '';`)},
 	}
 	if err := applyMigrationsFromFS(ctx, db.writer, fsys, "migrations"); err != nil {
 		_ = db.Close()
-		t.Fatalf("applyMigrationsFromFS v4 failed: %v", err)
+		t.Fatalf("applyMigrationsFromFS v5 failed: %v", err)
 	}
 	if err := applyMigrationsFromFS(ctx, db.writer, fsys, "migrations"); err != nil {
 		_ = db.Close()
-		t.Fatalf("idempotent re-apply v4 failed: %v", err)
+		t.Fatalf("idempotent re-apply v5 failed: %v", err)
 	}
 	ver, err = db.SchemaVersion(ctx)
-	if err != nil || ver != 4 {
+	if err != nil || ver != 5 {
 		_ = db.Close()
-		t.Fatalf("SchemaVersion after v4 = (%d, %v), want (4, nil)", ver, err)
+		t.Fatalf("SchemaVersion after v5 = (%d, %v), want (5, nil)", ver, err)
 	}
 
-	// Opening with an older binary (only v3 known) against a v4 DB must fail safely.
+	// Opening with an older binary (only v4 known) against a v5 DB must fail safely.
 	_ = db.Close()
 	if _, err := Open(ctx, dbPath); err == nil {
 		t.Fatal("expected Open to fail when DB schema version is newer than binary")

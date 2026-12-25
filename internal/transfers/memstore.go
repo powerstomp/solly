@@ -29,11 +29,14 @@ func (s *MemoryStore) UpsertTransfer(_ context.Context, rec PersistenceRecord) e
 	return nil
 }
 
-func (s *MemoryStore) UpdateTransferProgress(_ context.Context, id string, state State, bytesDone uint64, errMsg string, updatedAt time.Time) error {
+func (s *MemoryStore) UpdateTransferProgress(_ context.Context, id string, state State, bytesDone uint64, localPath, errMsg string, updatedAt time.Time) error {
 	s.mu.Lock()
 	if rec, ok := s.recs[id]; ok {
 		rec.State = state
 		rec.BytesDone = bytesDone
+		if localPath != "" {
+			rec.LocalPath = localPath
+		}
 		rec.Err = errMsg
 		rec.UpdatedAt = updatedAt
 		s.recs[id] = rec
@@ -49,6 +52,9 @@ func (s *MemoryStore) UpdateTransferCheckpoints(_ context.Context, cps []Persist
 		if rec, ok := s.recs[cp.ID]; ok {
 			rec.State = cp.State
 			rec.BytesDone = cp.BytesDone
+			if cp.LocalPath != "" {
+				rec.LocalPath = cp.LocalPath
+			}
 			rec.Err = cp.Err
 			rec.UpdatedAt = cp.UpdatedAt
 			s.recs[cp.ID] = rec
@@ -56,6 +62,13 @@ func (s *MemoryStore) UpdateTransferCheckpoints(_ context.Context, cps []Persist
 	}
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *MemoryStore) GetTransfer(_ context.Context, id string) (PersistenceRecord, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.recs[id]
+	return rec, ok, nil
 }
 
 func (s *MemoryStore) DeleteTransfer(_ context.Context, id string) error {

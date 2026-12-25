@@ -63,6 +63,7 @@ type TransferCheckpoint struct {
 	ID        string
 	State     uint8
 	BytesDone uint64
+	LocalPath string
 	Error     string
 	UpdatedAt time.Time
 }
@@ -145,7 +146,6 @@ type WishlistEntry struct {
 	ID         string
 	Query      string
 	AutoSearch bool
-	FilterJSON string
 	CreatedAt  time.Time
 }
 
@@ -683,7 +683,7 @@ func (d *DB) UpsertTransfer(ctx context.Context, tr TransferRecord) error {
 	})
 }
 
-// UpdateTransferState updates state, bytes_done, error, and updated_at for a single transfer ID.
+// UpdateTransferState updates state, bytes_done, local_path (when non-empty), error, and updated_at for a single transfer ID.
 func (d *DB) UpdateTransferState(ctx context.Context, cp TransferCheckpoint) error {
 	if cp.UpdatedAt.IsZero() {
 		cp.UpdatedAt = time.Now().UTC()
@@ -691,11 +691,12 @@ func (d *DB) UpdateTransferState(ctx context.Context, cp TransferCheckpoint) err
 	return d.submit(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		const q = `
 			UPDATE transfers
-			SET state = ?, bytes_done = ?, error = ?, updated_at = ?
+			SET state = ?, bytes_done = ?, local_path = COALESCE(NULLIF(?, ''), local_path), error = ?, updated_at = ?
 			WHERE id = ?`
 		res, err := tx.ExecContext(ctx, q,
 			int64(cp.State),
 			int64(cp.BytesDone),
+			cp.LocalPath,
 			cp.Error,
 			cp.UpdatedAt.UnixMilli(),
 			cp.ID,
@@ -723,7 +724,7 @@ func (d *DB) UpdateTransferCheckpoints(ctx context.Context, cps []TransferCheckp
 	return d.submit(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		const q = `
 			UPDATE transfers
-			SET state = ?, bytes_done = ?, error = ?, updated_at = ?
+			SET state = ?, bytes_done = ?, local_path = COALESCE(NULLIF(?, ''), local_path), error = ?, updated_at = ?
 			WHERE id = ?`
 		stmt, err := tx.PrepareContext(ctx, q)
 		if err != nil {
@@ -739,6 +740,7 @@ func (d *DB) UpdateTransferCheckpoints(ctx context.Context, cps []TransferCheckp
 			if _, err := stmt.ExecContext(ctx,
 				int64(cp.State),
 				int64(cp.BytesDone),
+				cp.LocalPath,
 				cp.Error,
 				updatedAt.UnixMilli(),
 				cp.ID,
@@ -1435,25 +1437,20 @@ func (d *DB) UpsertWishlist(ctx context.Context, w WishlistEntry) error {
 	if strings.TrimSpace(w.Query) == "" {
 		return errors.New("store: wishlist query must not be empty")
 	}
-	if strings.TrimSpace(w.FilterJSON) == "" {
-		w.FilterJSON = "{}"
-	}
 	if w.CreatedAt.IsZero() {
 		w.CreatedAt = time.Now().UTC()
 	}
 	return d.submit(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		const q = `
-			INSERT INTO wishlists (id, query, auto_search, filter_json, created_at)
-			VALUES (?, ?, ?, ?, ?)
+			INSERT INTO wishlists (id, query, auto_search, created_at)
+			VALUES (?, ?, ?, ?)
 			ON CONFLICT(id) DO UPDATE SET
 				query       = excluded.query,
-				auto_search = excluded.auto_search,
-				filter_json = excluded.filter_json`
+				auto_search = excluded.auto_search`
 		_, err := tx.ExecContext(ctx, q,
 			w.ID,
 			w.Query,
 			boolToInt(w.AutoSearch),
-			w.FilterJSON,
 			w.CreatedAt.UnixMilli(),
 		)
 		return err
@@ -1462,11 +1459,11 @@ func (d *DB) UpsertWishlist(ctx context.Context, w WishlistEntry) error {
 
 // GetWishlist retrieves a single wishlist entry by ID.
 func (d *DB) GetWishlist(ctx context.Context, id string) (WishlistEntry, bool, error) {
-	const q = `SELECT id, query, auto_search, filter_json, created_at FROM wishlists WHERE id = ?`
+	const q = `SELECT id, query, auto_search, created_at FROM wishlists WHERE id = ?`
 	var w WishlistEntry
 	var autoSearch int64
 	var createdMs int64
-	err := d.reader.QueryRowContext(ctx, q, id).Scan(&w.ID, &w.Query, &autoSearch, &w.FilterJSON, &createdMs)
+	err := d.reader.QueryRowContext(ctx, q, id).Scan(&w.ID, &w.Query, &autoSearch, &createdMs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return WishlistEntry{}, false, nil
 	}
@@ -1480,11 +1477,11 @@ func (d *DB) GetWishlist(ctx context.Context, id string) (WishlistEntry, bool, e
 
 // GetWishlistByQuery retrieves a single wishlist entry by exact query text.
 func (d *DB) GetWishlistByQuery(ctx context.Context, query string) (WishlistEntry, bool, error) {
-	const q = `SELECT id, query, auto_search, filter_json, created_at FROM wishlists WHERE query = ?`
+	const q = `SELECT id, query, auto_search, created_at FROM wishlists WHERE query = ?`
 	var w WishlistEntry
 	var autoSearch int64
 	var createdMs int64
-	err := d.reader.QueryRowContext(ctx, q, strings.TrimSpace(query)).Scan(&w.ID, &w.Query, &autoSearch, &w.FilterJSON, &createdMs)
+	err := d.reader.QueryRowContext(ctx, q, strings.TrimSpace(query)).Scan(&w.ID, &w.Query, &autoSearch, &createdMs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return WishlistEntry{}, false, nil
 	}
@@ -1498,7 +1495,7 @@ func (d *DB) GetWishlistByQuery(ctx context.Context, query string) (WishlistEntr
 
 // ListWishlists returns all saved wishlists ordered by creation time.
 func (d *DB) ListWishlists(ctx context.Context) ([]WishlistEntry, error) {
-	const q = `SELECT id, query, auto_search, filter_json, created_at FROM wishlists ORDER BY created_at ASC, id ASC`
+	const q = `SELECT id, query, auto_search, created_at FROM wishlists ORDER BY created_at ASC, id ASC`
 	rows, err := d.reader.QueryContext(ctx, q)
 	if err != nil {
 		return nil, err
@@ -1510,7 +1507,7 @@ func (d *DB) ListWishlists(ctx context.Context) ([]WishlistEntry, error) {
 		var w WishlistEntry
 		var autoSearch int64
 		var createdMs int64
-		if err := rows.Scan(&w.ID, &w.Query, &autoSearch, &w.FilterJSON, &createdMs); err != nil {
+		if err := rows.Scan(&w.ID, &w.Query, &autoSearch, &createdMs); err != nil {
 			return nil, err
 		}
 		w.AutoSearch = autoSearch != 0

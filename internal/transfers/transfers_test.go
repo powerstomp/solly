@@ -1191,8 +1191,8 @@ type hookMemStore struct {
 	onProgress func(id string, state State)
 }
 
-func (s *hookMemStore) UpdateTransferProgress(ctx context.Context, id string, state State, bytesDone uint64, errMsg string, updatedAt time.Time) error {
-	err := s.memStore.UpdateTransferProgress(ctx, id, state, bytesDone, errMsg, updatedAt)
+func (s *hookMemStore) UpdateTransferProgress(ctx context.Context, id string, state State, bytesDone uint64, localPath, errMsg string, updatedAt time.Time) error {
+	err := s.memStore.UpdateTransferProgress(ctx, id, state, bytesDone, localPath, errMsg, updatedAt)
 	if s.onProgress != nil {
 		s.onProgress(id, state)
 	}

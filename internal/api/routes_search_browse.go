@@ -30,12 +30,12 @@ type searchSessionOutput struct {
 
 // SearchFilterParams defines shared query filters for flat and grouped search results.
 type SearchFilterParams struct {
-	Sort          string `query:"sort" enum:",rank,size,bitrate,quality,duration,filename,dir,ext,username,user,country,speed,queue" default:""`
-	Ext           string `query:"ext"`
-	RequireExt    string `query:"require_ext"`
-	Rank          string `query:"rank"`
-	RankCutoff    int    `query:"rank_cutoff" minimum:"0"`
-	Query         string `query:"q"`
+	Sort          string `query:"sort" enum:",rank,size,bitrate,quality,duration,filename,dir,ext,username,user,country,speed,queue" default:"" doc:"Sort field. username is an alias for user; quality sorts by audio quality (lossless/bit depth/bitrate)."`
+	Ext           string `query:"ext" doc:"Comma-separated allowed file extensions (e.g. flac,mp3)."`
+	RequireExt    string `query:"require_ext" doc:"Comma-separated extensions that a folder must contain."`
+	Rank          string `query:"rank" doc:"Optional override for the ranking spec (defaults to config search_rank_spec)."`
+	RankCutoff    int    `query:"rank_cutoff" minimum:"0" doc:"Optional override for preferred-match cutoff rules."`
+	Query         string `query:"q" doc:"Case-insensitive substring filter applied within results."`
 	MinBitrate    uint32 `query:"min_bitrate"`
 	MinSize       uint64 `query:"min_size"`
 	MaxSize       uint64 `query:"max_size"`
@@ -108,7 +108,7 @@ type listWishlistsOutput struct {
 	Body struct {
 		Items       []WishlistDTO `json:"items"`
 		IntervalSec int           `json:"interval_sec"`
-		NextRunAt   *time.Time    `json:"next_run_at,omitempty"`
+		NextRunAt   time.Time     `json:"next_run_at,omitzero"`
 	}
 }
 
@@ -216,9 +216,6 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 			return nil, mapErr(ErrUnavailable)
 		}
 		items := deps.Search.ListSearches(ctx)
-		if items == nil {
-			items = []SearchSessionDTO{}
-		}
 		out := &listSearchesOutput{}
 		out.Body.Items = items
 		return out, nil
@@ -229,7 +226,9 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 		Method:        http.MethodPost,
 		Path:          "/api/v1/searches",
 		Summary:       "Start a new outbound Soulseek search",
+		Description:   "Dispatches the search immediately and returns 503 if not connected to the Soulseek server. Soulseek has no end-of-search packet; poll GET /api/v1/searches/{id} (or listen for search.updated SSE events) until idle is true (15s after the last hit) or your deadline expires.",
 		DefaultStatus: http.StatusCreated,
+		Errors:        []int{http.StatusBadRequest, http.StatusServiceUnavailable},
 		Tags:          []string{"Search"},
 	}, func(ctx context.Context, in *startSearchInput) (*searchSessionOutput, error) {
 		if deps.Search == nil {
@@ -247,6 +246,7 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodGet,
 		Path:        "/api/v1/searches/{id}",
 		Summary:     "Get an outbound search session by ID",
+		Errors:      []int{http.StatusNotFound, http.StatusServiceUnavailable},
 		Tags:        []string{"Search"},
 	}, func(ctx context.Context, in *searchIDInput) (*searchSessionOutput, error) {
 		if deps.Search == nil {
@@ -264,6 +264,7 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodDelete,
 		Path:        "/api/v1/searches/{id}",
 		Summary:     "Stop and delete an outbound search session",
+		Errors:      []int{http.StatusNotFound, http.StatusServiceUnavailable},
 		Tags:        []string{"Search"},
 	}, func(ctx context.Context, in *searchIDInput) (*statusMessageOutput, error) {
 		if deps.Search == nil {
@@ -280,6 +281,7 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodGet,
 		Path:        "/api/v1/searches/{id}/results",
 		Summary:     "Get paginated, sorted, and filtered search results",
+		Errors:      []int{http.StatusNotFound, http.StatusServiceUnavailable},
 		Tags:        []string{"Search"},
 	}, func(ctx context.Context, in *searchResultsInput) (*searchResultsOutput, error) {
 		if deps.Search == nil {
@@ -289,9 +291,6 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, mapErr(err)
 		}
-		if page.Items == nil {
-			page.Items = []SearchHitDTO{}
-		}
 		return &searchResultsOutput{Body: page}, nil
 	})
 
@@ -300,6 +299,7 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodGet,
 		Path:        "/api/v1/searches/{id}/groups",
 		Summary:     "Get paginated search results grouped by user and folder",
+		Errors:      []int{http.StatusNotFound, http.StatusServiceUnavailable},
 		Tags:        []string{"Search"},
 	}, func(ctx context.Context, in *searchGroupedResultsInput) (*searchGroupedResultsOutput, error) {
 		if deps.Search == nil {
@@ -308,9 +308,6 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 		page, err := deps.Search.GroupedResults(ctx, in.ID, in.toQuery(in.Offset, in.Limit, in.Dir))
 		if err != nil {
 			return nil, mapErr(err)
-		}
-		if page.Users == nil {
-			page.Users = []SearchUserGroupDTO{}
 		}
 		return &searchGroupedResultsOutput{Body: page}, nil
 	})
@@ -329,9 +326,6 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, mapErr(err)
 		}
-		if items == nil {
-			items = []WishlistDTO{}
-		}
 		out := &listWishlistsOutput{}
 		out.Body.Items = items
 		if sp, ok := deps.Search.(WishlistScheduleProvider); ok {
@@ -346,6 +340,7 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 		Path:          "/api/v1/wishlists",
 		Summary:       "Create or update a wishlist query",
 		DefaultStatus: http.StatusCreated,
+		Errors:        []int{http.StatusBadRequest, http.StatusConflict, http.StatusServiceUnavailable},
 		Tags:          []string{"Search"},
 	}, func(ctx context.Context, in *createWishlistInput) (*wishlistOutput, error) {
 		if deps.Search == nil {
@@ -363,6 +358,7 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodDelete,
 		Path:        "/api/v1/wishlists/{id}",
 		Summary:     "Delete a wishlist query",
+		Errors:      []int{http.StatusNotFound, http.StatusServiceUnavailable},
 		Tags:        []string{"Search"},
 	}, func(ctx context.Context, in *deleteWishlistInput) (*deleteWishlistOutput, error) {
 		if deps.Search == nil {
@@ -383,6 +379,7 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodPost,
 		Path:        "/api/v1/wishlists/{id}/search",
 		Summary:     "Open or trigger a search session for a saved wishlist",
+		Errors:      []int{http.StatusNotFound, http.StatusServiceUnavailable},
 		Tags:        []string{"Search"},
 	}, func(ctx context.Context, in *wishlistIDInput) (*searchSessionOutput, error) {
 		if deps.Search == nil {
@@ -408,9 +405,6 @@ func registerSearchRoutes(api huma.API, deps Dependencies) {
 		items, err := deps.Search.ListHistory(ctx, in.Limit)
 		if err != nil {
 			return nil, mapErr(err)
-		}
-		if items == nil {
-			items = []SearchHistoryDTO{}
 		}
 		out := &listHistoryOutput{}
 		out.Body.Items = items
@@ -452,9 +446,6 @@ func registerBrowseRoutes(api huma.API, deps Dependencies) {
 			return nil, mapErr(ErrUnavailable)
 		}
 		items := deps.Browse.ListCached(ctx)
-		if items == nil {
-			items = []CachedBrowseDTO{}
-		}
 		out := &listCachedBrowsesOutput{}
 		out.Body.Items = items
 		return out, nil
@@ -479,6 +470,7 @@ func registerBrowseRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodGet,
 		Path:        "/api/v1/browse/{username}",
 		Summary:     "Fetch or inspect a remote user's shared folder tree",
+		Errors:      []int{http.StatusNotFound, http.StatusRequestEntityTooLarge, http.StatusServiceUnavailable, http.StatusGatewayTimeout},
 		Tags:        []string{"Browse"},
 	}, func(ctx context.Context, in *browseInput) (*browseOutput, error) {
 		if deps.Browse == nil {
@@ -488,9 +480,6 @@ func registerBrowseRoutes(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, mapErr(err)
 		}
-		if tree.Folders == nil {
-			tree.Folders = []BrowseFolderDTO{}
-		}
 		return &browseOutput{Body: tree}, nil
 	})
 
@@ -499,6 +488,7 @@ func registerBrowseRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodGet,
 		Path:        "/api/v1/browse/{username}/folder",
 		Summary:     "Fetch contents of a single remote folder without fetching the user's full share list",
+		Errors:      []int{http.StatusNotFound, http.StatusServiceUnavailable, http.StatusGatewayTimeout},
 		Tags:        []string{"Browse"},
 	}, func(ctx context.Context, in *browseFolderInput) (*browseFolderOutput, error) {
 		if deps.Browse == nil {
@@ -507,9 +497,6 @@ func registerBrowseRoutes(api huma.API, deps Dependencies) {
 		folder, err := deps.Browse.GetFolder(ctx, in.Username, in.Path)
 		if err != nil {
 			return nil, mapErr(err)
-		}
-		if folder.Files == nil {
-			folder.Files = []RemoteFileDTO{}
 		}
 		return &browseFolderOutput{Body: folder}, nil
 	})
@@ -528,9 +515,6 @@ func registerBrowseRoutes(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, mapErr(err)
 		}
-		if res.Matches == nil {
-			res.Matches = []BrowseSearchHitDTO{}
-		}
 		return &browseSearchOutput{Body: res}, nil
 	})
 
@@ -547,12 +531,6 @@ func registerBrowseRoutes(api huma.API, deps Dependencies) {
 		children, err := deps.Browse.GetChildren(ctx, in.Username, in.Path, in.Refresh)
 		if err != nil {
 			return nil, mapErr(err)
-		}
-		if children.Subfolders == nil {
-			children.Subfolders = []string{}
-		}
-		if children.Files == nil {
-			children.Files = []RemoteFileDTO{}
 		}
 		return &browseChildrenOutput{Body: children}, nil
 	})
@@ -577,8 +555,10 @@ func registerBrowseRoutes(api huma.API, deps Dependencies) {
 		OperationID:   "download-browse-folder",
 		Method:        http.MethodPost,
 		Path:          "/api/v1/browse/{username}/download-folder",
-		Summary:       "Enqueue all files in a remote user's folder for download",
+		Summary:       "Enqueue all or selected files in a remote user's folder for download",
+		Description:   "Supports batch downloading a subset via files and/or exts, optional recursive subfolder traversal, and relative dest_subdir staging within download_dir. Uses the cached browse tree when available or fetches the single folder directly when recursive is false.",
 		DefaultStatus: http.StatusCreated,
+		Errors:        []int{http.StatusBadRequest, http.StatusNotFound, http.StatusServiceUnavailable, http.StatusGatewayTimeout},
 		Tags:          []string{"Browse"},
 	}, func(ctx context.Context, in *downloadFolderInput) (*downloadFolderOutput, error) {
 		if deps.Browse == nil {
@@ -587,9 +567,6 @@ func registerBrowseRoutes(api huma.API, deps Dependencies) {
 		items, err := deps.Browse.DownloadFolder(ctx, in.Username, in.Body)
 		if err != nil {
 			return nil, mapErr(err)
-		}
-		if items == nil {
-			items = []transfers.Snapshot{}
 		}
 		out := &downloadFolderOutput{}
 		out.Body.Items = items

@@ -47,34 +47,78 @@ type Event struct {
 	Payload any    `json:"payload"`
 }
 
+// ConnState identifies the Soulseek server connection state on the wire.
+type ConnState string
+
+const (
+	ConnDisconnected ConnState = "disconnected"
+	ConnConnecting   ConnState = "connecting"
+	ConnHandshaking  ConnState = "handshaking"
+	ConnOnline       ConnState = "online"
+	ConnReconnecting ConnState = "reconnecting"
+	ConnAuthFailed   ConnState = "auth_failed"
+	ConnShuttingDown ConnState = "shutting_down"
+	ConnUnknown      ConnState = "unknown"
+)
+
+// SearchMode identifies an outbound search scope on the wire.
+type SearchMode string
+
+const (
+	SearchModeGlobal   SearchMode = "global"
+	SearchModeRoom     SearchMode = "room"
+	SearchModeBuddy    SearchMode = "buddy"
+	SearchModeUser     SearchMode = "user"
+	SearchModeWishlist SearchMode = "wishlist"
+)
+
+// TransferDirection identifies whether a transfer is a download or upload on the wire.
+type TransferDirection string
+
+const (
+	TransferDirDownload TransferDirection = "download"
+	TransferDirUpload   TransferDirection = "upload"
+)
+
+// TransferState identifies a transfer lifecycle state on the wire.
+type TransferState string
+
+const (
+	TransferStateQueued       TransferState = "queued"
+	TransferStateTransferring TransferState = "transferring"
+	TransferStatePaused       TransferState = "paused"
+	TransferStateCompleted    TransferState = "completed"
+	TransferStateErrored      TransferState = "errored"
+)
+
 // SearchUpdatedPayload summarizes an outbound search update.
 type SearchUpdatedPayload struct {
-	SearchID         string `json:"search_id"`
-	WishlistID       string `json:"wishlist_id,omitempty"`
-	Mode             string `json:"mode,omitempty" enum:"global,room,buddy,user,wishlist"`
-	Token            uint32 `json:"token"`
-	Query            string `json:"query"`
-	HitCount         int    `json:"hit_count"`
-	PeerCount        int    `json:"peer_count"`
-	PreferredMatches int    `json:"preferred_matches"`
-	Revision         uint64 `json:"revision"`
-	Idle             bool   `json:"idle"`
+	SearchID         string     `json:"search_id"`
+	WishlistID       string     `json:"wishlist_id,omitempty"`
+	Mode             SearchMode `json:"mode" enum:"global,room,buddy,user,wishlist"`
+	Token            uint32     `json:"token"`
+	Query            string     `json:"query"`
+	HitCount         int        `json:"hit_count"`
+	PeerCount        int        `json:"peer_count"`
+	PreferredMatches int        `json:"preferred_matches"`
+	Revision         uint64     `json:"revision"`
+	Idle             bool       `json:"idle"`
 }
 
 // TransferPayload summarizes a single transfer state or progress snapshot.
 type TransferPayload struct {
-	ID        string `json:"id"`
-	Direction string `json:"direction"`
-	State     string `json:"state"`
-	Username  string `json:"username"`
-	VirtPath  string `json:"virt_path"`
-	LocalPath string `json:"local_path,omitempty"`
-	Size      uint64 `json:"size"`
-	BytesDone uint64 `json:"bytes_done"`
-	SpeedBps  uint64 `json:"speed_bps"`
-	QueuePos  uint32 `json:"queue_pos,omitempty"`
-	Error     string `json:"error,omitempty"`
-	UpdatedAt int64  `json:"updated_at"`
+	ID        string            `json:"id"`
+	Direction TransferDirection `json:"direction" enum:"download,upload"`
+	State     TransferState     `json:"state" enum:"queued,transferring,paused,completed,errored"`
+	Username  string            `json:"username"`
+	VirtPath  string            `json:"virt_path"`
+	LocalPath string            `json:"local_path" doc:"Canonical absolute local destination path; updated if a filename collision adds a numeric suffix."`
+	Size      uint64            `json:"size"`
+	BytesDone uint64            `json:"bytes_done"`
+	SpeedBps  uint64            `json:"speed_bps"`
+	QueuePos  uint32            `json:"queue_pos"`
+	Error     string            `json:"error,omitempty"`
+	UpdatedAt int64             `json:"updated_at"`
 }
 
 // TransfersTickPayload carries the 1Hz coalesced transfer progress snapshot.
@@ -111,11 +155,11 @@ type PrivateMessagePayload struct {
 
 // ConnStatusPayload reports daemon connection state changes.
 type ConnStatusPayload struct {
-	State      string `json:"state" enum:"disconnected,connecting,handshaking,online,reconnecting,auth_failed,shutting_down,unknown"`
-	Username   string `json:"username,omitempty"`
-	ServerAddr string `json:"server_addr,omitempty"`
-	ListenPort uint16 `json:"listen_port,omitempty"`
-	Error      string `json:"error,omitempty"`
+	State      ConnState `json:"state" enum:"disconnected,connecting,handshaking,online,reconnecting,auth_failed,shutting_down,unknown"`
+	Username   string    `json:"username,omitempty"`
+	ServerAddr string    `json:"server_addr,omitempty"`
+	ListenPort uint16    `json:"listen_port,omitempty"`
+	Error      string    `json:"error,omitempty"`
 }
 
 // ConfigUpdatedPayload notifies subscribers when server-synced UI configuration changes.

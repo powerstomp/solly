@@ -24,15 +24,23 @@ func newDownloadStorage(dlDir, incDir string) downloadStorage {
 	if dlDir == "" {
 		dlDir = "./downloads"
 	}
-	dlDir = filepath.Clean(dlDir)
+	dlDir = absClean(dlDir)
 	if incDir == "" {
 		incDir = filepath.Join(dlDir, "incomplete")
 	}
-	incDir = filepath.Clean(incDir)
+	incDir = absClean(incDir)
 	return downloadStorage{
 		dlDir:  dlDir,
 		incDir: incDir,
 	}
+}
+
+func absClean(path string) string {
+	clean := filepath.Clean(path)
+	if abs, err := filepath.Abs(clean); err == nil {
+		return abs
+	}
+	return clean
 }
 
 func (s downloadStorage) displayPath(destRel string) string {
