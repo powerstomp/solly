@@ -40,6 +40,7 @@ type SearchFilterParams struct {
 	MinSize       uint64 `query:"min_size"`
 	MaxSize       uint64 `query:"max_size"`
 	SlotAvailable string `query:"slot_available" enum:",true,false"`
+	PublicOnly    string `query:"public_only" enum:",true,false"`
 }
 
 func (p SearchFilterParams) toQuery(offset, limit int, dir string) SearchResultsQuery {
@@ -51,6 +52,15 @@ func (p SearchFilterParams) toQuery(offset, limit int, dir string) SearchResults
 	case "false":
 		v := false
 		slotPtr = &v
+	}
+	var publicPtr *bool
+	switch p.PublicOnly {
+	case "true":
+		v := true
+		publicPtr = &v
+	case "false":
+		v := false
+		publicPtr = &v
 	}
 	return SearchResultsQuery{
 		Offset:        offset,
@@ -66,6 +76,7 @@ func (p SearchFilterParams) toQuery(offset, limit int, dir string) SearchResults
 		MinSize:       p.MinSize,
 		MaxSize:       p.MaxSize,
 		SlotAvailable: slotPtr,
+		PublicOnly:    publicPtr,
 	}
 }
 
@@ -73,7 +84,7 @@ type searchResultsInput struct {
 	ID     string `path:"id" minLength:"1"`
 	Offset int    `query:"offset" minimum:"0" default:"0"`
 	Limit  int    `query:"limit" minimum:"1" maximum:"500" default:"100"`
-	Dir    string `query:"dir" enum:",asc,desc" default:"asc"`
+	Dir    string `query:"dir" enum:",asc,desc" default:"desc"`
 	SearchFilterParams
 }
 

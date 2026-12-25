@@ -9,22 +9,29 @@ import (
 	"github.com/powerstomp/solly/internal/transfers"
 )
 
+type transferDirectionInput struct {
+	Direction string `path:"direction" enum:"download,upload"`
+}
+
 type listTransfersInput struct {
-	State   string `query:"state" enum:",queued,transferring,paused,completed,errored"`
-	User    string `query:"q"`
-	Grouped bool   `query:"grouped"`
-	Sort    string `query:"sort" enum:",status,created,recent,user"`
-	Dir     string `query:"dir" enum:",asc,desc"`
-	Limit   int    `query:"limit" minimum:"0" maximum:"500"`
-	Offset  int    `query:"offset" minimum:"0" default:"0"`
+	Direction string `path:"direction" enum:"download,upload"`
+	State     string `query:"state" enum:",queued,transferring,paused,completed,errored"`
+	User      string `query:"q"`
+	Grouped   bool   `query:"grouped"`
+	Sort      string `query:"sort" enum:",status,created,recent,user"`
+	Dir       string `query:"dir" enum:",asc,desc"`
+	Limit     int    `query:"limit" minimum:"0" maximum:"500"`
+	Offset    int    `query:"offset" minimum:"0" default:"0"`
 }
 
 type listTransfersOutput struct {
 	Body struct {
-		Items      []transfers.Snapshot          `json:"items"`
-		Total      int                           `json:"total"`
-		TotalUsers int                           `json:"total_users"`
-		Counts     transfers.TransferStateCounts `json:"counts"`
+		Items          []transfers.Snapshot          `json:"items"`
+		Total          int                           `json:"total"`
+		TotalUsers     int                           `json:"total_users"`
+		Counts         transfers.TransferStateCounts `json:"counts"`
+		DownloadCounts transfers.TransferStateCounts `json:"download_counts"`
+		UploadCounts   transfers.TransferStateCounts `json:"upload_counts"`
 	}
 }
 
@@ -43,16 +50,19 @@ type transferOutput struct {
 }
 
 type transferIDInput struct {
-	ID string `path:"id" minLength:"1"`
+	Direction string `path:"direction" enum:"download,upload"`
+	ID        string `path:"id" minLength:"1"`
 }
 
-type deleteDownloadInput struct {
+type deleteTransferInput struct {
+	Direction        string `path:"direction" enum:"download,upload"`
 	ID               string `path:"id" minLength:"1"`
 	DeleteIncomplete bool   `query:"delete_incomplete"`
 }
 
 type clearTransfersInput struct {
-	Body struct {
+	Direction string `path:"direction" enum:"download,upload"`
+	Body      struct {
 		States []string `json:"states,omitempty"`
 		User   string   `json:"user,omitempty"`
 	}
@@ -137,19 +147,19 @@ type updatePeerInput struct {
 
 func registerTransferRoutes(api huma.API, deps Dependencies) {
 	huma.Register(api, huma.Operation{
-		OperationID: "list-downloads",
+		OperationID: "list-transfers",
 		Method:      http.MethodGet,
-		Path:        "/api/v1/downloads",
-		Summary:     "List downloads",
+		Path:        "/api/v1/transfers/{direction}",
+		Summary:     "List downloads or uploads with counts for both directions",
 		Tags:        []string{"Transfers"},
 	}, func(ctx context.Context, in *listTransfersInput) (*listTransfersOutput, error) {
-		return handleListTransfers(ctx, deps.Transfers, transfers.DirDownload, in)
+		return handleListTransfers(ctx, deps.Transfers, parseTransferDirection(in.Direction), in)
 	})
 
 	huma.Register(api, huma.Operation{
 		OperationID:   "enqueue-download",
 		Method:        http.MethodPost,
-		Path:          "/api/v1/downloads",
+		Path:          "/api/v1/transfers/download",
 		Summary:       "Enqueue a file download from a remote peer",
 		DefaultStatus: http.StatusCreated,
 		Tags:          []string{"Transfers"},
@@ -171,74 +181,98 @@ func registerTransferRoutes(api huma.API, deps Dependencies) {
 	})
 
 	huma.Register(api, huma.Operation{
-		OperationID: "pause-download",
+		OperationID: "pause-transfer",
 		Method:      http.MethodPost,
-		Path:        "/api/v1/downloads/{id}/pause",
-		Summary:     "Pause an active or queued download",
+		Path:        "/api/v1/transfers/{direction}/{id}/pause",
+		Summary:     "Pause an active or queued transfer",
 		Tags:        []string{"Transfers"},
 	}, func(ctx context.Context, in *transferIDInput) (*statusMessageOutput, error) {
 		if deps.Transfers == nil {
 			return nil, mapErr(ErrUnavailable)
 		}
-		if err := deps.Transfers.PauseDownload(ctx, in.ID); err != nil {
+		var err error
+		if parseTransferDirection(in.Direction) == transfers.DirUpload {
+			err = deps.Transfers.PauseUpload(ctx, in.ID)
+		} else {
+			err = deps.Transfers.PauseDownload(ctx, in.ID)
+		}
+		if err != nil {
 			return nil, mapErr(err)
 		}
 		return okStatus(), nil
 	})
 
 	huma.Register(api, huma.Operation{
-		OperationID: "resume-download",
+		OperationID: "resume-transfer",
 		Method:      http.MethodPost,
-		Path:        "/api/v1/downloads/{id}/resume",
-		Summary:     "Resume a paused download",
+		Path:        "/api/v1/transfers/{direction}/{id}/resume",
+		Summary:     "Resume a paused transfer",
 		Tags:        []string{"Transfers"},
 	}, func(ctx context.Context, in *transferIDInput) (*statusMessageOutput, error) {
 		if deps.Transfers == nil {
 			return nil, mapErr(ErrUnavailable)
 		}
-		if err := deps.Transfers.ResumeDownload(ctx, in.ID); err != nil {
+		var err error
+		if parseTransferDirection(in.Direction) == transfers.DirUpload {
+			err = deps.Transfers.ResumeUpload(ctx, in.ID)
+		} else {
+			err = deps.Transfers.ResumeDownload(ctx, in.ID)
+		}
+		if err != nil {
 			return nil, mapErr(err)
 		}
 		return okStatus(), nil
 	})
 
 	huma.Register(api, huma.Operation{
-		OperationID: "retry-download",
+		OperationID: "retry-transfer",
 		Method:      http.MethodPost,
-		Path:        "/api/v1/downloads/{id}/retry",
-		Summary:     "Retry an errored or paused download",
+		Path:        "/api/v1/transfers/{direction}/{id}/retry",
+		Summary:     "Retry an errored or paused transfer",
 		Tags:        []string{"Transfers"},
 	}, func(ctx context.Context, in *transferIDInput) (*statusMessageOutput, error) {
 		if deps.Transfers == nil {
 			return nil, mapErr(ErrUnavailable)
 		}
-		if err := deps.Transfers.RetryDownload(ctx, in.ID); err != nil {
+		var err error
+		if parseTransferDirection(in.Direction) == transfers.DirUpload {
+			err = deps.Transfers.RetryUpload(ctx, in.ID)
+		} else {
+			err = deps.Transfers.RetryDownload(ctx, in.ID)
+		}
+		if err != nil {
 			return nil, mapErr(err)
 		}
 		return okStatus(), nil
 	})
 
 	huma.Register(api, huma.Operation{
-		OperationID: "remove-download",
+		OperationID: "remove-transfer",
 		Method:      http.MethodDelete,
-		Path:        "/api/v1/downloads/{id}",
-		Summary:     "Cancel and remove a download",
+		Path:        "/api/v1/transfers/{direction}/{id}",
+		Summary:     "Cancel and remove a transfer",
 		Tags:        []string{"Transfers"},
-	}, func(ctx context.Context, in *deleteDownloadInput) (*statusMessageOutput, error) {
+	}, func(ctx context.Context, in *deleteTransferInput) (*statusMessageOutput, error) {
 		if deps.Transfers == nil {
 			return nil, mapErr(ErrUnavailable)
 		}
-		if err := deps.Transfers.RemoveDownload(ctx, in.ID, in.DeleteIncomplete); err != nil {
+		var err error
+		if parseTransferDirection(in.Direction) == transfers.DirUpload {
+			err = deps.Transfers.RemoveUpload(ctx, in.ID)
+		} else {
+			err = deps.Transfers.RemoveDownload(ctx, in.ID, in.DeleteIncomplete)
+		}
+		if err != nil {
 			return nil, mapErr(err)
 		}
 		return okStatus(), nil
 	})
 
 	huma.Register(api, huma.Operation{
-		OperationID: "clear-downloads",
+		OperationID: "clear-transfers",
 		Method:      http.MethodPost,
-		Path:        "/api/v1/downloads/clear",
-		Summary:     "Clear downloads matching optional states",
+		Path:        "/api/v1/transfers/{direction}/clear",
+		Summary:     "Clear transfers matching optional states",
 		Tags:        []string{"Transfers"},
 	}, func(ctx context.Context, in *clearTransfersInput) (*statusMessageOutput, error) {
 		if deps.Transfers == nil {
@@ -248,105 +282,23 @@ func registerTransferRoutes(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, mapErr(err)
 		}
-		if err := deps.Transfers.ClearDownloadsFiltered(ctx, in.Body.User, states...); err != nil {
-			return nil, mapErr(err)
+		if parseTransferDirection(in.Direction) == transfers.DirUpload {
+			err = deps.Transfers.ClearUploadsFiltered(ctx, in.Body.User, states...)
+		} else {
+			err = deps.Transfers.ClearDownloadsFiltered(ctx, in.Body.User, states...)
 		}
-		return okStatus(), nil
-	})
-
-	huma.Register(api, huma.Operation{
-		OperationID: "list-uploads",
-		Method:      http.MethodGet,
-		Path:        "/api/v1/uploads",
-		Summary:     "List uploads",
-		Tags:        []string{"Transfers"},
-	}, func(ctx context.Context, in *listTransfersInput) (*listTransfersOutput, error) {
-		return handleListTransfers(ctx, deps.Transfers, transfers.DirUpload, in)
-	})
-
-	huma.Register(api, huma.Operation{
-		OperationID: "pause-upload",
-		Method:      http.MethodPost,
-		Path:        "/api/v1/uploads/{id}/pause",
-		Summary:     "Pause an active or queued upload",
-		Tags:        []string{"Transfers"},
-	}, func(ctx context.Context, in *transferIDInput) (*statusMessageOutput, error) {
-		if deps.Transfers == nil {
-			return nil, mapErr(ErrUnavailable)
-		}
-		if err := deps.Transfers.PauseUpload(ctx, in.ID); err != nil {
-			return nil, mapErr(err)
-		}
-		return okStatus(), nil
-	})
-
-	huma.Register(api, huma.Operation{
-		OperationID: "resume-upload",
-		Method:      http.MethodPost,
-		Path:        "/api/v1/uploads/{id}/resume",
-		Summary:     "Resume a paused upload",
-		Tags:        []string{"Transfers"},
-	}, func(ctx context.Context, in *transferIDInput) (*statusMessageOutput, error) {
-		if deps.Transfers == nil {
-			return nil, mapErr(ErrUnavailable)
-		}
-		if err := deps.Transfers.ResumeUpload(ctx, in.ID); err != nil {
-			return nil, mapErr(err)
-		}
-		return okStatus(), nil
-	})
-
-	huma.Register(api, huma.Operation{
-		OperationID: "retry-upload",
-		Method:      http.MethodPost,
-		Path:        "/api/v1/uploads/{id}/retry",
-		Summary:     "Retry a paused or errored upload",
-		Tags:        []string{"Transfers"},
-	}, func(ctx context.Context, in *transferIDInput) (*statusMessageOutput, error) {
-		if deps.Transfers == nil {
-			return nil, mapErr(ErrUnavailable)
-		}
-		if err := deps.Transfers.RetryUpload(ctx, in.ID); err != nil {
-			return nil, mapErr(err)
-		}
-		return okStatus(), nil
-	})
-
-	huma.Register(api, huma.Operation{
-		OperationID: "remove-upload",
-		Method:      http.MethodDelete,
-		Path:        "/api/v1/uploads/{id}",
-		Summary:     "Cancel and remove an upload",
-		Tags:        []string{"Transfers"},
-	}, func(ctx context.Context, in *transferIDInput) (*statusMessageOutput, error) {
-		if deps.Transfers == nil {
-			return nil, mapErr(ErrUnavailable)
-		}
-		if err := deps.Transfers.RemoveUpload(ctx, in.ID); err != nil {
-			return nil, mapErr(err)
-		}
-		return okStatus(), nil
-	})
-
-	huma.Register(api, huma.Operation{
-		OperationID: "clear-uploads",
-		Method:      http.MethodPost,
-		Path:        "/api/v1/uploads/clear",
-		Summary:     "Clear uploads matching optional states",
-		Tags:        []string{"Transfers"},
-	}, func(ctx context.Context, in *clearTransfersInput) (*statusMessageOutput, error) {
-		if deps.Transfers == nil {
-			return nil, mapErr(ErrUnavailable)
-		}
-		states, err := parseTransferStates(in.Body.States)
 		if err != nil {
 			return nil, mapErr(err)
 		}
-		if err := deps.Transfers.ClearUploadsFiltered(ctx, in.Body.User, states...); err != nil {
-			return nil, mapErr(err)
-		}
 		return okStatus(), nil
 	})
+}
+
+func parseTransferDirection(name string) transfers.Direction {
+	if name == "upload" {
+		return transfers.DirUpload
+	}
+	return transfers.DirDownload
 }
 
 func registerChatRoutes(api huma.API, deps Dependencies) {
@@ -656,13 +608,26 @@ func handleListTransfers(
 		Offset:    in.Offset,
 	}
 	var (
-		page transfers.HistoryPage
-		err  error
+		page      transfers.HistoryPage
+		otherPage transfers.HistoryPage
+		err       error
 	)
+	countQ := transfers.HistoryQuery{
+		UserQuery: in.User,
+		Grouped:   false,
+		Limit:     1,
+		Offset:    0,
+	}
 	if dir == transfers.DirUpload {
 		page, err = mgr.QueryUploads(ctx, q)
+		if err == nil {
+			otherPage, err = mgr.QueryDownloads(ctx, countQ)
+		}
 	} else {
 		page, err = mgr.QueryDownloads(ctx, q)
+		if err == nil {
+			otherPage, err = mgr.QueryUploads(ctx, countQ)
+		}
 	}
 	if err != nil {
 		return nil, mapErr(err)
@@ -675,6 +640,13 @@ func handleListTransfers(
 	out.Body.Total = page.Total
 	out.Body.TotalUsers = page.TotalUsers
 	out.Body.Counts = page.Counts
+	if dir == transfers.DirUpload {
+		out.Body.UploadCounts = page.Counts
+		out.Body.DownloadCounts = otherPage.Counts
+	} else {
+		out.Body.DownloadCounts = page.Counts
+		out.Body.UploadCounts = otherPage.Counts
+	}
 	return out, nil
 }
 

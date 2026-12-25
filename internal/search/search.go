@@ -127,6 +127,7 @@ type SessionSummary struct {
 	Token      uint32    `json:"token"`
 	Query      string    `json:"query"`
 	Mode       Mode      `json:"mode"`
+	Target     string    `json:"target,omitempty"`
 	WishlistID string    `json:"wishlist_id,omitempty"`
 	Idle       bool      `json:"idle"`
 	Revision   uint64    `json:"revision"`
@@ -143,6 +144,7 @@ type Session struct {
 	Token      uint32
 	Query      string
 	Mode       Mode
+	Target     string
 	WishlistID string
 	Idle       bool
 	Revision   uint64
@@ -229,6 +231,13 @@ func (s *Session) PreferredMatchCount(spec string, cutoff int, isBuddy func(stri
 	return count
 }
 
+// SetTarget records the target room or username for room/user searches.
+func (s *Session) SetTarget(target string) {
+	s.mu.Lock()
+	s.Target = strings.TrimSpace(target)
+	s.mu.Unlock()
+}
+
 // Summary returns a point-in-time snapshot of the session's metadata.
 func (s *Session) Summary() SessionSummary {
 	s.mu.RLock()
@@ -238,6 +247,7 @@ func (s *Session) Summary() SessionSummary {
 		Token:      s.Token,
 		Query:      s.Query,
 		Mode:       s.Mode,
+		Target:     s.Target,
 		WishlistID: s.WishlistID,
 		Idle:       s.Idle,
 		Revision:   s.Revision,
@@ -891,7 +901,7 @@ func (m *Manager) Remove(id string) bool {
 	return true
 }
 
-// List returns summaries of all active search sessions sorted by creation time.
+// List returns summaries of all active search sessions sorted newest first.
 func (m *Manager) List() []SessionSummary {
 	m.mu.RLock()
 	sessions := make([]*Session, 0, len(m.byID))
@@ -905,10 +915,10 @@ func (m *Manager) List() []SessionSummary {
 		out[i] = s.Summary()
 	}
 	slices.SortFunc(out, func(a, b SessionSummary) int {
-		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+		if c := b.CreatedAt.Compare(a.CreatedAt); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.ID, b.ID)
+		return cmp.Compare(b.ID, a.ID)
 	})
 	return out
 }

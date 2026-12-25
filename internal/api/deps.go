@@ -373,6 +373,8 @@ type SearchSessionDTO struct {
 	Token            uint32    `json:"token"`
 	Query            string    `json:"query"`
 	Mode             string    `json:"mode" enum:"global,room,buddy,user,wishlist"`
+	Room             string    `json:"room,omitempty"`
+	Username         string    `json:"username,omitempty"`
 	WishlistID       string    `json:"wishlist_id,omitempty"`
 	Idle             bool      `json:"idle"`
 	Revision         uint64    `json:"revision"`
@@ -406,6 +408,7 @@ type SearchResultsQuery struct {
 	MinSize       uint64
 	MaxSize       uint64
 	SlotAvailable *bool
+	PublicOnly    *bool
 }
 
 // SearchHitDTO represents one search result hit joined with its peer info.

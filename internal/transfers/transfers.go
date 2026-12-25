@@ -208,9 +208,9 @@ func (t *Transfer) persistenceRecord() PersistenceRecord {
 // Snapshot is a race-free point-in-time copy of a Transfer.
 type Snapshot struct {
 	ID        string    `json:"id"`
-	Dir       Direction `json:"dir"`
+	Dir       Direction `json:"-"`
 	Direction string    `json:"direction"`
-	State     State     `json:"state_code"`
+	State     State     `json:"-"`
 	StateName string    `json:"state"`
 	Username  string    `json:"username"`
 	VirtPath  string    `json:"virt_path"`

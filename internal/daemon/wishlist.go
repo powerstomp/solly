@@ -236,14 +236,7 @@ func (w *wishlistRunner) PersistSession(ctx context.Context, sessID string) {
 	}
 	sum := sess.Summary()
 	wID := sum.WishlistID
-	if wID == "" {
-		var ok bool
-		wID, ok = strings.CutPrefix(sessID, wishlistSessionPrefix)
-		if !ok || wID == "" {
-			return
-		}
-	}
-	if sum.Mode != search.ModeWishlist {
+	if wID == "" || sum.Mode != search.ModeWishlist {
 		return
 	}
 

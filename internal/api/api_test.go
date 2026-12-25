@@ -750,7 +750,7 @@ func TestRESTEndpointsAndOpenAPI(t *testing.T) {
 		t.Fatalf("download folder status = %d", resp.StatusCode)
 	}
 
-	resp = doJSON(t, http.MethodGet, srv.URL+"/api/v1/downloads", "", nil)
+	resp = doJSON(t, http.MethodGet, srv.URL+"/api/v1/transfers/download", "", nil)
 	var dlList struct {
 		Items []transfers.Snapshot `json:"items"`
 	}
@@ -761,14 +761,14 @@ func TestRESTEndpointsAndOpenAPI(t *testing.T) {
 	}
 
 	dlID := dlList.Items[0].ID
-	resp = doJSON(t, http.MethodPost, srv.URL+"/api/v1/downloads/"+dlID+"/pause", "", nil)
+	resp = doJSON(t, http.MethodPost, srv.URL+"/api/v1/transfers/download/"+dlID+"/pause", "", nil)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("pause download status = %d", resp.StatusCode)
 	}
 
 	// Enqueue a second download from another peer and verify user filtering + pagination.
-	resp = doJSON(t, http.MethodPost, srv.URL+"/api/v1/downloads", "", map[string]any{
+	resp = doJSON(t, http.MethodPost, srv.URL+"/api/v1/transfers/download", "", map[string]any{
 		"username":  "carol",
 		"virt_path": `music\song2.flac`,
 		"size":      1024,
@@ -779,16 +779,18 @@ func TestRESTEndpointsAndOpenAPI(t *testing.T) {
 		t.Fatalf("enqueue carol download status = %d", resp.StatusCode)
 	}
 
-	resp = doJSON(t, http.MethodGet, srv.URL+"/api/v1/downloads?q=caro&grouped=false&limit=1&offset=0", "", nil)
+	resp = doJSON(t, http.MethodGet, srv.URL+"/api/v1/transfers/download?q=caro&grouped=false&limit=1&offset=0", "", nil)
 	var dlFiltered struct {
-		Items      []transfers.Snapshot          `json:"items"`
-		Total      int                           `json:"total"`
-		TotalUsers int                           `json:"total_users"`
-		Counts     transfers.TransferStateCounts `json:"counts"`
+		Items          []transfers.Snapshot          `json:"items"`
+		Total          int                           `json:"total"`
+		TotalUsers     int                           `json:"total_users"`
+		Counts         transfers.TransferStateCounts `json:"counts"`
+		DownloadCounts transfers.TransferStateCounts `json:"download_counts"`
+		UploadCounts   transfers.TransferStateCounts `json:"upload_counts"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&dlFiltered)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || dlFiltered.Total != 1 || dlFiltered.Counts.Paused != 1 || len(dlFiltered.Items) != 1 || dlFiltered.Items[0].Username != "carol" {
+	if resp.StatusCode != http.StatusOK || dlFiltered.Total != 1 || dlFiltered.Counts.Paused != 1 || dlFiltered.DownloadCounts.Paused != 1 || len(dlFiltered.Items) != 1 || dlFiltered.Items[0].Username != "carol" {
 		t.Fatalf("filtered paginated downloads unexpected: status=%d body=%+v", resp.StatusCode, dlFiltered)
 	}
 

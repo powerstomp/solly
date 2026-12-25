@@ -379,7 +379,7 @@ func parseSearchMode(s string) search.Mode {
 }
 
 func toSearchSessionDTO(sum search.SessionSummary, prefMatches int) api.SearchSessionDTO {
-	return api.SearchSessionDTO{
+	dto := api.SearchSessionDTO{
 		ID:               sum.ID,
 		Token:            sum.Token,
 		Query:            sum.Query,
@@ -393,6 +393,12 @@ func toSearchSessionDTO(sum search.SessionSummary, prefMatches int) api.SearchSe
 		CreatedAt:        sum.CreatedAt,
 		LastHitAt:        sum.LastHitAt,
 	}
+	if sum.Mode == search.ModeRoom {
+		dto.Room = sum.Target
+	} else if sum.Mode == search.ModeUser {
+		dto.Username = sum.Target
+	}
+	return dto
 }
 
 func (s searchService) sessionDTO(sess *search.Session, cfg config.Config) api.SearchSessionDTO {
@@ -428,6 +434,11 @@ func (s searchService) StartSearch(ctx context.Context, req api.StartSearchReque
 	sess, err := s.d.searchMgr.StartSession(req.Query, mode)
 	if err != nil {
 		return api.SearchSessionDTO{}, fmt.Errorf("%w: %w", api.ErrInvalidInput, err)
+	}
+	if mode == search.ModeRoom {
+		sess.SetTarget(req.Room)
+	} else if mode == search.ModeUser {
+		sess.SetTarget(req.Username)
 	}
 	_ = s.d.db.RecordSearchHistory(ctx, sess.Query, time.Now().UTC())
 
@@ -467,8 +478,6 @@ func (s searchService) StopSearch(ctx context.Context, id string) error {
 	s.d.searchMgr.Remove(id)
 	if wID != "" {
 		s.d.wishlist.ClearPersistedResults(ctx, wID)
-	} else if fallbackID, isWish := strings.CutPrefix(id, wishlistSessionPrefix); isWish {
-		s.d.wishlist.ClearPersistedResults(ctx, fallbackID)
 	}
 	return nil
 }
@@ -509,6 +518,7 @@ func (s searchService) toSearchQueryParams(q api.SearchResultsQuery) search.Quer
 		MinSize:     q.MinSize,
 		MaxSize:     q.MaxSize,
 		SlotOnly:    q.SlotAvailable != nil && *q.SlotAvailable,
+		PublicOnly:  q.PublicOnly != nil && *q.PublicOnly,
 		IsBuddy:     s.d.policy.IsBuddy,
 	}
 }
@@ -636,12 +646,7 @@ func (s searchService) wishlistDTO(r store.WishlistEntry, cfg config.Config) api
 		LastHitAt:        nil,
 		Deleted:          false,
 	}
-	var sess *search.Session
-	var ok bool
-	if sess, ok = s.d.searchMgr.GetByWishlistID(r.ID); !ok {
-		sess, ok = s.d.searchMgr.Get(wishlistSessionPrefix + r.ID)
-	}
-	if ok {
+	if sess, ok := s.d.searchMgr.GetByWishlistID(r.ID); ok {
 		sum := sess.Summary()
 		dto.SessionID = sum.ID
 		dto.HitCount = sum.HitCount
@@ -734,11 +739,7 @@ func (s searchService) UpsertWishlist(ctx context.Context, req api.CreateWishlis
 		}
 	}
 	if !promoted {
-		sess, ok := s.d.searchMgr.GetByWishlistID(entry.ID)
-		if !ok {
-			sess, ok = s.d.searchMgr.Get(wishlistSessionPrefix + entry.ID)
-		}
-		if ok {
+		if sess, ok := s.d.searchMgr.GetByWishlistID(entry.ID); ok {
 			sum := sess.Summary()
 			if !entry.AutoSearch || sum.Query != entry.Query {
 				if nm := s.d.currentNet(); nm != nil {
