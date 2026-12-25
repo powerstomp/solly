@@ -400,9 +400,11 @@ export type ListTransfersOutputBody = {
      */
     readonly $schema?: string;
     counts: TransferStateCounts;
+    download_counts: TransferStateCounts;
     items: Array<Snapshot> | null;
     total: number;
     total_users: number;
+    upload_counts: TransferStateCounts;
 };
 
 export type ListWishlistsOutputBody = {
@@ -613,7 +615,9 @@ export type SearchSessionDto = {
     preferred_matches: number;
     query: string;
     revision: number;
+    room?: string;
     token: number;
+    username?: string;
     wishlist_id?: string;
 };
 
@@ -684,7 +688,6 @@ export type Snapshot = {
     readonly $schema?: string;
     bytes_done: number;
     created_at: string;
-    dir: number;
     direction: string;
     error?: string;
     id: string;
@@ -693,7 +696,6 @@ export type Snapshot = {
     size: number;
     speed_bps: number;
     state: string;
-    state_code: number;
     updated_at: string;
     username: string;
     virt_path: string;
@@ -1044,9 +1046,11 @@ export type ListSearchesOutputBodyWritable = {
 
 export type ListTransfersOutputBodyWritable = {
     counts: TransferStateCounts;
+    download_counts: TransferStateCounts;
     items: Array<SnapshotWritable> | null;
     total: number;
     total_users: number;
+    upload_counts: TransferStateCounts;
 };
 
 export type ListWishlistsOutputBodyWritable = {
@@ -1150,7 +1154,9 @@ export type SearchSessionDtoWritable = {
     preferred_matches: number;
     query: string;
     revision: number;
+    room?: string;
     token: number;
+    username?: string;
     wishlist_id?: string;
 };
 
@@ -1171,7 +1177,6 @@ export type SharesSummaryWritable = {
 export type SnapshotWritable = {
     bytes_done: number;
     created_at: string;
-    dir: number;
     direction: string;
     error?: string;
     id: string;
@@ -1180,7 +1185,6 @@ export type SnapshotWritable = {
     size: number;
     speed_bps: number;
     state: string;
-    state_code: number;
     updated_at: string;
     username: string;
     virt_path: string;
@@ -1708,199 +1712,6 @@ export type GetDiagnosticsResponses = {
 };
 
 export type GetDiagnosticsResponse = GetDiagnosticsResponses[keyof GetDiagnosticsResponses];
-
-export type ListDownloadsData = {
-    body?: never;
-    path?: never;
-    query?: {
-        state?: '' | 'queued' | 'transferring' | 'paused' | 'completed' | 'errored';
-        q?: string;
-        grouped?: boolean;
-        sort?: '' | 'status' | 'created' | 'recent' | 'user';
-        dir?: '' | 'asc' | 'desc';
-        limit?: number;
-        offset?: number;
-    };
-    url: '/api/v1/downloads';
-};
-
-export type ListDownloadsErrors = {
-    /**
-     * Error
-     */
-    default: ErrorModel;
-};
-
-export type ListDownloadsError = ListDownloadsErrors[keyof ListDownloadsErrors];
-
-export type ListDownloadsResponses = {
-    /**
-     * OK
-     */
-    200: ListTransfersOutputBody;
-};
-
-export type ListDownloadsResponse = ListDownloadsResponses[keyof ListDownloadsResponses];
-
-export type EnqueueDownloadData = {
-    body: EnqueueDownloadInputBodyWritable;
-    path?: never;
-    query?: never;
-    url: '/api/v1/downloads';
-};
-
-export type EnqueueDownloadErrors = {
-    /**
-     * Error
-     */
-    default: ErrorModel;
-};
-
-export type EnqueueDownloadError = EnqueueDownloadErrors[keyof EnqueueDownloadErrors];
-
-export type EnqueueDownloadResponses = {
-    /**
-     * Created
-     */
-    201: Snapshot;
-};
-
-export type EnqueueDownloadResponse = EnqueueDownloadResponses[keyof EnqueueDownloadResponses];
-
-export type ClearDownloadsData = {
-    body: ClearTransfersInputBodyWritable;
-    path?: never;
-    query?: never;
-    url: '/api/v1/downloads/clear';
-};
-
-export type ClearDownloadsErrors = {
-    /**
-     * Error
-     */
-    default: ErrorModel;
-};
-
-export type ClearDownloadsError = ClearDownloadsErrors[keyof ClearDownloadsErrors];
-
-export type ClearDownloadsResponses = {
-    /**
-     * OK
-     */
-    200: StatusMessageOutputBody;
-};
-
-export type ClearDownloadsResponse = ClearDownloadsResponses[keyof ClearDownloadsResponses];
-
-export type RemoveDownloadData = {
-    body?: never;
-    path: {
-        id: string;
-    };
-    query?: {
-        delete_incomplete?: boolean;
-    };
-    url: '/api/v1/downloads/{id}';
-};
-
-export type RemoveDownloadErrors = {
-    /**
-     * Error
-     */
-    default: ErrorModel;
-};
-
-export type RemoveDownloadError = RemoveDownloadErrors[keyof RemoveDownloadErrors];
-
-export type RemoveDownloadResponses = {
-    /**
-     * OK
-     */
-    200: StatusMessageOutputBody;
-};
-
-export type RemoveDownloadResponse = RemoveDownloadResponses[keyof RemoveDownloadResponses];
-
-export type PauseDownloadData = {
-    body?: never;
-    path: {
-        id: string;
-    };
-    query?: never;
-    url: '/api/v1/downloads/{id}/pause';
-};
-
-export type PauseDownloadErrors = {
-    /**
-     * Error
-     */
-    default: ErrorModel;
-};
-
-export type PauseDownloadError = PauseDownloadErrors[keyof PauseDownloadErrors];
-
-export type PauseDownloadResponses = {
-    /**
-     * OK
-     */
-    200: StatusMessageOutputBody;
-};
-
-export type PauseDownloadResponse = PauseDownloadResponses[keyof PauseDownloadResponses];
-
-export type ResumeDownloadData = {
-    body?: never;
-    path: {
-        id: string;
-    };
-    query?: never;
-    url: '/api/v1/downloads/{id}/resume';
-};
-
-export type ResumeDownloadErrors = {
-    /**
-     * Error
-     */
-    default: ErrorModel;
-};
-
-export type ResumeDownloadError = ResumeDownloadErrors[keyof ResumeDownloadErrors];
-
-export type ResumeDownloadResponses = {
-    /**
-     * OK
-     */
-    200: StatusMessageOutputBody;
-};
-
-export type ResumeDownloadResponse = ResumeDownloadResponses[keyof ResumeDownloadResponses];
-
-export type RetryDownloadData = {
-    body?: never;
-    path: {
-        id: string;
-    };
-    query?: never;
-    url: '/api/v1/downloads/{id}/retry';
-};
-
-export type RetryDownloadErrors = {
-    /**
-     * Error
-     */
-    default: ErrorModel;
-};
-
-export type RetryDownloadError = RetryDownloadErrors[keyof RetryDownloadErrors];
-
-export type RetryDownloadResponses = {
-    /**
-     * OK
-     */
-    200: StatusMessageOutputBody;
-};
-
-export type RetryDownloadResponse = RetryDownloadResponses[keyof RetryDownloadResponses];
 
 export type StreamEventsData = {
     body?: never;
@@ -2620,6 +2431,7 @@ export type ListSearchGroupedResultsData = {
         min_size?: number;
         max_size?: number;
         slot_available?: '' | 'true' | 'false';
+        public_only?: '' | 'true' | 'false';
     };
     url: '/api/v1/searches/{id}/groups';
 };
@@ -2661,6 +2473,7 @@ export type ListSearchResultsData = {
         min_size?: number;
         max_size?: number;
         slot_available?: '' | 'true' | 'false';
+        public_only?: '' | 'true' | 'false';
     };
     url: '/api/v1/searches/{id}/results';
 };
@@ -2758,9 +2571,36 @@ export type GetStatusResponses = {
 
 export type GetStatusResponse = GetStatusResponses[keyof GetStatusResponses];
 
-export type ListUploadsData = {
-    body?: never;
+export type EnqueueDownloadData = {
+    body: EnqueueDownloadInputBodyWritable;
     path?: never;
+    query?: never;
+    url: '/api/v1/transfers/download';
+};
+
+export type EnqueueDownloadErrors = {
+    /**
+     * Error
+     */
+    default: ErrorModel;
+};
+
+export type EnqueueDownloadError = EnqueueDownloadErrors[keyof EnqueueDownloadErrors];
+
+export type EnqueueDownloadResponses = {
+    /**
+     * Created
+     */
+    201: Snapshot;
+};
+
+export type EnqueueDownloadResponse = EnqueueDownloadResponses[keyof EnqueueDownloadResponses];
+
+export type ListTransfersData = {
+    body?: never;
+    path: {
+        direction: 'download' | 'upload';
+    };
     query?: {
         state?: '' | 'queued' | 'transferring' | 'paused' | 'completed' | 'errored';
         q?: string;
@@ -2770,159 +2610,167 @@ export type ListUploadsData = {
         limit?: number;
         offset?: number;
     };
-    url: '/api/v1/uploads';
+    url: '/api/v1/transfers/{direction}';
 };
 
-export type ListUploadsErrors = {
+export type ListTransfersErrors = {
     /**
      * Error
      */
     default: ErrorModel;
 };
 
-export type ListUploadsError = ListUploadsErrors[keyof ListUploadsErrors];
+export type ListTransfersError = ListTransfersErrors[keyof ListTransfersErrors];
 
-export type ListUploadsResponses = {
+export type ListTransfersResponses = {
     /**
      * OK
      */
     200: ListTransfersOutputBody;
 };
 
-export type ListUploadsResponse = ListUploadsResponses[keyof ListUploadsResponses];
+export type ListTransfersResponse = ListTransfersResponses[keyof ListTransfersResponses];
 
-export type ClearUploadsData = {
+export type ClearTransfersData = {
     body: ClearTransfersInputBodyWritable;
-    path?: never;
+    path: {
+        direction: 'download' | 'upload';
+    };
     query?: never;
-    url: '/api/v1/uploads/clear';
+    url: '/api/v1/transfers/{direction}/clear';
 };
 
-export type ClearUploadsErrors = {
+export type ClearTransfersErrors = {
     /**
      * Error
      */
     default: ErrorModel;
 };
 
-export type ClearUploadsError = ClearUploadsErrors[keyof ClearUploadsErrors];
+export type ClearTransfersError = ClearTransfersErrors[keyof ClearTransfersErrors];
 
-export type ClearUploadsResponses = {
+export type ClearTransfersResponses = {
     /**
      * OK
      */
     200: StatusMessageOutputBody;
 };
 
-export type ClearUploadsResponse = ClearUploadsResponses[keyof ClearUploadsResponses];
+export type ClearTransfersResponse = ClearTransfersResponses[keyof ClearTransfersResponses];
 
-export type RemoveUploadData = {
+export type RemoveTransferData = {
     body?: never;
     path: {
+        direction: 'download' | 'upload';
+        id: string;
+    };
+    query?: {
+        delete_incomplete?: boolean;
+    };
+    url: '/api/v1/transfers/{direction}/{id}';
+};
+
+export type RemoveTransferErrors = {
+    /**
+     * Error
+     */
+    default: ErrorModel;
+};
+
+export type RemoveTransferError = RemoveTransferErrors[keyof RemoveTransferErrors];
+
+export type RemoveTransferResponses = {
+    /**
+     * OK
+     */
+    200: StatusMessageOutputBody;
+};
+
+export type RemoveTransferResponse = RemoveTransferResponses[keyof RemoveTransferResponses];
+
+export type PauseTransferData = {
+    body?: never;
+    path: {
+        direction: 'download' | 'upload';
         id: string;
     };
     query?: never;
-    url: '/api/v1/uploads/{id}';
+    url: '/api/v1/transfers/{direction}/{id}/pause';
 };
 
-export type RemoveUploadErrors = {
+export type PauseTransferErrors = {
     /**
      * Error
      */
     default: ErrorModel;
 };
 
-export type RemoveUploadError = RemoveUploadErrors[keyof RemoveUploadErrors];
+export type PauseTransferError = PauseTransferErrors[keyof PauseTransferErrors];
 
-export type RemoveUploadResponses = {
+export type PauseTransferResponses = {
     /**
      * OK
      */
     200: StatusMessageOutputBody;
 };
 
-export type RemoveUploadResponse = RemoveUploadResponses[keyof RemoveUploadResponses];
+export type PauseTransferResponse = PauseTransferResponses[keyof PauseTransferResponses];
 
-export type PauseUploadData = {
+export type ResumeTransferData = {
     body?: never;
     path: {
+        direction: 'download' | 'upload';
         id: string;
     };
     query?: never;
-    url: '/api/v1/uploads/{id}/pause';
+    url: '/api/v1/transfers/{direction}/{id}/resume';
 };
 
-export type PauseUploadErrors = {
+export type ResumeTransferErrors = {
     /**
      * Error
      */
     default: ErrorModel;
 };
 
-export type PauseUploadError = PauseUploadErrors[keyof PauseUploadErrors];
+export type ResumeTransferError = ResumeTransferErrors[keyof ResumeTransferErrors];
 
-export type PauseUploadResponses = {
+export type ResumeTransferResponses = {
     /**
      * OK
      */
     200: StatusMessageOutputBody;
 };
 
-export type PauseUploadResponse = PauseUploadResponses[keyof PauseUploadResponses];
+export type ResumeTransferResponse = ResumeTransferResponses[keyof ResumeTransferResponses];
 
-export type ResumeUploadData = {
+export type RetryTransferData = {
     body?: never;
     path: {
+        direction: 'download' | 'upload';
         id: string;
     };
     query?: never;
-    url: '/api/v1/uploads/{id}/resume';
+    url: '/api/v1/transfers/{direction}/{id}/retry';
 };
 
-export type ResumeUploadErrors = {
+export type RetryTransferErrors = {
     /**
      * Error
      */
     default: ErrorModel;
 };
 
-export type ResumeUploadError = ResumeUploadErrors[keyof ResumeUploadErrors];
+export type RetryTransferError = RetryTransferErrors[keyof RetryTransferErrors];
 
-export type ResumeUploadResponses = {
+export type RetryTransferResponses = {
     /**
      * OK
      */
     200: StatusMessageOutputBody;
 };
 
-export type ResumeUploadResponse = ResumeUploadResponses[keyof ResumeUploadResponses];
-
-export type RetryUploadData = {
-    body?: never;
-    path: {
-        id: string;
-    };
-    query?: never;
-    url: '/api/v1/uploads/{id}/retry';
-};
-
-export type RetryUploadErrors = {
-    /**
-     * Error
-     */
-    default: ErrorModel;
-};
-
-export type RetryUploadError = RetryUploadErrors[keyof RetryUploadErrors];
-
-export type RetryUploadResponses = {
-    /**
-     * OK
-     */
-    200: StatusMessageOutputBody;
-};
-
-export type RetryUploadResponse = RetryUploadResponses[keyof RetryUploadResponses];
+export type RetryTransferResponse = RetryTransferResponses[keyof RetryTransferResponses];
 
 export type ListWishlistsData = {
     body?: never;

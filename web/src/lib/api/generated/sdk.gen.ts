@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, ServerSentEventsResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { BrowseUserChildrenData, BrowseUserChildrenErrors, BrowseUserChildrenResponses, BrowseUserData, BrowseUserErrors, BrowseUserFolderData, BrowseUserFolderErrors, BrowseUserFolderResponses, BrowseUserResponses, ClearDownloadsData, ClearDownloadsErrors, ClearDownloadsResponses, ClearUploadsData, ClearUploadsErrors, ClearUploadsResponses, CloseBrowseUserData, CloseBrowseUserErrors, CloseBrowseUserResponses, ConnectData, ConnectErrors, ConnectResponses, DeletePeerData, DeletePeerErrors, DeletePeerResponses, DeleteProfilePictureData, DeleteProfilePictureErrors, DeleteProfilePictureResponses, DeleteSearchHistoryData, DeleteSearchHistoryErrors, DeleteSearchHistoryResponses, DeleteWishlistData, DeleteWishlistErrors, DeleteWishlistResponses, DisconnectData, DisconnectErrors, DisconnectResponses, DownloadBrowseFolderData, DownloadBrowseFolderErrors, DownloadBrowseFolderResponses, EnqueueDownloadData, EnqueueDownloadErrors, EnqueueDownloadResponses, GetConfigData, GetConfigErrors, GetConfigResponses, GetDiagnosticsData, GetDiagnosticsErrors, GetDiagnosticsResponses, GetPeerData, GetPeerErrors, GetPeerPictureData, GetPeerPictureErrors, GetPeerPictureResponses, GetPeerResponses, GetProfilePictureData, GetProfilePictureErrors, GetProfilePictureResponses, GetSearchData, GetSearchErrors, GetSearchResponses, GetStatusData, GetStatusErrors, GetStatusResponses, HealthzData, HealthzErrors, HealthzResponses, JoinRoomData, JoinRoomErrors, JoinRoomResponses, LeaveRoomData, LeaveRoomErrors, LeaveRoomResponses, ListCachedBrowsesData, ListCachedBrowsesErrors, ListCachedBrowsesResponses, ListDownloadsData, ListDownloadsErrors, ListDownloadsResponses, ListPeersData, ListPeersErrors, ListPeersResponses, ListPmsData, ListPmsErrors, ListPmsResponses, ListRoomMessagesData, ListRoomMessagesErrors, ListRoomMessagesResponses, ListRoomsData, ListRoomsErrors, ListRoomsResponses, ListSearchesData, ListSearchesErrors, ListSearchesResponses, ListSearchGroupedResultsData, ListSearchGroupedResultsErrors, ListSearchGroupedResultsResponses, ListSearchHistoryData, ListSearchHistoryErrors, ListSearchHistoryResponses, ListSearchResultsData, ListSearchResultsErrors, ListSearchResultsResponses, ListSharesData, ListSharesErrors, ListSharesResponses, ListUploadsData, ListUploadsErrors, ListUploadsResponses, ListWishlistsData, ListWishlistsErrors, ListWishlistsResponses, OpenWishlistSearchData, OpenWishlistSearchErrors, OpenWishlistSearchResponses, PatchConfigData, PatchConfigErrors, PatchConfigResponses, PauseDownloadData, PauseDownloadErrors, PauseDownloadResponses, PauseUploadData, PauseUploadErrors, PauseUploadResponses, RefreshBrowseUserData, RefreshBrowseUserErrors, RefreshBrowseUserResponses, RemoveDownloadData, RemoveDownloadErrors, RemoveDownloadResponses, RemoveUploadData, RemoveUploadErrors, RemoveUploadResponses, RequestPeerInfoData, RequestPeerInfoErrors, RequestPeerInfoResponses, RescanSharesData, RescanSharesErrors, RescanSharesResponses, ResumeDownloadData, ResumeDownloadErrors, ResumeDownloadResponses, ResumeUploadData, ResumeUploadErrors, ResumeUploadResponses, RetryDownloadData, RetryDownloadErrors, RetryDownloadResponses, RetryUploadData, RetryUploadErrors, RetryUploadResponses, SayRoomData, SayRoomErrors, SayRoomResponses, SearchBrowseUserData, SearchBrowseUserErrors, SearchBrowseUserResponses, SearchChatData, SearchChatErrors, SearchChatResponses, SendPmData, SendPmErrors, SendPmResponses, StartSearchData, StartSearchErrors, StartSearchResponses, StopSearchData, StopSearchErrors, StopSearchResponses, StreamEventsData, StreamEventsErrors, StreamEventsResponse, StreamEventsResponses, UpdateConfigData, UpdateConfigErrors, UpdateConfigResponses, UpdatePeerData, UpdatePeerErrors, UpdatePeerResponses, UploadProfilePictureData, UploadProfilePictureErrors, UploadProfilePictureResponses, UpsertWishlistData, UpsertWishlistErrors, UpsertWishlistResponses } from './types.gen';
+import type { BrowseUserChildrenData, BrowseUserChildrenErrors, BrowseUserChildrenResponses, BrowseUserData, BrowseUserErrors, BrowseUserFolderData, BrowseUserFolderErrors, BrowseUserFolderResponses, BrowseUserResponses, ClearTransfersData, ClearTransfersErrors, ClearTransfersResponses, CloseBrowseUserData, CloseBrowseUserErrors, CloseBrowseUserResponses, ConnectData, ConnectErrors, ConnectResponses, DeletePeerData, DeletePeerErrors, DeletePeerResponses, DeleteProfilePictureData, DeleteProfilePictureErrors, DeleteProfilePictureResponses, DeleteSearchHistoryData, DeleteSearchHistoryErrors, DeleteSearchHistoryResponses, DeleteWishlistData, DeleteWishlistErrors, DeleteWishlistResponses, DisconnectData, DisconnectErrors, DisconnectResponses, DownloadBrowseFolderData, DownloadBrowseFolderErrors, DownloadBrowseFolderResponses, EnqueueDownloadData, EnqueueDownloadErrors, EnqueueDownloadResponses, GetConfigData, GetConfigErrors, GetConfigResponses, GetDiagnosticsData, GetDiagnosticsErrors, GetDiagnosticsResponses, GetPeerData, GetPeerErrors, GetPeerPictureData, GetPeerPictureErrors, GetPeerPictureResponses, GetPeerResponses, GetProfilePictureData, GetProfilePictureErrors, GetProfilePictureResponses, GetSearchData, GetSearchErrors, GetSearchResponses, GetStatusData, GetStatusErrors, GetStatusResponses, HealthzData, HealthzErrors, HealthzResponses, JoinRoomData, JoinRoomErrors, JoinRoomResponses, LeaveRoomData, LeaveRoomErrors, LeaveRoomResponses, ListCachedBrowsesData, ListCachedBrowsesErrors, ListCachedBrowsesResponses, ListPeersData, ListPeersErrors, ListPeersResponses, ListPmsData, ListPmsErrors, ListPmsResponses, ListRoomMessagesData, ListRoomMessagesErrors, ListRoomMessagesResponses, ListRoomsData, ListRoomsErrors, ListRoomsResponses, ListSearchesData, ListSearchesErrors, ListSearchesResponses, ListSearchGroupedResultsData, ListSearchGroupedResultsErrors, ListSearchGroupedResultsResponses, ListSearchHistoryData, ListSearchHistoryErrors, ListSearchHistoryResponses, ListSearchResultsData, ListSearchResultsErrors, ListSearchResultsResponses, ListSharesData, ListSharesErrors, ListSharesResponses, ListTransfersData, ListTransfersErrors, ListTransfersResponses, ListWishlistsData, ListWishlistsErrors, ListWishlistsResponses, OpenWishlistSearchData, OpenWishlistSearchErrors, OpenWishlistSearchResponses, PatchConfigData, PatchConfigErrors, PatchConfigResponses, PauseTransferData, PauseTransferErrors, PauseTransferResponses, RefreshBrowseUserData, RefreshBrowseUserErrors, RefreshBrowseUserResponses, RemoveTransferData, RemoveTransferErrors, RemoveTransferResponses, RequestPeerInfoData, RequestPeerInfoErrors, RequestPeerInfoResponses, RescanSharesData, RescanSharesErrors, RescanSharesResponses, ResumeTransferData, ResumeTransferErrors, ResumeTransferResponses, RetryTransferData, RetryTransferErrors, RetryTransferResponses, SayRoomData, SayRoomErrors, SayRoomResponses, SearchBrowseUserData, SearchBrowseUserErrors, SearchBrowseUserResponses, SearchChatData, SearchChatErrors, SearchChatResponses, SendPmData, SendPmErrors, SendPmResponses, StartSearchData, StartSearchErrors, StartSearchResponses, StopSearchData, StopSearchErrors, StopSearchResponses, StreamEventsData, StreamEventsErrors, StreamEventsResponse, StreamEventsResponses, UpdateConfigData, UpdateConfigErrors, UpdateConfigResponses, UpdatePeerData, UpdatePeerErrors, UpdatePeerResponses, UploadProfilePictureData, UploadProfilePictureErrors, UploadProfilePictureResponses, UpsertWishlistData, UpsertWishlistErrors, UpsertWishlistResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -136,55 +136,6 @@ export const disconnect = <ThrowOnError extends boolean = false>(options?: Optio
  * Get daemon runtime, network, search, and cache diagnostics
  */
 export const getDiagnostics = <ThrowOnError extends boolean = false>(options?: Options<GetDiagnosticsData, ThrowOnError>): RequestResult<GetDiagnosticsResponses, GetDiagnosticsErrors, ThrowOnError> => (options?.client ?? client).get<GetDiagnosticsResponses, GetDiagnosticsErrors, ThrowOnError>({ url: '/api/v1/diagnostics', ...options });
-
-/**
- * List downloads
- */
-export const listDownloads = <ThrowOnError extends boolean = false>(options?: Options<ListDownloadsData, ThrowOnError>): RequestResult<ListDownloadsResponses, ListDownloadsErrors, ThrowOnError> => (options?.client ?? client).get<ListDownloadsResponses, ListDownloadsErrors, ThrowOnError>({ url: '/api/v1/downloads', ...options });
-
-/**
- * Enqueue a file download from a remote peer
- */
-export const enqueueDownload = <ThrowOnError extends boolean = false>(options: Options<EnqueueDownloadData, ThrowOnError>): RequestResult<EnqueueDownloadResponses, EnqueueDownloadErrors, ThrowOnError> => (options.client ?? client).post<EnqueueDownloadResponses, EnqueueDownloadErrors, ThrowOnError>({
-    url: '/api/v1/downloads',
-    ...options,
-    headers: {
-        'Content-Type': 'application/json',
-        ...options.headers
-    }
-});
-
-/**
- * Clear downloads matching optional states
- */
-export const clearDownloads = <ThrowOnError extends boolean = false>(options: Options<ClearDownloadsData, ThrowOnError>): RequestResult<ClearDownloadsResponses, ClearDownloadsErrors, ThrowOnError> => (options.client ?? client).post<ClearDownloadsResponses, ClearDownloadsErrors, ThrowOnError>({
-    url: '/api/v1/downloads/clear',
-    ...options,
-    headers: {
-        'Content-Type': 'application/json',
-        ...options.headers
-    }
-});
-
-/**
- * Cancel and remove a download
- */
-export const removeDownload = <ThrowOnError extends boolean = false>(options: Options<RemoveDownloadData, ThrowOnError>): RequestResult<RemoveDownloadResponses, RemoveDownloadErrors, ThrowOnError> => (options.client ?? client).delete<RemoveDownloadResponses, RemoveDownloadErrors, ThrowOnError>({ url: '/api/v1/downloads/{id}', ...options });
-
-/**
- * Pause an active or queued download
- */
-export const pauseDownload = <ThrowOnError extends boolean = false>(options: Options<PauseDownloadData, ThrowOnError>): RequestResult<PauseDownloadResponses, PauseDownloadErrors, ThrowOnError> => (options.client ?? client).post<PauseDownloadResponses, PauseDownloadErrors, ThrowOnError>({ url: '/api/v1/downloads/{id}/pause', ...options });
-
-/**
- * Resume a paused download
- */
-export const resumeDownload = <ThrowOnError extends boolean = false>(options: Options<ResumeDownloadData, ThrowOnError>): RequestResult<ResumeDownloadResponses, ResumeDownloadErrors, ThrowOnError> => (options.client ?? client).post<ResumeDownloadResponses, ResumeDownloadErrors, ThrowOnError>({ url: '/api/v1/downloads/{id}/resume', ...options });
-
-/**
- * Retry an errored or paused download
- */
-export const retryDownload = <ThrowOnError extends boolean = false>(options: Options<RetryDownloadData, ThrowOnError>): RequestResult<RetryDownloadResponses, RetryDownloadErrors, ThrowOnError> => (options.client ?? client).post<RetryDownloadResponses, RetryDownloadErrors, ThrowOnError>({ url: '/api/v1/downloads/{id}/retry', ...options });
 
 /**
  * Stream live daemon events over Server-Sent Events
@@ -347,15 +298,10 @@ export const rescanShares = <ThrowOnError extends boolean = false>(options: Opti
 export const getStatus = <ThrowOnError extends boolean = false>(options?: Options<GetStatusData, ThrowOnError>): RequestResult<GetStatusResponses, GetStatusErrors, ThrowOnError> => (options?.client ?? client).get<GetStatusResponses, GetStatusErrors, ThrowOnError>({ url: '/api/v1/status', ...options });
 
 /**
- * List uploads
+ * Enqueue a file download from a remote peer
  */
-export const listUploads = <ThrowOnError extends boolean = false>(options?: Options<ListUploadsData, ThrowOnError>): RequestResult<ListUploadsResponses, ListUploadsErrors, ThrowOnError> => (options?.client ?? client).get<ListUploadsResponses, ListUploadsErrors, ThrowOnError>({ url: '/api/v1/uploads', ...options });
-
-/**
- * Clear uploads matching optional states
- */
-export const clearUploads = <ThrowOnError extends boolean = false>(options: Options<ClearUploadsData, ThrowOnError>): RequestResult<ClearUploadsResponses, ClearUploadsErrors, ThrowOnError> => (options.client ?? client).post<ClearUploadsResponses, ClearUploadsErrors, ThrowOnError>({
-    url: '/api/v1/uploads/clear',
+export const enqueueDownload = <ThrowOnError extends boolean = false>(options: Options<EnqueueDownloadData, ThrowOnError>): RequestResult<EnqueueDownloadResponses, EnqueueDownloadErrors, ThrowOnError> => (options.client ?? client).post<EnqueueDownloadResponses, EnqueueDownloadErrors, ThrowOnError>({
+    url: '/api/v1/transfers/download',
     ...options,
     headers: {
         'Content-Type': 'application/json',
@@ -364,24 +310,41 @@ export const clearUploads = <ThrowOnError extends boolean = false>(options: Opti
 });
 
 /**
- * Cancel and remove an upload
+ * List downloads or uploads with counts for both directions
  */
-export const removeUpload = <ThrowOnError extends boolean = false>(options: Options<RemoveUploadData, ThrowOnError>): RequestResult<RemoveUploadResponses, RemoveUploadErrors, ThrowOnError> => (options.client ?? client).delete<RemoveUploadResponses, RemoveUploadErrors, ThrowOnError>({ url: '/api/v1/uploads/{id}', ...options });
+export const listTransfers = <ThrowOnError extends boolean = false>(options: Options<ListTransfersData, ThrowOnError>): RequestResult<ListTransfersResponses, ListTransfersErrors, ThrowOnError> => (options.client ?? client).get<ListTransfersResponses, ListTransfersErrors, ThrowOnError>({ url: '/api/v1/transfers/{direction}', ...options });
 
 /**
- * Pause an active or queued upload
+ * Clear transfers matching optional states
  */
-export const pauseUpload = <ThrowOnError extends boolean = false>(options: Options<PauseUploadData, ThrowOnError>): RequestResult<PauseUploadResponses, PauseUploadErrors, ThrowOnError> => (options.client ?? client).post<PauseUploadResponses, PauseUploadErrors, ThrowOnError>({ url: '/api/v1/uploads/{id}/pause', ...options });
+export const clearTransfers = <ThrowOnError extends boolean = false>(options: Options<ClearTransfersData, ThrowOnError>): RequestResult<ClearTransfersResponses, ClearTransfersErrors, ThrowOnError> => (options.client ?? client).post<ClearTransfersResponses, ClearTransfersErrors, ThrowOnError>({
+    url: '/api/v1/transfers/{direction}/clear',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
 
 /**
- * Resume a paused upload
+ * Cancel and remove a transfer
  */
-export const resumeUpload = <ThrowOnError extends boolean = false>(options: Options<ResumeUploadData, ThrowOnError>): RequestResult<ResumeUploadResponses, ResumeUploadErrors, ThrowOnError> => (options.client ?? client).post<ResumeUploadResponses, ResumeUploadErrors, ThrowOnError>({ url: '/api/v1/uploads/{id}/resume', ...options });
+export const removeTransfer = <ThrowOnError extends boolean = false>(options: Options<RemoveTransferData, ThrowOnError>): RequestResult<RemoveTransferResponses, RemoveTransferErrors, ThrowOnError> => (options.client ?? client).delete<RemoveTransferResponses, RemoveTransferErrors, ThrowOnError>({ url: '/api/v1/transfers/{direction}/{id}', ...options });
 
 /**
- * Retry a paused or errored upload
+ * Pause an active or queued transfer
  */
-export const retryUpload = <ThrowOnError extends boolean = false>(options: Options<RetryUploadData, ThrowOnError>): RequestResult<RetryUploadResponses, RetryUploadErrors, ThrowOnError> => (options.client ?? client).post<RetryUploadResponses, RetryUploadErrors, ThrowOnError>({ url: '/api/v1/uploads/{id}/retry', ...options });
+export const pauseTransfer = <ThrowOnError extends boolean = false>(options: Options<PauseTransferData, ThrowOnError>): RequestResult<PauseTransferResponses, PauseTransferErrors, ThrowOnError> => (options.client ?? client).post<PauseTransferResponses, PauseTransferErrors, ThrowOnError>({ url: '/api/v1/transfers/{direction}/{id}/pause', ...options });
+
+/**
+ * Resume a paused transfer
+ */
+export const resumeTransfer = <ThrowOnError extends boolean = false>(options: Options<ResumeTransferData, ThrowOnError>): RequestResult<ResumeTransferResponses, ResumeTransferErrors, ThrowOnError> => (options.client ?? client).post<ResumeTransferResponses, ResumeTransferErrors, ThrowOnError>({ url: '/api/v1/transfers/{direction}/{id}/resume', ...options });
+
+/**
+ * Retry an errored or paused transfer
+ */
+export const retryTransfer = <ThrowOnError extends boolean = false>(options: Options<RetryTransferData, ThrowOnError>): RequestResult<RetryTransferResponses, RetryTransferErrors, ThrowOnError> => (options.client ?? client).post<RetryTransferResponses, RetryTransferErrors, ThrowOnError>({ url: '/api/v1/transfers/{direction}/{id}/retry', ...options });
 
 /**
  * List saved wishlist queries
