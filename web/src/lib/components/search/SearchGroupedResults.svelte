@@ -21,6 +21,7 @@
   import { layout } from '$lib/stores/layout.svelte';
   import { router } from '$lib/stores/router.svelte';
   import { buildSearchFolderNodes, suggestedNestedDestSubdir } from '$lib/stores/searchFolderTree';
+  import { createScrollMemory } from '$lib/stores/viewState.svelte';
   import { formatAudioQuality, formatBytes, formatDuration, formatSpeed } from '$lib/utils/format';
 
   interface Props {
@@ -43,6 +44,7 @@
     ) => void;
     onPointerHoverChange: (hovering: boolean) => void;
     onScrollTopChange: (atTop: boolean) => void;
+    scrollKey?: string;
   }
 
   let {
@@ -61,16 +63,23 @@
     onOpenFolderModal,
     onPointerHoverChange,
     onScrollTopChange,
+    scrollKey = '',
   }: Props = $props();
 
   let wrapEl = $state<HTMLDivElement | null>(null);
+  const scrollMem = createScrollMemory((top) => onScrollTopChange(top <= 4));
 
   const scroll = new ScrollState({
     element: () => wrapEl,
     offset: { top: 4 },
     onScroll: () => {
+      scrollMem.save(scrollKey, wrapEl);
       onScrollTopChange(scroll.arrived.top);
     },
+  });
+
+  $effect(() => {
+    scrollMem.sync(wrapEl, scrollKey, userGroups.length > 0);
   });
 </script>
 

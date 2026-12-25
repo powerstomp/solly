@@ -1,6 +1,5 @@
 <script lang="ts">
   import { Debounced, watch } from 'runed';
-  import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import ArrowDown from '@lucide/svelte/icons/arrow-down';
   import ArrowUp from '@lucide/svelte/icons/arrow-up';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
@@ -13,6 +12,7 @@
   import EmptyState from '$lib/components/EmptyState.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
+  import ModalDialog from '$lib/components/ModalDialog.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
   import Pager from '$lib/components/Pager.svelte';
   import StatusBadge from '$lib/components/StatusBadge.svelte';
@@ -27,6 +27,7 @@
     type TransferStateFilter,
   } from '$lib/stores/transfers.svelte';
   import { userInfoModal } from '$lib/stores/userInfo.svelte';
+  import { viewState } from '$lib/stores/viewState.svelte';
   import { basenameVirtPath, formatBytes, formatPercent, formatSpeed } from '$lib/utils/format';
   import { groupTransfersByUserAndFolder } from '$lib/stores/transferGrouping';
 
@@ -39,28 +40,31 @@
     ['errored', 'Error'],
   ] as const;
 
-  let direction = $state<'download' | 'upload'>('download');
-  let stateFilter = $state<TransferStateFilter>('all');
-  let sortBy = $state<TransferSortCol>('status');
-  let sortDir = $state<'asc' | 'desc'>('desc');
-  let userInput = $state<string>('');
-  let offset = $state<number>(0);
+  const tv = viewState.transfers;
+  let confirmClearErrorsOpen = $state(false);
 
-  const debouncedUser = new Debounced(() => userInput.trim(), 220);
-  let userQuery = $derived(userInput.trim() ? debouncedUser.current : '');
+  const debouncedUser = new Debounced(() => tv.userInput.trim(), 220);
+  let userQuery = $derived(tv.userInput.trim() ? debouncedUser.current : '');
 
-  const collapsedUsers = new SvelteSet<string>();
-  const folderOverrides = new SvelteMap<string, boolean>();
+  const collapsedUsers = tv.collapsedUsers;
+  const folderOverrides = tv.folderOverrides;
 
   let grouped = $derived(uiPrefs.transfersLayout === 'grouped');
   let pageLimit = $derived(grouped ? 30 : 100);
+  let scrollKey = $derived(
+    `transfers:${grouped ? 'grouped' : 'flat'}:${tv.direction}:${tv.stateFilter}:${tv.offset}`,
+  );
+
+  function resetCurrentScroll(): void {
+    viewState.clearScroll(scrollKey);
+  }
 
   let sourceList = $derived(
-    direction === 'download' ? transfersStore.downloads : transfersStore.uploads,
+    tv.direction === 'download' ? transfersStore.downloads : transfersStore.uploads,
   );
   let rows = $derived(sourceList);
   let serverCounts = $derived(
-    direction === 'download' ? transfersStore.downloadCounts : transfersStore.uploadCounts,
+    tv.direction === 'download' ? transfersStore.downloadCounts : transfersStore.uploadCounts,
   );
   let stateCounts = $derived<Record<string, number>>({
     all: serverCounts.all,
@@ -72,23 +76,36 @@
   });
 
   let totalItems = $derived(
-    direction === 'download' ? transfersStore.downloadTotal : transfersStore.uploadTotal,
+    tv.direction === 'download' ? transfersStore.downloadTotal : transfersStore.uploadTotal,
   );
   let totalUsers = $derived(
-    direction === 'download' ? transfersStore.downloadTotalUsers : transfersStore.uploadTotalUsers,
+    tv.direction === 'download'
+      ? transfersStore.downloadTotalUsers
+      : transfersStore.uploadTotalUsers,
   );
   let activeTotal = $derived(grouped ? totalUsers : totalItems);
 
   watch(
-    () => [grouped, userQuery, sortBy, sortDir] as const,
+    () => [grouped, userQuery, tv.sortBy, tv.sortDir] as const,
     () => {
-      offset = 0;
+      tv.offset = 0;
+      resetCurrentScroll();
     },
     { lazy: true },
   );
 
   watch(
-    () => [direction, stateFilter, userQuery, grouped, sortBy, sortDir, pageLimit, offset] as const,
+    () =>
+      [
+        tv.direction,
+        tv.stateFilter,
+        userQuery,
+        grouped,
+        tv.sortBy,
+        tv.sortDir,
+        pageLimit,
+        tv.offset,
+      ] as const,
     ([dir, state, q, isGrouped, sort, sDir, limit, off]) => {
       void transfersStore
         .loadPage({
@@ -125,17 +142,15 @@
   }
 
   function switchDirection(next: 'download' | 'upload'): void {
-    if (direction === next) return;
-    direction = next;
-    offset = 0;
-    collapsedUsers.clear();
-    folderOverrides.clear();
+    if (tv.direction === next) return;
+    tv.direction = next;
+    tv.offset = 0;
   }
 
   function handleDirectionKeyDown(event: KeyboardEvent): void {
     if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
       event.preventDefault();
-      switchDirection(direction === 'download' ? 'upload' : 'download');
+      switchDirection(tv.direction === 'download' ? 'upload' : 'download');
     }
   }
 
@@ -150,7 +165,7 @@
   function isFolderCollapsed(fg: TransferFolderGroup): boolean {
     const manual = folderOverrides.get(fg.key);
     if (manual !== undefined) return manual;
-    return stateFilter === 'all' && isAllCompletedGroup(fg.counts);
+    return tv.stateFilter === 'all' && isAllCompletedGroup(fg.counts);
   }
 
   function toggleFolder(fg: TransferFolderGroup): void {
@@ -184,14 +199,14 @@
 
   let pagerSummary = $derived(
     grouped
-      ? `Showing users ${totalUsers === 0 ? 0 : offset + 1}–${Math.min(
-          offset + pageLimit,
+      ? `Showing users ${totalUsers === 0 ? 0 : tv.offset + 1}–${Math.min(
+          tv.offset + pageLimit,
           totalUsers,
         )} of ${totalUsers.toLocaleString()} (${totalItems.toLocaleString()} transfer${
           totalItems === 1 ? '' : 's'
         })`
-      : `Showing ${totalItems === 0 ? 0 : offset + 1}–${Math.min(
-          offset + pageLimit,
+      : `Showing ${totalItems === 0 ? 0 : tv.offset + 1}–${Math.min(
+          tv.offset + pageLimit,
           totalItems,
         )} of ${totalItems.toLocaleString()} transfer${totalItems === 1 ? '' : 's'}`,
   );
@@ -250,7 +265,7 @@
         disabled={rowBusy}
         title="Pause"
         aria-label="Pause transfer"
-        onclick={() => transfersStore.action(direction, t.id, 'pause')}
+        onclick={() => transfersStore.action(tv.direction, t.id, 'pause')}
       >
         <Pause size={12} />
       </button>
@@ -261,7 +276,7 @@
         disabled={rowBusy}
         title="Resume"
         aria-label="Resume transfer"
-        onclick={() => transfersStore.action(direction, t.id, 'resume')}
+        onclick={() => transfersStore.action(tv.direction, t.id, 'resume')}
       >
         <Play size={12} />
       </button>
@@ -272,7 +287,7 @@
         disabled={rowBusy}
         title="Retry"
         aria-label="Retry transfer"
-        onclick={() => transfersStore.action(direction, t.id, 'retry')}
+        onclick={() => transfersStore.action(tv.direction, t.id, 'retry')}
       >
         <RotateCcw size={12} />
       </button>
@@ -283,7 +298,7 @@
       disabled={rowBusy}
       title="Remove"
       aria-label="Remove transfer"
-      onclick={() => transfersStore.action(direction, t.id, 'remove', true)}
+      onclick={() => transfersStore.action(tv.direction, t.id, 'remove', true)}
     >
       {#if rowBusy}
         <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
@@ -323,43 +338,23 @@
         type="button"
         role="tab"
         class="seg-btn"
-        class:active={direction === 'download'}
-        aria-selected={direction === 'download'}
+        class:active={tv.direction === 'download'}
+        aria-selected={tv.direction === 'download'}
         onclick={() => switchDirection('download')}
       >
         Downloads
         <span class="seg-count tabular-nums">{transfersStore.downloadCounts.all}</span>
-        {#if transfersStore.downloadCounts.transferring > 0}
-          <span class="badge badge-accent tabular-nums" title="Active downloads">
-            ↓{transfersStore.downloadCounts.transferring}
-          </span>
-        {/if}
-        {#if transfersStore.downloadCounts.errored > 0}
-          <span class="badge badge-danger tabular-nums" title="Errored downloads">
-            !{transfersStore.downloadCounts.errored}
-          </span>
-        {/if}
       </button>
       <button
         type="button"
         role="tab"
         class="seg-btn"
-        class:active={direction === 'upload'}
-        aria-selected={direction === 'upload'}
+        class:active={tv.direction === 'upload'}
+        aria-selected={tv.direction === 'upload'}
         onclick={() => switchDirection('upload')}
       >
         Uploads
         <span class="seg-count tabular-nums">{transfersStore.uploadCounts.all}</span>
-        {#if transfersStore.uploadCounts.transferring > 0}
-          <span class="badge badge-accent tabular-nums" title="Active uploads">
-            ↑{transfersStore.uploadCounts.transferring}
-          </span>
-        {/if}
-        {#if transfersStore.uploadCounts.errored > 0}
-          <span class="badge badge-danger tabular-nums" title="Errored uploads">
-            !{transfersStore.uploadCounts.errored}
-          </span>
-        {/if}
       </button>
     </div>
 
@@ -369,18 +364,17 @@
         <button
           type="button"
           class="seg-btn"
-          class:active={stateFilter === st}
-          class:seg-danger={st === 'errored' && cnt > 0}
+          class:active={tv.stateFilter === st}
+          class:seg-danger={st === 'errored' && cnt > 0 && tv.stateFilter !== st}
           onclick={() => {
-            stateFilter = st;
-            offset = 0;
+            tv.stateFilter = st;
+            tv.offset = 0;
+            resetCurrentScroll();
           }}
         >
           <span>{label}</span>
-          {#if cnt > 0}
-            <span class="seg-count tabular-nums" class:badge-danger={st === 'errored'}>
-              {cnt}
-            </span>
+          {#if st !== 'all' && cnt > 0}
+            <span class="seg-count tabular-nums">{cnt}</span>
           {/if}
         </button>
       {/each}
@@ -389,24 +383,27 @@
     <ClearableInput
       class="user-filter-input"
       showIcon
-      value={userInput}
+      value={tv.userInput}
       placeholder="Filter user..."
       ariaLabel="Filter transfers by username"
       clearLabel="Clear user filter"
-      onInput={(v) => (userInput = v)}
+      onInput={(v) => (tv.userInput = v)}
       onClear={() => {
-        userInput = '';
+        tv.userInput = '';
         debouncedUser.setImmediately('');
-        offset = 0;
+        tv.offset = 0;
+        resetCurrentScroll();
       }}
       onKeyDown={(e) => {
         if (e.key === 'Enter') {
-          debouncedUser.setImmediately(userInput.trim());
-          offset = 0;
-        } else if (e.key === 'Escape' && userInput) {
-          userInput = '';
+          debouncedUser.setImmediately(tv.userInput.trim());
+          tv.offset = 0;
+          resetCurrentScroll();
+        } else if (e.key === 'Escape' && tv.userInput) {
+          tv.userInput = '';
           debouncedUser.setImmediately('');
-          offset = 0;
+          tv.offset = 0;
+          resetCurrentScroll();
         }
       }}
     />
@@ -414,12 +411,12 @@
     <div class="sort-controls">
       <select
         class="field field-sm"
-        value={sortBy}
+        value={tv.sortBy}
         aria-label="Sort transfers by"
         onchange={(e) => {
           const nextSort = e.currentTarget.value as TransferSortCol;
-          sortBy = nextSort;
-          sortDir = nextSort === 'user' ? 'asc' : 'desc';
+          tv.sortBy = nextSort;
+          tv.sortDir = nextSort === 'user' ? 'asc' : 'desc';
         }}
       >
         <option value="status">Sort: Status</option>
@@ -430,13 +427,13 @@
       <button
         type="button"
         class="btn btn-sm btn-ghost btn-icon"
-        title={sortDir === 'asc'
+        title={tv.sortDir === 'asc'
           ? 'Ascending order (click to reverse)'
           : 'Descending order (click to reverse)'}
         aria-label="Toggle sort direction"
-        onclick={() => (sortDir = sortDir === 'asc' ? 'desc' : 'asc')}
+        onclick={() => (tv.sortDir = tv.sortDir === 'asc' ? 'desc' : 'asc')}
       >
-        {#if sortDir === 'asc'}
+        {#if tv.sortDir === 'asc'}
           <ArrowUp size={13} />
         {:else}
           <ArrowDown size={13} />
@@ -454,52 +451,57 @@
       >
         {allCollapsed ? 'Expand all' : 'Collapse all'}
       </button>
+      <span class="toolbar-sep" aria-hidden="true"></span>
     {/if}
 
-    <button
-      type="button"
-      class="btn btn-ghost"
-      disabled={(stateCounts.completed ?? 0) === 0 ||
-        transfersStore.clearingKeys.has(`${direction}:completed`)}
-      onclick={() => transfersStore.clear(direction, ['completed'], userQuery)}
-    >
-      {#if transfersStore.clearingKeys.has(`${direction}:completed`)}
-        <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
-      {/if}
-      Clear Completed
-    </button>
-    <button
-      type="button"
-      class="btn btn-ghost"
-      disabled={(stateCounts.errored ?? 0) === 0 ||
-        transfersStore.clearingKeys.has(`${direction}:errored`)}
-      onclick={() => transfersStore.clear(direction, ['errored'], userQuery)}
-    >
-      {#if transfersStore.clearingKeys.has(`${direction}:errored`)}
-        <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
-      {/if}
-      Clear Errored
-    </button>
+    <div class="clear-actions">
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost"
+        disabled={(stateCounts.completed ?? 0) === 0 ||
+          transfersStore.clearingKeys.has(`${tv.direction}:completed`)}
+        onclick={() => transfersStore.clear(tv.direction, ['completed'], userQuery)}
+      >
+        {#if transfersStore.clearingKeys.has(`${tv.direction}:completed`)}
+          <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+        {/if}
+        Clear done
+      </button>
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost"
+        class:seg-danger={(stateCounts.errored ?? 0) > 0}
+        disabled={(stateCounts.errored ?? 0) === 0 ||
+          transfersStore.clearingKeys.has(`${tv.direction}:errored`)}
+        onclick={() => (confirmClearErrorsOpen = true)}
+      >
+        {#if transfersStore.clearingKeys.has(`${tv.direction}:errored`)}
+          <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+        {/if}
+        Clear errors
+      </button>
+    </div>
   {/snippet}
 
   {#if transfersStore.loading && sourceList.length === 0}
-    <LoadingState title="Loading {direction}s..." />
+    <LoadingState title="Loading {tv.direction}s..." />
   {:else if transfersStore.error && sourceList.length === 0}
-    <EmptyState title="Failed to load {direction}s" hint={transfersStore.error} alert>
+    <EmptyState title="Failed to load {tv.direction}s" hint={transfersStore.error} alert>
       <button type="button" class="btn btn-primary" onclick={() => void transfersStore.refresh()}>
         Retry
       </button>
     </EmptyState>
   {:else if uiPrefs.transfersLayout === 'grouped'}
     <TransferGroupList
-      {direction}
-      {stateFilter}
+      direction={tv.direction}
+      stateFilter={tv.stateFilter}
       {userGroups}
       isUserCollapsed={(u) => collapsedUsers.has(u)}
       {isFolderCollapsed}
       onToggleUser={toggleUser}
       onToggleFolder={toggleFolder}
-      onShowAllStates={() => (stateFilter = 'all')}
+      onShowAllStates={() => (tv.stateFilter = 'all')}
+      {scrollKey}
       {fileCell}
       {stateCell}
       {progressCell}
@@ -511,8 +513,9 @@
       {rows}
       rowKey={(t) => t.id}
       loading={transfersStore.loading}
-      loadingText="Loading {direction}s..."
+      loadingText="Loading {tv.direction}s..."
       mobileCard={transferMobileCard}
+      {scrollKey}
       columns={[
         { key: 'file', label: 'File', width: '34%', cell: fileCell },
         { key: 'user', label: 'Peer', width: '12%', cell: userCell },
@@ -521,31 +524,81 @@
         { key: 'speed', label: 'Speed', align: 'right', width: '10%', cell: speedCell },
         { key: 'actions', label: '', align: 'right', width: '80px', cell: actionsCell },
       ] satisfies Array<TableColumn<Snapshot>>}
-      emptyText="No {direction}s matching filter"
+      emptyText="No {tv.direction}s matching filter"
     />
   {/if}
 
   {#if activeTotal > 0}
     <Pager
       summary={pagerSummary}
-      {offset}
+      offset={tv.offset}
       limit={pageLimit}
       total={activeTotal}
-      onPrev={() => (offset = Math.max(0, offset - pageLimit))}
-      onNext={() => (offset += pageLimit)}
+      onPrev={() => {
+        tv.offset = Math.max(0, tv.offset - pageLimit);
+        resetCurrentScroll();
+      }}
+      onNext={() => {
+        tv.offset += pageLimit;
+        resetCurrentScroll();
+      }}
     />
   {/if}
 </PageFrame>
+
+<ModalDialog
+  open={confirmClearErrorsOpen}
+  labelledBy="clear-errors-title"
+  maxWidth="min(92vw, 24rem)"
+  onClose={() => (confirmClearErrorsOpen = false)}
+>
+  <h2 id="clear-errors-title" class="modal-title">Clear errored {tv.direction}s?</h2>
+  <p class="modal-desc">
+    Remove {stateCounts.errored ?? 0} errored {tv.direction}{(stateCounts.errored ?? 0) === 1
+      ? ''
+      : 's'}{userQuery ? ` matching "${userQuery}"` : ''}? You won't be able to retry them after
+    clearing.
+  </p>
+  {#snippet footer()}
+    <button type="button" class="btn btn-sm" onclick={() => (confirmClearErrorsOpen = false)}>
+      Cancel
+    </button>
+    <button
+      type="button"
+      class="btn btn-sm btn-danger"
+      onclick={() => {
+        confirmClearErrorsOpen = false;
+        void transfersStore.clear(tv.direction, ['errored'], userQuery);
+      }}
+    >
+      Clear errors
+    </button>
+  {/snippet}
+</ModalDialog>
 
 <style>
   :global(.user-filter-input) {
     width: 12rem;
   }
 
-  .sort-controls {
+  .sort-controls,
+  .clear-actions {
     display: inline-flex;
     align-items: center;
     gap: 0.25rem;
+  }
+
+  .toolbar-sep {
+    width: 1px;
+    height: 1.35rem;
+    background-color: var(--color-border-strong);
+    margin: 0 0.15rem;
+  }
+
+  .modal-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
   }
 
   .seg-danger {

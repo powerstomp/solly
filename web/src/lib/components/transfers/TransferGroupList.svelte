@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ScrollState } from 'runed';
   import type { Snippet } from 'svelte';
   import ArrowDownUp from '@lucide/svelte/icons/arrow-down-up';
   import FolderSearch from '@lucide/svelte/icons/folder-search';
@@ -20,6 +21,7 @@
     TransferUserGroup,
   } from '$lib/stores/transferGrouping';
   import { transfersStore } from '$lib/stores/transfers.svelte';
+  import { createScrollMemory } from '$lib/stores/viewState.svelte';
   import { formatBytes, formatPercent, formatSpeed } from '$lib/utils/format';
 
   interface Props {
@@ -36,6 +38,7 @@
     progressCell: Snippet<[Snapshot]>;
     speedCell: Snippet<[Snapshot]>;
     actionsCell: Snippet<[Snapshot]>;
+    scrollKey?: string;
   }
 
   let {
@@ -52,7 +55,22 @@
     progressCell,
     speedCell,
     actionsCell,
+    scrollKey = '',
   }: Props = $props();
+
+  let wrapEl = $state<HTMLDivElement | null>(null);
+  const scrollMem = createScrollMemory();
+
+  new ScrollState({
+    element: () => wrapEl,
+    onScroll: () => {
+      scrollMem.save(scrollKey, wrapEl);
+    },
+  });
+
+  $effect(() => {
+    scrollMem.sync(wrapEl, scrollKey, userGroups.length > 0);
+  });
 
   function progressTone(
     counts: TransferStateCounts,
@@ -80,7 +98,7 @@
   }
 </script>
 
-<div class="grouped-wrap">
+<div class="grouped-wrap" bind:this={wrapEl}>
   {#if userGroups.length === 0}
     <EmptyState
       title="No {direction}s {stateFilter === 'all' ? 'yet' : `in "${stateFilter}"`}"

@@ -316,6 +316,16 @@ textarea.field {
   background-color: color-mix(in srgb, var(--color-danger) 22%, transparent);
 }
 
+.btn-warn {
+  color: var(--color-warn);
+  border-color: var(--color-warn-border);
+  background-color: var(--color-warn-soft);
+}
+
+.btn-warn:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--color-warn) 22%, transparent);
+}
+
 .btn-ghost {
   border-color: transparent;
   background-color: transparent;

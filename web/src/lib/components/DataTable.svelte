@@ -17,6 +17,7 @@
   import ArrowUp from '@lucide/svelte/icons/arrow-up';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import { layout } from '$lib/stores/layout.svelte';
+  import { createScrollMemory } from '$lib/stores/viewState.svelte';
 
   interface Props {
     rows: T[];
@@ -31,6 +32,7 @@
     emptyText?: string;
     loading?: boolean;
     loadingText?: string;
+    scrollKey?: string;
     onScrollTopChange?: (atTop: boolean) => void;
   }
 
@@ -47,17 +49,24 @@
     emptyText = 'No items',
     loading = false,
     loadingText = 'Loading...',
+    scrollKey = '',
     onScrollTopChange,
   }: Props = $props();
 
   let wrapEl = $state<HTMLDivElement | null>(null);
+  const scrollMem = createScrollMemory((top) => onScrollTopChange?.(top <= 4));
 
   const scroll = new ScrollState({
     element: () => wrapEl,
     offset: { top: 4 },
     onScroll: () => {
+      scrollMem.save(scrollKey, wrapEl);
       onScrollTopChange?.(scroll.arrived.top);
     },
+  });
+
+  $effect(() => {
+    scrollMem.sync(wrapEl, scrollKey, rows.length > 0);
   });
 </script>
 

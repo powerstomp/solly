@@ -129,6 +129,7 @@
           class="btn btn-sm"
           class:btn-primary={peer.is_buddy}
           disabled={userInfoModal.saving}
+          title="Allow access to buddy-only shares and prioritize uploads"
           onclick={() => userInfoModal.toggleFlag('is_buddy')}
         >
           {peer.is_buddy ? 'Buddy ✓' : 'Add Buddy'}
@@ -138,6 +139,7 @@
           class="btn btn-sm"
           class:btn-danger={peer.is_banned}
           disabled={userInfoModal.saving}
+          title="Block from searching your shares, browsing, and downloading (does not block chat/PMs)"
           onclick={() => userInfoModal.toggleFlag('is_banned')}
         >
           {peer.is_banned ? 'Banned' : 'Ban'}
@@ -145,8 +147,9 @@
         <button
           type="button"
           class="btn btn-sm"
-          class:badge-warn={peer.is_ignored}
+          class:btn-warn={peer.is_ignored}
           disabled={userInfoModal.saving}
+          title="Hide chatroom messages and private messages (still allows search/browse/downloads)"
           onclick={() => userInfoModal.toggleFlag('is_ignored')}
         >
           {peer.is_ignored ? 'Ignored' : 'Ignore'}

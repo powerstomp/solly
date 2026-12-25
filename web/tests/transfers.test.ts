@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { applyTickPayloads, upsertTransferPayload } from '../src/lib/stores/transferHelpers.ts';
+import { patchTickPayloads } from '../src/lib/stores/transferHelpers.ts';
 import {
   groupTransfersByUserAndFolder,
   isAllCompletedGroup,
@@ -8,10 +8,8 @@ import type { Snapshot, TransferPayload } from '../src/lib/api/generated/types.g
 
 const baseSnap: Snapshot = {
   id: 't1',
-  dir: 0,
   direction: 'download',
   state: 'queued',
-  state_code: 0,
   username: 'alice',
   virt_path: 'music\\track.flac',
   local_path: '/dl/track.flac',
@@ -24,7 +22,7 @@ const baseSnap: Snapshot = {
 };
 
 describe('transfer store helpers', () => {
-  test('applyTickPayloads patches matching transfer and preserves created_at', () => {
+  test('patchTickPayloads patches matching transfer, preserves created_at, and never prepends', () => {
     const tick: TransferPayload = {
       id: 't1',
       direction: 'download',
@@ -37,55 +35,26 @@ describe('transfer store helpers', () => {
       updated_at: 1796428800,
     };
 
-    const next = applyTickPayloads([baseSnap], [tick]);
+    const next = patchTickPayloads([baseSnap], [tick]);
     expect(next).toHaveLength(1);
     expect(next[0]?.bytes_done).toBe(500);
     expect(next[0]?.speed_bps).toBe(125000);
     expect(next[0]?.state).toBe('transferring');
-    expect(next[0]?.state_code).toBe(1);
     expect(next[0]?.created_at).toBe('2026-12-05T00:00:00Z');
     expect(next[0]?.local_path).toBe('/dl/track.flac');
 
-    const blockedPrepend = applyTickPayloads([baseSnap], [{ ...tick, id: 'other-user-tx' }], false);
-    expect(blockedPrepend.map((x) => x.id)).toEqual(['t1']);
-  });
+    const unknownTick = patchTickPayloads([baseSnap], [{ ...tick, id: 'other-user-tx' }]);
+    expect(unknownTick.map((x) => x.id)).toEqual(['t1']);
 
-  test('upsertTransferPayload prepends new transfer and updates existing', () => {
-    const added = upsertTransferPayload([baseSnap], {
-      id: 't2',
-      direction: 'download',
-      state: 'errored',
-      username: 'bob',
-      virt_path: 'music\\other.mp3',
-      size: 200,
-      bytes_done: 10,
-      speed_bps: 0,
-      error: 'UploadDenied',
-      updated_at: 1796428800,
-    });
-    expect(added.map((x) => x.id)).toEqual(['t2', 't1']);
-    expect(added[0]?.error).toBe('UploadDenied');
-    expect(added[0]?.state_code).toBe(4);
-
-    const noPrepend = upsertTransferPayload(
-      [baseSnap],
-      {
-        id: 't3',
-        direction: 'download',
-        state: 'queued',
-        username: 'carol',
-        virt_path: 'music\\c.flac',
-        size: 100,
-        bytes_done: 0,
-        speed_bps: 0,
-        updated_at: 1796428800,
-      },
-      false,
+    const errored = patchTickPayloads(
+      [{ ...baseSnap, error: 'old' }],
+      [{ ...tick, state: 'errored', error: 'UploadDenied' }],
     );
-    expect(noPrepend.map((x) => x.id)).toEqual(['t1']);
+    expect(errored[0]?.error).toBe('UploadDenied');
+    expect(errored[0]?.state).toBe('errored');
   });
 
-  test('groupTransfersByUserAndFolder aggregates user -> folder -> files', () => {
+  test('groupTransfersByUserAndFolder aggregates user -> folder -> files in stable order', () => {
     const list: Snapshot[] = [
       {
         ...baseSnap,

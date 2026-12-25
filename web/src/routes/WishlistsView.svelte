@@ -1,6 +1,5 @@
 <script lang="ts">
   import { useInterval } from 'runed';
-  import { SvelteSet } from 'svelte/reactivity';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import Pencil from '@lucide/svelte/icons/pencil';
   import Play from '@lucide/svelte/icons/play';
@@ -9,12 +8,11 @@
   import EmptyState from '$lib/components/EmptyState.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import PageFrame from '$lib/components/PageFrame.svelte';
-  import { unwrap } from '$lib/api/client';
-  import { startSearch } from '$lib/api/generated/sdk.gen';
   import type { WishlistDto } from '$lib/api/generated/types.gen';
   import { router } from '$lib/stores/router.svelte';
   import { searchStateContext } from '$lib/stores/searchState.svelte';
   import { toasts } from '$lib/stores/toast.svelte';
+  import { BusySet } from '$lib/utils/busy.svelte';
   import {
     formatCountdown,
     formatDateTime,
@@ -29,7 +27,7 @@
   let editingWishlistId = $state('');
   let editingQuery = $state('');
   let editingAuto = $state(true);
-  const busyKeys = new SvelteSet<string>();
+  const busyKeys = new BusySet();
   let addingWishlist = $state(false);
   let clearingHistory = $state(false);
   let now = $state(new Date());
@@ -84,10 +82,7 @@
   async function saveEdit(w: WishlistDto): Promise<void> {
     const q = editingQuery.trim();
     if (!q) return;
-    const key = `edit:${w.id}`;
-    if (busyKeys.has(key)) return;
-    busyKeys.add(key);
-    try {
+    await busyKeys.run(`edit:${w.id}`, async () => {
       const saved = await searchState.saveWishlist({
         id: w.id,
         query: q,
@@ -98,66 +93,44 @@
         editingWishlistId = '';
         toasts.success(`Updated wishlist "${saved.query}"`);
       }
-    } finally {
-      busyKeys.delete(key);
-    }
+    });
   }
 
   async function toggleAuto(w: WishlistDto): Promise<void> {
-    const key = `auto:${w.id}`;
-    if (busyKeys.has(key)) return;
-    busyKeys.add(key);
-    try {
+    await busyKeys.run(`auto:${w.id}`, async () => {
       await searchState.saveWishlist({
         id: w.id,
         query: w.query,
         auto_search: !w.auto_search,
         filter_json: w.filter_json,
       });
-    } finally {
-      busyKeys.delete(key);
-    }
+    });
   }
 
   async function removeWishlist(id: string): Promise<void> {
-    const key = `del:${id}`;
-    if (busyKeys.has(key)) return;
-    busyKeys.add(key);
-    try {
-      await searchState.removeWishlist(id);
-    } finally {
-      busyKeys.delete(key);
-    }
+    await busyKeys.run(`del:${id}`, () => searchState.removeWishlist(id));
   }
 
   async function openWishlist(w: WishlistDto): Promise<void> {
-    const key = `w:${w.id}`;
-    if (busyKeys.has(key)) return;
-    busyKeys.add(key);
-    try {
+    await busyKeys.run(`w:${w.id}`, async () => {
       const sess = await searchState.openWishlistTab(w.id);
       if (sess) {
         router.navigate('search', { id: sess.id });
       }
-    } finally {
-      busyKeys.delete(key);
-    }
+    });
   }
 
   async function runHistoryQuery(query: string): Promise<void> {
-    const key = `h:${query}`;
-    if (busyKeys.has(key)) return;
-    busyKeys.add(key);
-    try {
-      const sess = await unwrap(startSearch({ body: { query, mode: 'global' } }));
-      searchState.upsertSession(sess);
-      void searchState.historyRes.refetch();
-      router.navigate('search', { id: sess.id });
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to start search');
-    } finally {
-      busyKeys.delete(key);
-    }
+    await busyKeys.run(`h:${query}`, async () => {
+      try {
+        const sess = await searchState.startNewSearch({ query, mode: 'global' });
+        if (sess) {
+          router.navigate('search', { id: sess.id });
+        }
+      } catch (err) {
+        toasts.error(err instanceof Error ? err.message : 'Failed to start search');
+      }
+    });
   }
 
   async function removeHistory(query?: string): Promise<void> {
@@ -171,14 +144,7 @@
       }
       return;
     }
-    const key = `hdel:${query}`;
-    if (busyKeys.has(key)) return;
-    busyKeys.add(key);
-    try {
-      await searchState.removeHistory(query);
-    } finally {
-      busyKeys.delete(key);
-    }
+    await busyKeys.run(`hdel:${query}`, () => searchState.removeHistory(query));
   }
 </script>
 

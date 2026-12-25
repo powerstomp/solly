@@ -174,12 +174,10 @@
           class:pulse-dot={sse.state === 'connecting' || sse.state === 'reconnecting'}
           aria-hidden="true"
         ></span>
-        {#if !layout.isMobile}
-          {sse.state === 'connected'
-            ? 'Live'
-            : sse.state === 'connecting' || sse.state === 'reconnecting'
-              ? 'Syncing...'
-              : 'Stream offline'}
+        {#if !layout.isMobile && sse.state !== 'connected'}
+          {sse.state === 'connecting' || sse.state === 'reconnecting'
+            ? 'Syncing...'
+            : 'Stream offline'}
         {:else}
           <span class="sr-only">
             {sse.state === 'connected' ? 'Event stream live' : `Event stream ${sse.state}`}

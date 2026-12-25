@@ -48,13 +48,6 @@ function recordState(counts: TransferStateCounts, state: string): void {
   else if (state === 'errored') counts.errored++;
 }
 
-function groupPriority(counts: TransferStateCounts): number {
-  if (counts.transferring > 0) return 3;
-  if (counts.queued > 0) return 2;
-  if (counts.errored > 0 || counts.paused > 0) return 1;
-  return 0;
-}
-
 export function isAllCompletedGroup(counts: TransferStateCounts): boolean {
   return (
     counts.completed > 0 &&
@@ -134,11 +127,6 @@ export function groupTransfersByUserAndFolder(items: ReadonlyArray<Snapshot>): T
     for (const fg of folders) {
       fg.items.sort((a, b) => a.virt_path.localeCompare(b.virt_path, undefined, { numeric: true }));
     }
-    folders.sort((a, b) => {
-      const prioDiff = groupPriority(b.counts) - groupPriority(a.counts);
-      if (prioDiff !== 0) return prioDiff;
-      return a.folder.localeCompare(b.folder, undefined, { numeric: true });
-    });
     out.push({
       username: ug.username,
       folders,

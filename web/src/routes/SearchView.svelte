@@ -14,7 +14,6 @@
   import List from '@lucide/svelte/icons/list';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import Lock from '@lucide/svelte/icons/lock';
-  import Pencil from '@lucide/svelte/icons/pencil';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
   import SearchIcon from '@lucide/svelte/icons/search';
@@ -29,11 +28,7 @@
   import SearchGroupedResults from '$lib/components/search/SearchGroupedResults.svelte';
   import SearchSessionTabs from '$lib/components/search/SearchSessionTabs.svelte';
   import { unwrap } from '$lib/api/client';
-  import {
-    listSearchGroupedResults,
-    listSearchResults,
-    startSearch,
-  } from '$lib/api/generated/sdk.gen';
+  import { listSearchGroupedResults, listSearchResults } from '$lib/api/generated/sdk.gen';
   import type {
     ListSearchResultsData,
     SearchFolderGroupDto,
@@ -52,25 +47,15 @@
   import { toasts } from '$lib/stores/toast.svelte';
   import { transfersStore } from '$lib/stores/transfers.svelte';
   import { userInfoModal } from '$lib/stores/userInfo.svelte';
+  import {
+    viewState,
+    type SearchFilterPreset,
+    type SearchSortCol,
+  } from '$lib/stores/viewState.svelte';
   import { formatAudioQuality, formatBytes, formatDuration, formatSpeed } from '$lib/utils/format';
 
-  type SortCol =
-    | ''
-    | 'rank'
-    | 'size'
-    | 'bitrate'
-    | 'quality'
-    | 'duration'
-    | 'filename'
-    | 'dir'
-    | 'ext'
-    | 'username'
-    | 'user'
-    | 'country'
-    | 'speed'
-    | 'queue';
-
-  type FilterPreset = '' | 'lossless' | 'flac' | 'mp3-hq' | 'mp3' | 'other-lossy';
+  type SortCol = SearchSortCol;
+  type FilterPreset = SearchFilterPreset;
 
   const FORMAT_PRESETS: Record<FilterPreset, { ext: string; minBitrate?: number }> = {
     '': { ext: '' },
@@ -82,14 +67,14 @@
   };
 
   const searchState = searchStateContext.get();
+  const sv = viewState.search;
 
-  let activeId = $state<string>(router.current.params['id'] ?? '');
+  let activeId = $state<string>(router.current.params['id'] || searchState.activeSearchId || '');
 
   onMount(() => {
-    searchState.onSearchRoute = true;
-    void searchState.sessionsRes.refetch();
+    searchState.enterSearchRoute();
     return () => {
-      searchState.onSearchRoute = false;
+      searchState.leaveSearchRoute();
     };
   });
 
@@ -119,28 +104,25 @@
   let hoveringResults = $state(false);
   let resultsAtTop = $state(true);
 
-  let filterQInput = $state('');
-  let filterPreset = $state<FilterPreset>('');
-  let freeSlotOnly = $state(false);
-  let requireLogOnly = $state(false);
+  const debouncedFilterQ = new Debounced(() => sv.filterQInput.trim(), 150);
+  let filterQ = $derived(sv.filterQInput.trim() ? debouncedFilterQ.current : '');
+  let filterFormat = $derived(FORMAT_PRESETS[sv.filterPreset].ext);
+  let filterMinBitrateNum = $derived(FORMAT_PRESETS[sv.filterPreset].minBitrate);
+  let filterSlot = $derived<'' | 'true'>(sv.freeSlotOnly ? 'true' : '');
+  let filterPublicOnly = $derived<'' | 'true'>(sv.hidePrivateOnly ? 'true' : '');
+  let filterRequireExt = $derived(sv.requireLogOnly ? 'log' : '');
 
-  const debouncedFilterQ = new Debounced(() => filterQInput.trim(), 150);
-  let filterQ = $derived(filterQInput.trim() ? debouncedFilterQ.current : '');
-  let filterFormat = $derived(FORMAT_PRESETS[filterPreset].ext);
-  let filterMinBitrateNum = $derived(FORMAT_PRESETS[filterPreset].minBitrate);
-  let filterSlot = $derived<'' | 'true'>(freeSlotOnly ? 'true' : '');
-  let filterRequireExt = $derived(requireLogOnly ? 'log' : '');
-
-  let sortBy = $state<SortCol>('rank');
-  let sortDir = $state<'asc' | 'desc'>('desc');
-  let offset = $state(0);
-
-  const collapsedUsers = new SvelteSet<string>();
-  const folderOverrides = new SvelteMap<string, boolean>();
+  const collapsedUsers = sv.collapsedUsers;
+  const folderOverrides = sv.folderOverrides;
 
   let pageLimit = $derived(uiPrefs.searchLayout === 'grouped' ? 30 : 100);
+  let scrollKey = $derived(
+    activeId ? `search:${uiPrefs.searchLayout}:${activeId}:${sv.offset}` : '',
+  );
 
-  let queryInputEl = $state<HTMLInputElement | undefined>();
+  function resetCurrentScroll(): void {
+    if (scrollKey) viewState.clearScroll(scrollKey);
+  }
 
   const keys = new PressedKeys();
   keys.onKeys(['Escape'], () => {
@@ -155,16 +137,18 @@
     () =>
       [
         filterQ,
-        filterPreset,
+        sv.filterPreset,
         filterSlot,
+        filterPublicOnly,
         filterRequireExt,
         uiPrefs.searchLayout,
         uiPrefs.rankSpec,
         uiPrefs.rankCutoff,
       ] as const,
     () => {
-      offset = 0;
+      sv.offset = 0;
       hasPendingUpdates = false;
+      resetCurrentScroll();
     },
     { lazy: true },
   );
@@ -178,6 +162,7 @@
   watch(
     () => [router.current.params['id'] ?? '', sessions] as const,
     ([routeId, list]) => {
+      searchState.ensureTabOrderSnapshotted();
       if (routeId && list.some((s) => s.id === routeId)) {
         if (activeId !== routeId) {
           activeId = routeId;
@@ -197,7 +182,7 @@
     if (ev.search_id === activeId) {
       const isEmpty =
         uiPrefs.searchLayout === 'grouped' ? userGroups.length === 0 : flatRows.length === 0;
-      const isAtTop = offset === 0 && resultsAtTop;
+      const isAtTop = sv.offset === 0 && resultsAtTop;
       if (isEmpty || (isAtTop && !hoveringResults)) {
         hasPendingUpdates = false;
         if (uiPrefs.searchLayout === 'grouped') {
@@ -234,6 +219,7 @@
     ext: string;
     require_ext: string;
     slot: '' | 'true';
+    public_only: '' | 'true';
     min_bitrate: number | undefined;
   }): NonNullable<ListSearchResultsData['query']> {
     return {
@@ -246,28 +232,33 @@
       ...(params.ext ? { ext: params.ext } : {}),
       ...(params.require_ext ? { require_ext: params.require_ext } : {}),
       ...(params.slot === 'true' ? { slot_available: 'true' as const } : {}),
+      ...(params.public_only === 'true' ? { public_only: 'true' as const } : {}),
       ...(params.min_bitrate ? { min_bitrate: params.min_bitrate } : {}),
     };
   }
 
+  let activeQueryParams = $derived(
+    activeId
+      ? {
+          id: activeId,
+          offset: sv.offset,
+          limit: pageLimit,
+          sort: sv.sortBy,
+          dir: sv.sortDir,
+          rank: uiPrefs.rankSpec,
+          rank_cutoff: uiPrefs.rankCutoff,
+          q: filterQ,
+          ext: filterFormat,
+          require_ext: filterRequireExt,
+          slot: filterSlot,
+          public_only: filterPublicOnly,
+          min_bitrate: filterMinBitrateNum,
+        }
+      : null,
+  );
+
   const flatRes = resource(
-    () =>
-      uiPrefs.searchLayout === 'flat' && activeId
-        ? {
-            id: activeId,
-            offset,
-            limit: pageLimit,
-            sort: sortBy,
-            dir: sortDir,
-            rank: uiPrefs.rankSpec,
-            rank_cutoff: uiPrefs.rankCutoff,
-            q: filterQ,
-            ext: filterFormat,
-            require_ext: filterRequireExt,
-            slot: filterSlot,
-            min_bitrate: filterMinBitrateNum,
-          }
-        : null,
+    () => (uiPrefs.searchLayout === 'flat' ? activeQueryParams : null),
     async (params, _prev, { signal }): Promise<SearchResultsPage | null> => {
       if (!params) return null;
       return unwrap(
@@ -281,23 +272,7 @@
   );
 
   const groupedRes = resource(
-    () =>
-      uiPrefs.searchLayout === 'grouped' && activeId
-        ? {
-            id: activeId,
-            offset,
-            limit: pageLimit,
-            sort: sortBy,
-            dir: sortDir,
-            rank: uiPrefs.rankSpec,
-            rank_cutoff: uiPrefs.rankCutoff,
-            q: filterQ,
-            ext: filterFormat,
-            require_ext: filterRequireExt,
-            slot: filterSlot,
-            min_bitrate: filterMinBitrateNum,
-          }
-        : null,
+    () => (uiPrefs.searchLayout === 'grouped' ? activeQueryParams : null),
     async (params, _prev, { signal }): Promise<SearchGroupedResultsPage | null> => {
       if (!params) return null;
       return unwrap(
@@ -323,17 +298,18 @@
   async function handleStartSearch(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     const q = queryInput.trim();
-    if (!q) return;
+    const target = targetInput.trim();
+    if (!q || ((modeInput === 'room' || modeInput === 'user') && !target)) return;
     starting = true;
     try {
       const body: StartSearchRequest = { query: q, mode: modeInput };
-      if (modeInput === 'room' && targetInput.trim()) body.room = targetInput.trim();
-      if (modeInput === 'user' && targetInput.trim()) body.username = targetInput.trim();
+      if (modeInput === 'room') body.room = target;
+      if (modeInput === 'user') body.username = target;
 
-      const sess = await unwrap(startSearch({ body }));
-      searchState.upsertSession(sess);
-      void searchState.historyRes.refetch();
-      selectTab(sess.id);
+      const sess = await searchState.startNewSearch(body);
+      if (sess) {
+        selectTab(sess.id, true);
+      }
       queryInput = '';
       showHistory = false;
     } catch (err) {
@@ -359,36 +335,31 @@
     }
   }
 
-  function selectTab(id: string): void {
+  function selectTab(id: string, resetScroll = false): void {
     activeId = id;
     searchState.activeSearchId = id;
     const sess = searchState.sessions.find((s) => s.id === id);
     if (sess) {
       searchState.markSessionSeen(sess.id, sess.hit_count);
     }
-    offset = 0;
-    resultsAtTop = true;
+    if (resetScroll) {
+      sv.offset = 0;
+      if (id) viewState.clearScroll(`search:${uiPrefs.searchLayout}:${id}:0`);
+      resultsAtTop = true;
+    }
     hasPendingUpdates = false;
-    collapsedUsers.clear();
-    folderOverrides.clear();
     router.navigate('search', id ? { id } : undefined, true);
   }
 
-  function editActiveQuery(): void {
-    if (!activeSession) return;
-    queryInput = activeSession.query;
-    if (
-      activeSession.mode === 'global' ||
-      activeSession.mode === 'buddy' ||
-      activeSession.mode === 'room' ||
-      activeSession.mode === 'user'
-    ) {
-      modeInput = activeSession.mode;
+  async function handleEditTabQuery(sess: SearchSessionDto, nextQuery: string): Promise<void> {
+    try {
+      const nextSess = await searchState.editSessionQuery(sess, nextQuery);
+      if (nextSess) {
+        selectTab(nextSess.id, true);
+      }
+    } catch (err) {
+      toasts.error(err instanceof Error ? err.message : 'Failed to update search query');
     }
-    queueMicrotask(() => {
-      queryInputEl?.focus();
-      queryInputEl?.select();
-    });
   }
 
   async function handleToggleWishlist(sess: SearchSessionDto): Promise<void> {
@@ -406,13 +377,15 @@
 
   function handleSort(col: string): void {
     const nextCol = col as SortCol;
-    if (sortBy === nextCol) {
-      sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+    if (sv.sortBy === nextCol) {
+      sv.sortDir = sv.sortDir === 'asc' ? 'desc' : 'asc';
     } else {
-      sortBy = nextCol;
-      sortDir = nextCol === 'filename' || nextCol === 'dir' || nextCol === 'user' ? 'asc' : 'desc';
+      sv.sortBy = nextCol;
+      sv.sortDir =
+        nextCol === 'filename' || nextCol === 'dir' || nextCol === 'user' ? 'asc' : 'desc';
     }
-    offset = 0;
+    sv.offset = 0;
+    resetCurrentScroll();
   }
 
   const downloadingHits = new SvelteSet<string>();
@@ -449,12 +422,14 @@
   }
 
   function clearFilters(): void {
-    filterQInput = '';
+    sv.filterQInput = '';
     debouncedFilterQ.setImmediately('');
-    filterPreset = '';
-    freeSlotOnly = false;
-    requireLogOnly = false;
-    offset = 0;
+    sv.filterPreset = '';
+    sv.freeSlotOnly = false;
+    sv.requireLogOnly = false;
+    sv.hidePrivateOnly = false;
+    sv.offset = 0;
+    resetCurrentScroll();
   }
 
   function toggleUser(username: string): void {
@@ -510,17 +485,20 @@
   let activeSession = $derived(sessions.find((s) => s.id === activeId));
   let activeTotal = $derived(uiPrefs.searchLayout === 'grouped' ? totalUsers : flatTotalHits);
   let secondaryFilterCount = $derived(
-    (filterPreset ? 1 : 0) + (freeSlotOnly ? 1 : 0) + (requireLogOnly ? 1 : 0),
+    (sv.filterPreset ? 1 : 0) +
+      (sv.freeSlotOnly ? 1 : 0) +
+      (sv.requireLogOnly ? 1 : 0) +
+      (sv.hidePrivateOnly ? 1 : 0),
   );
   let hasActiveFilters = $derived(Boolean(filterQ) || secondaryFilterCount > 0);
   let pagerSummary = $derived(
     uiPrefs.searchLayout === 'grouped'
-      ? `Showing users ${totalUsers === 0 ? 0 : offset + 1}–${Math.min(
-          offset + pageLimit,
+      ? `Showing users ${totalUsers === 0 ? 0 : sv.offset + 1}–${Math.min(
+          sv.offset + pageLimit,
           totalUsers,
         )} of ${totalUsers.toLocaleString()} (${activeSession?.peer_count ?? 0} peers · ${totalFolders.toLocaleString()} folders · ${groupedTotalHits.toLocaleString()} hits)`
-      : `Showing ${flatTotalHits === 0 ? 0 : offset + 1}–${Math.min(
-          offset + pageLimit,
+      : `Showing ${flatTotalHits === 0 ? 0 : sv.offset + 1}–${Math.min(
+          sv.offset + pageLimit,
           flatTotalHits,
         )} of ${flatTotalHits.toLocaleString()} hits (${activeSession?.peer_count ?? 0} peers)`,
   );
@@ -532,8 +510,11 @@
 {#snippet secondaryFilters()}
   <select
     class="field field-sm filter-select"
-    bind:value={filterPreset}
-    onchange={() => (offset = 0)}
+    bind:value={sv.filterPreset}
+    onchange={() => {
+      sv.offset = 0;
+      resetCurrentScroll();
+    }}
     aria-label="Format and quality filter"
   >
     <option value="">All formats</option>
@@ -547,11 +528,12 @@
   <button
     type="button"
     class="btn btn-sm filter-chip"
-    class:active={freeSlotOnly}
-    aria-pressed={freeSlotOnly}
+    class:active={sv.freeSlotOnly}
+    aria-pressed={sv.freeSlotOnly}
     onclick={() => {
-      freeSlotOnly = !freeSlotOnly;
-      offset = 0;
+      sv.freeSlotOnly = !sv.freeSlotOnly;
+      sv.offset = 0;
+      resetCurrentScroll();
     }}
     title="Show only peers with an open upload slot"
   >
@@ -561,15 +543,31 @@
   <button
     type="button"
     class="btn btn-sm filter-chip"
-    class:active={requireLogOnly}
-    aria-pressed={requireLogOnly}
+    class:active={sv.requireLogOnly}
+    aria-pressed={sv.requireLogOnly}
     onclick={() => {
-      requireLogOnly = !requireLogOnly;
-      offset = 0;
+      sv.requireLogOnly = !sv.requireLogOnly;
+      sv.offset = 0;
+      resetCurrentScroll();
     }}
     title="Only show folders containing a .log file"
   >
     Has .log
+  </button>
+
+  <button
+    type="button"
+    class="btn btn-sm filter-chip"
+    class:active={sv.hidePrivateOnly}
+    aria-pressed={sv.hidePrivateOnly}
+    onclick={() => {
+      sv.hidePrivateOnly = !sv.hidePrivateOnly;
+      sv.offset = 0;
+      resetCurrentScroll();
+    }}
+    title="Hide private / buddy-only shares from results"
+  >
+    Hide private
   </button>
 
   {#if hasActiveFilters}
@@ -588,7 +586,6 @@
 <PageFrame label="Search" onSubmit={handleStartSearch}>
   {#snippet toolbar()}
     <input
-      bind:this={queryInputEl}
       data-global-search-input
       class="field query-input"
       type="search"
@@ -597,7 +594,14 @@
       aria-label="Search query"
     />
 
-    <select class="field" bind:value={modeInput} aria-label="Search mode">
+    <select
+      class="field"
+      bind:value={modeInput}
+      onchange={() => {
+        targetInput = '';
+      }}
+      aria-label="Search mode"
+    >
       <option value="global">Global</option>
       <option value="buddy">Buddies</option>
       <option value="room">Room</option>
@@ -614,7 +618,13 @@
       />
     {/if}
 
-    <button type="submit" class="btn btn-primary" disabled={starting || !queryInput.trim()}>
+    <button
+      type="submit"
+      class="btn btn-primary"
+      disabled={starting ||
+        !queryInput.trim() ||
+        ((modeInput === 'room' || modeInput === 'user') && !targetInput.trim())}
+    >
       {#if starting}
         <span class="spin" aria-hidden="true"><LoaderCircle size={14} /></span>
         Starting...
@@ -640,6 +650,7 @@
     {historyItems}
     historyTotal={searchState.history.length}
     {sessions}
+    snapshotWishlistIds={searchState.snapshotWishlistIds}
     {activeId}
     closingIds={closingSessionIds}
     {wishlistBusyIds}
@@ -654,9 +665,10 @@
       showHistory = false;
       router.navigate('wishlists');
     }}
-    onSelectTab={selectTab}
+    onSelectTab={(id) => selectTab(id)}
     onCloseTab={handleCloseTab}
     onToggleWishlist={handleToggleWishlist}
+    onEditQuery={handleEditTabQuery}
   />
 
   {#if activeSession}
@@ -666,15 +678,16 @@
           class="filter-text-input"
           compact
           showIcon
-          value={filterQInput}
+          value={sv.filterQInput}
           placeholder="Filter file, folder, or user..."
           ariaLabel="Filter results"
           clearLabel="Clear text filter"
-          onInput={(v) => (filterQInput = v)}
+          onInput={(v) => (sv.filterQInput = v)}
           onClear={() => {
-            filterQInput = '';
+            sv.filterQInput = '';
             debouncedFilterQ.setImmediately('');
-            offset = 0;
+            sv.offset = 0;
+            resetCurrentScroll();
           }}
         />
 
@@ -710,16 +723,6 @@
 
         <div class="filter-spacer"></div>
 
-        <button
-          type="button"
-          class="btn btn-sm btn-ghost"
-          title="Load this search query into the search box to adjust and re-run"
-          onclick={editActiveQuery}
-        >
-          <Pencil size={12} />
-          {#if !layout.isMobile}Edit query{/if}
-        </button>
-
         <div class="layout-switch" role="group" aria-label="Results layout">
           <button
             type="button"
@@ -748,8 +751,11 @@
         <div class="sort-pair">
           <select
             class="field field-sm filter-select"
-            bind:value={sortBy}
-            onchange={() => (offset = 0)}
+            bind:value={sv.sortBy}
+            onchange={() => {
+              sv.offset = 0;
+              resetCurrentScroll();
+            }}
             aria-label="Sort results"
           >
             <option value="rank">Sort: Recommended</option>
@@ -762,18 +768,19 @@
             <option value="dir">Sort: Folder</option>
             <option value="user">Sort: User</option>
           </select>
-          {#if sortBy !== 'rank'}
+          {#if sv.sortBy !== 'rank'}
             <button
               type="button"
               class="btn btn-sm btn-icon"
               title="Toggle sort direction"
               aria-label="Toggle sort direction"
               onclick={() => {
-                sortDir = sortDir === 'asc' ? 'desc' : 'asc';
-                offset = 0;
+                sv.sortDir = sv.sortDir === 'asc' ? 'desc' : 'asc';
+                sv.offset = 0;
+                resetCurrentScroll();
               }}
             >
-              {#if sortDir === 'asc'}
+              {#if sv.sortDir === 'asc'}
                 <ArrowUp size={13} />
               {:else}
                 <ArrowDown size={13} />
@@ -956,6 +963,7 @@
         onOpenFolderModal={openSearchFolderModal}
         onPointerHoverChange={(h) => (hoveringResults = h)}
         onScrollTopChange={(atTop) => (resultsAtTop = atTop)}
+        {scrollKey}
       />
     {:else}
       {@const columns: Array<TableColumn<SearchHitDto>> = [
@@ -992,13 +1000,14 @@
             rowKey={(h, i) => `${h.username}:${h.virt_path}:${i}`}
             rowClass={(h) => (h.is_preferred ? 'preferred-match' : '')}
             {columns}
-            {sortBy}
-            {sortDir}
+            sortBy={sv.sortBy}
+            sortDir={sv.sortDir}
             loading={flatRes.loading}
             loadingText="Loading search results..."
             mobileCard={flatMobileCard}
             onSort={handleSort}
             onRowDoubleClick={downloadHit}
+            {scrollKey}
             onScrollTopChange={(atTop) => {
               resultsAtTop = atTop;
             }}
@@ -1012,11 +1021,17 @@
 
     <Pager
       summary={pagerSummary}
-      {offset}
+      offset={sv.offset}
       limit={pageLimit}
       total={activeTotal}
-      onPrev={() => (offset = Math.max(0, offset - pageLimit))}
-      onNext={() => (offset += pageLimit)}
+      onPrev={() => {
+        sv.offset = Math.max(0, sv.offset - pageLimit);
+        resetCurrentScroll();
+      }}
+      onNext={() => {
+        sv.offset += pageLimit;
+        resetCurrentScroll();
+      }}
     />
   {:else if sessionsLoading}
     <LoadingState title="Loading search sessions..." />

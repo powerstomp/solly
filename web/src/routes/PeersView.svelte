@@ -1,6 +1,5 @@
 <script lang="ts">
   import { resource, watch } from 'runed';
-  import { SvelteSet } from 'svelte/reactivity';
   import FolderOpen from '@lucide/svelte/icons/folder-open';
   import Info from '@lucide/svelte/icons/info';
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
@@ -18,6 +17,7 @@
   import { useSseEvent } from '$lib/stores/sseHooks';
   import { toasts } from '$lib/stores/toast.svelte';
   import { userInfoModal } from '$lib/stores/userInfo.svelte';
+  import { BusySet } from '$lib/utils/busy.svelte';
   import { formatSpeed } from '$lib/utils/format';
 
   type PeerFilter = '' | 'buddy' | 'banned' | 'ignored';
@@ -28,7 +28,7 @@
   let addingBuddy = $state(false);
   let editingNoteUser = $state('');
   let noteDraft = $state('');
-  const busyPeers = new SvelteSet<string>();
+  const busyPeers = new BusySet();
 
   const peersRes = resource(
     () => filter,
@@ -53,15 +53,8 @@
     },
   );
 
-  useSseEvent('peer.updated', (updated) => {
-    const idx = peersRes.current.findIndex((p) => p.username === updated.username);
-    if (idx >= 0) {
-      const next = peersRes.current.slice();
-      next[idx] = updated;
-      peersRes.mutate(next);
-    } else {
-      void peersRes.refetch();
-    }
+  useSseEvent('peer.updated', () => {
+    void peersRes.refetch();
   });
 
   async function addBuddy(event: SubmitEvent): Promise<void> {
@@ -85,46 +78,40 @@
     peer: PeerDto,
     field: 'is_buddy' | 'is_banned' | 'is_ignored',
   ): Promise<void> {
-    const key = `flag:${peer.username}`;
-    if (busyPeers.has(key)) return;
-    busyPeers.add(key);
-    try {
-      const body =
-        field === 'is_buddy'
-          ? { is_buddy: !peer.is_buddy }
-          : field === 'is_banned'
-            ? { is_banned: !peer.is_banned }
-            : { is_ignored: !peer.is_ignored };
-      const updated = await unwrap(updatePeer({ path: { username: peer.username }, body }));
-      peersRes.mutate(peersRes.current.map((p) => (p.username === updated.username ? updated : p)));
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to update peer');
-    } finally {
-      busyPeers.delete(key);
-    }
+    await busyPeers.run(`flag:${peer.username}`, async () => {
+      try {
+        const body =
+          field === 'is_buddy'
+            ? { is_buddy: !peer.is_buddy }
+            : field === 'is_banned'
+              ? { is_banned: !peer.is_banned }
+              : { is_ignored: !peer.is_ignored };
+        await unwrap(updatePeer({ path: { username: peer.username }, body }));
+        await peersRes.refetch();
+      } catch (err) {
+        toasts.error(err instanceof Error ? err.message : 'Failed to update peer');
+      }
+    });
   }
 
   async function saveNote(username: string): Promise<void> {
-    const key = `note:${username}`;
-    if (busyPeers.has(key)) return;
-    busyPeers.add(key);
-    try {
-      const updated = await unwrap(updatePeer({ path: { username }, body: { note: noteDraft } }));
-      peersRes.mutate(peersRes.current.map((p) => (p.username === updated.username ? updated : p)));
-      editingNoteUser = '';
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to save note');
-    } finally {
-      busyPeers.delete(key);
-    }
+    await busyPeers.run(`note:${username}`, async () => {
+      try {
+        await unwrap(updatePeer({ path: { username }, body: { note: noteDraft } }));
+        await peersRes.refetch();
+        editingNoteUser = '';
+      } catch (err) {
+        toasts.error(err instanceof Error ? err.message : 'Failed to save note');
+      }
+    });
   }
 
   async function fetchInfo(username: string): Promise<void> {
     if (fetchingInfoUser) return;
     fetchingInfoUser = username;
     try {
-      const updated = await unwrap(requestPeerInfo({ path: { username } }));
-      peersRes.mutate(peersRes.current.map((p) => (p.username === updated.username ? updated : p)));
+      await unwrap(requestPeerInfo({ path: { username } }));
+      await peersRes.refetch();
       toasts.success(`Updated info for ${username}`);
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to fetch peer info');
@@ -134,17 +121,14 @@
   }
 
   async function removePeer(username: string): Promise<void> {
-    const key = `del:${username}`;
-    if (busyPeers.has(key)) return;
-    busyPeers.add(key);
-    try {
-      await unwrap(deletePeer({ path: { username } }));
-      peersRes.mutate(peersRes.current.filter((p) => p.username !== username));
-    } catch (err) {
-      toasts.error(err instanceof Error ? err.message : 'Failed to delete peer');
-    } finally {
-      busyPeers.delete(key);
-    }
+    await busyPeers.run(`del:${username}`, async () => {
+      try {
+        await unwrap(deletePeer({ path: { username } }));
+        await peersRes.refetch();
+      } catch (err) {
+        toasts.error(err instanceof Error ? err.message : 'Failed to delete peer');
+      }
+    });
   }
 </script>
 
@@ -166,6 +150,7 @@
       class:btn-primary={p.is_buddy}
       disabled={flagsBusy}
       aria-pressed={p.is_buddy}
+      title="Allow access to buddy-only shares and prioritize uploads"
       onclick={() => toggleFlag(p, 'is_buddy')}
     >
       Buddy
@@ -176,6 +161,7 @@
       class:btn-danger={p.is_banned}
       disabled={flagsBusy}
       aria-pressed={p.is_banned}
+      title="Block from searching your shares, browsing, and downloading (does not block chat/PMs)"
       onclick={() => toggleFlag(p, 'is_banned')}
     >
       Ban
@@ -183,9 +169,10 @@
     <button
       type="button"
       class="btn btn-sm"
-      class:badge-warn={p.is_ignored}
+      class:btn-warn={p.is_ignored}
       disabled={flagsBusy}
       aria-pressed={p.is_ignored}
+      title="Hide chatroom messages and private messages (still allows search/browse/downloads)"
       onclick={() => toggleFlag(p, 'is_ignored')}
     >
       Ignore
