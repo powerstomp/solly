@@ -39,7 +39,7 @@
           signal,
         }),
       );
-      return res.items ?? [];
+      return res.items;
     },
     { initialValue: [] as PeerDto[] },
   );

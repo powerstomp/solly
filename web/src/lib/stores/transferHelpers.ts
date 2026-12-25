@@ -12,7 +12,7 @@ function payloadToSnapshot(p: TransferPayload, existing: Snapshot): Snapshot {
     size: p.size,
     bytes_done: p.bytes_done,
     speed_bps: p.speed_bps,
-    queue_pos: p.queue_pos ?? existing.queue_pos,
+    queue_pos: p.queue_pos,
     updated_at: updatedIso,
   };
   if (p.error !== undefined && p.error !== '') {
@@ -39,13 +39,15 @@ export function patchTickPayloads(
     byId.set(t.id, t);
   }
   let changed = false;
-  const next = list.map((item) => {
+  const next = list.slice();
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i]!;
     const tick = byId.get(item.id);
     if (!tick) {
-      return item;
+      continue;
     }
     changed = true;
-    return payloadToSnapshot(tick, item);
-  });
+    next[i] = payloadToSnapshot(tick, item);
+  }
   return changed ? next : list;
 }

@@ -89,7 +89,8 @@ export function normalizeRankConfig(raw?: Partial<SearchRankConfig> | null): Sea
   const seen = new Set<RankRuleId>();
   const rules: RankRule[] = [];
   if (Array.isArray(raw.rules)) {
-    for (const item of raw.rules) {
+    for (const rawItem of raw.rules) {
+      const item = rawItem as Partial<RankRule> | null | undefined;
       if (!item || typeof item.id !== 'string' || !isRuleId(item.id) || seen.has(item.id)) {
         continue;
       }

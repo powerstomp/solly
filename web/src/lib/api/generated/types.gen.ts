@@ -10,9 +10,9 @@ export type BrowseChildrenDto = {
      */
     readonly $schema?: string;
     fetched_at: string;
-    files: Array<RemoteFileDto> | null;
+    files: Array<RemoteFileDto>;
     path: string;
-    subfolders: Array<string> | null;
+    subfolders: Array<string>;
     username: string;
 };
 
@@ -21,7 +21,7 @@ export type BrowseFolderDto = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
-    files: Array<RemoteFileDto> | null;
+    files: Array<RemoteFileDto>;
     is_private: boolean;
     path: string;
 };
@@ -31,7 +31,7 @@ export type BrowseSearchDto = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
-    matches: Array<BrowseSearchHitDto> | null;
+    matches: Array<BrowseSearchHitDto>;
     query: string;
     username: string;
 };
@@ -48,7 +48,7 @@ export type BrowseTreeDto = {
      */
     readonly $schema?: string;
     fetched_at: string;
-    folders: Array<BrowseFolderDto> | null;
+    folders: Array<BrowseFolderDto>;
     username: string;
 };
 
@@ -95,7 +95,7 @@ export type ClearTransfersInputBody = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
-    states?: Array<string> | null;
+    states?: Array<'queued' | 'transferring' | 'paused' | 'completed' | 'errored'>;
     user?: string;
 };
 
@@ -149,17 +149,17 @@ export type ConfigUpdateRequest = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
-    allowed_origins?: Array<string> | null;
-    auto_buddy_note?: string;
+    allowed_origins: Array<string>;
+    auto_buddy_note: string;
     auto_buddy_on_download?: '' | 'off' | 'enqueue' | 'complete';
     auto_connect: boolean;
-    auto_join_rooms?: Array<string> | null;
+    auto_join_rooms: Array<string>;
     buddies_no_limits: boolean;
     clear_password?: boolean;
     data_dir: string;
     download_dir: string;
     download_path_template?: string;
-    http_auth_token?: string;
+    http_auth_token: string;
     http_listen_addr: string;
     incomplete_dir: string;
     listen_port: number;
@@ -180,12 +180,12 @@ export type ConfigUpdateRequest = {
     search_rank_cutoff?: number;
     search_rank_spec?: string;
     server_addr: string;
-    share_filters: Array<string> | null;
-    shares: Array<ShareDir> | null;
+    share_filters: Array<string>;
+    shares: Array<ShareDir>;
     transfer_idle_timeout_sec: number;
     upload_slots: number;
-    user_info_description?: string;
-    user_info_picture?: string;
+    user_info_description: string;
+    user_info_picture: string;
     username: string;
 };
 
@@ -199,16 +199,16 @@ export type ConfigView = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
-    allowed_origins?: Array<string> | null;
-    auto_buddy_note?: string;
+    allowed_origins: Array<string>;
+    auto_buddy_note: string;
     auto_buddy_on_download: 'off' | 'enqueue' | 'complete';
     auto_connect: boolean;
-    auto_join_rooms?: Array<string> | null;
+    auto_join_rooms: Array<string>;
     buddies_no_limits: boolean;
     data_dir: string;
     download_dir: string;
     download_path_template: string;
-    http_auth_token?: string;
+    http_auth_token: string;
     http_listen_addr: string;
     incomplete_dir: string;
     listen_port: number;
@@ -230,12 +230,12 @@ export type ConfigView = {
     search_rank_cutoff: number;
     search_rank_spec: string;
     server_addr: string;
-    share_filters: Array<string> | null;
-    shares: Array<ShareDir> | null;
+    share_filters: Array<string>;
+    shares: Array<ShareDir>;
     transfer_idle_timeout_sec: number;
     upload_slots: number;
-    user_info_description?: string;
-    user_info_picture?: string;
+    user_info_description: string;
+    user_info_picture: string;
     username: string;
 };
 
@@ -253,7 +253,9 @@ export type CreateWishlistRequest = {
      */
     readonly $schema?: string;
     auto_search?: boolean;
-    filter_json?: string;
+    /**
+     * Optional active manual search ID to promote in place into this wishlist.
+     */
     from_search_id?: string;
     id?: string;
     query: string;
@@ -273,7 +275,7 @@ export type DownloadFolderOutputBody = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
-    items: Array<Snapshot> | null;
+    items: Array<Snapshot>;
 };
 
 export type DownloadFolderRequest = {
@@ -281,10 +283,22 @@ export type DownloadFolderRequest = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
+    /**
+     * Optional relative subdirectory inside download_dir (e.g. staging/job-1); parent traversal and absolute paths are rejected.
+     */
     dest_subdir?: string;
-    exts?: Array<string> | null;
-    files?: Array<string> | null;
+    /**
+     * Optional extension allowlist (case-insensitive, leading dot optional), e.g. ["flac", "cue"].
+     */
+    exts?: Array<string>;
+    /**
+     * Optional exact filename allowlist inside the matched folder(s) for batch-downloading selected tracks.
+     */
+    files?: Array<string>;
     folder_path: string;
+    /**
+     * Include nested subfolders when present in the cached browse tree.
+     */
     recursive?: boolean;
 };
 
@@ -293,10 +307,19 @@ export type EnqueueDownloadInputBody = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
+    /**
+     * Optional relative subdirectory inside download_dir (e.g. staging/job-1); parent traversal and absolute paths are rejected.
+     */
     dest_subdir?: string;
     paused?: boolean;
+    /**
+     * Expected file size in bytes. Pass size from search/browse hits to enable exact-size completion verification and already-downloaded skipping.
+     */
     size?: number;
     username: string;
+    /**
+     * Remote peer virtual path as returned by search or browse endpoints.
+     */
     virt_path: string;
 };
 
@@ -327,7 +350,7 @@ export type ErrorModel = {
     /**
      * Optional list of individual error details
      */
-    errors?: Array<ErrorDetail> | null;
+    errors?: Array<ErrorDetail>;
     /**
      * A URI reference that identifies the specific occurrence of the problem.
      */
@@ -359,7 +382,7 @@ export type ListCachedBrowsesOutputBody = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
-    items: Array<CachedBrowseDto> | null;
+    items: Array<CachedBrowseDto>;
 };
 
 export type ListChatMessagesOutputBody = {
@@ -367,7 +390,7 @@ export type ListChatMessagesOutputBody = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
-    items: Array<ChatMessageDto> | null;
+    items: Array<ChatMessageDto>;
 };
 
 export type ListHistoryOutputBody = {
@@ -375,7 +398,7 @@ export type ListHistoryOutputBody = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
-    items: Array<SearchHistoryDto> | null;
+    items: Array<SearchHistoryDto>;
 };
 
 export type ListPeersOutputBody = {
@@ -383,7 +406,7 @@ export type ListPeersOutputBody = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
-    items: Array<PeerDto> | null;
+    items: Array<PeerDto>;
 };
 
 export type ListSearchesOutputBody = {
@@ -391,7 +414,7 @@ export type ListSearchesOutputBody = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
-    items: Array<SearchSessionDto> | null;
+    items: Array<SearchSessionDto>;
 };
 
 export type ListTransfersOutputBody = {
@@ -401,7 +424,7 @@ export type ListTransfersOutputBody = {
     readonly $schema?: string;
     counts: TransferStateCounts;
     download_counts: TransferStateCounts;
-    items: Array<Snapshot> | null;
+    items: Array<Snapshot>;
     total: number;
     total_users: number;
     upload_counts: TransferStateCounts;
@@ -413,7 +436,7 @@ export type ListWishlistsOutputBody = {
      */
     readonly $schema?: string;
     interval_sec: number;
-    items: Array<WishlistDto> | null;
+    items: Array<WishlistDto>;
     next_run_at?: string;
 };
 
@@ -423,9 +446,9 @@ export type PeerDto = {
      */
     readonly $schema?: string;
     description?: string;
-    dirs_count?: number;
-    files_count?: number;
-    has_picture?: boolean;
+    dirs_count: number;
+    files_count: number;
+    has_picture: boolean;
     is_banned: boolean;
     is_buddy: boolean;
     is_ignored: boolean;
@@ -433,7 +456,7 @@ export type PeerDto = {
     online: boolean;
     status: 'online' | 'away' | 'offline' | 'unknown';
     updated_at: string;
-    upload_speed?: number;
+    upload_speed: number;
     username: string;
 };
 
@@ -486,9 +509,9 @@ export type RoomsSnapshot = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
-    available: Array<RoomInfo> | null;
-    joined: Array<string> | null;
-    pm_peers: Array<string> | null;
+    available: Array<RoomInfo>;
+    joined: Array<string>;
+    pm_peers: Array<string>;
 };
 
 export type RuntimeDiagnosticsDto = {
@@ -536,7 +559,7 @@ export type SearchFolderGroupDto = {
     dir: string;
     ext: string;
     file_count: number;
-    files: Array<SearchHitDto> | null;
+    files: Array<SearchHitDto>;
     has_log: boolean;
     has_mixed_formats: boolean;
     is_preferred: boolean;
@@ -558,7 +581,7 @@ export type SearchGroupedResultsPage = {
     total_folders: number;
     total_hits: number;
     total_users: number;
-    users: Array<SearchUserGroupDto> | null;
+    users: Array<SearchUserGroupDto>;
 };
 
 export type SearchHistoryDto = {
@@ -592,7 +615,7 @@ export type SearchResultsPage = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
-    items: Array<SearchHitDto> | null;
+    items: Array<SearchHitDto>;
     limit: number;
     offset: number;
     revision: number;
@@ -608,8 +631,11 @@ export type SearchSessionDto = {
     created_at: string;
     hit_count: number;
     id: string;
+    /**
+     * True once 15s have elapsed since the last hit (or search creation if no hits). Soulseek has no explicit end-of-search packet.
+     */
     idle: boolean;
-    last_hit_at: string;
+    last_hit_at?: string;
     mode: 'global' | 'room' | 'buddy' | 'user' | 'wishlist';
     peer_count: number;
     preferred_matches: number;
@@ -624,7 +650,7 @@ export type SearchSessionDto = {
 export type SearchUpdatedPayload = {
     hit_count: number;
     idle: boolean;
-    mode?: 'global' | 'room' | 'buddy' | 'user' | 'wishlist';
+    mode: 'global' | 'room' | 'buddy' | 'user' | 'wishlist';
     peer_count: number;
     preferred_matches: number;
     query: string;
@@ -641,7 +667,7 @@ export type SearchUserGroupDto = {
     ext: string;
     file_count: number;
     folder_count: number;
-    folders: Array<SearchFolderGroupDto> | null;
+    folders: Array<SearchFolderGroupDto>;
     is_buddy: boolean;
     is_preferred: boolean;
     is_vbr: boolean;
@@ -662,7 +688,7 @@ export type SendPmInputBody = {
 };
 
 export type ShareDir = {
-    buddy_only?: boolean;
+    buddy_only: boolean;
     path: string;
     virtual_name: string;
 };
@@ -676,7 +702,7 @@ export type SharesSummary = {
     file_count: number;
     last_scan_at?: string;
     last_scan_duration_ms?: number;
-    roots: Array<ShareDir> | null;
+    roots: Array<ShareDir>;
     scanning: boolean;
     total_size: number;
 };
@@ -688,16 +714,25 @@ export type Snapshot = {
     readonly $schema?: string;
     bytes_done: number;
     created_at: string;
-    direction: string;
+    direction: 'download' | 'upload';
     error?: string;
     id: string;
+    /**
+     * Canonical absolute local destination path; updated if a filename collision adds a numeric suffix.
+     */
     local_path: string;
     queue_pos: number;
+    /**
+     * Expected file size in bytes (0 if unknown when enqueued).
+     */
     size: number;
     speed_bps: number;
-    state: string;
+    state: 'queued' | 'transferring' | 'paused' | 'completed' | 'errored';
     updated_at: string;
     username: string;
+    /**
+     * Remote peer virtual path (uses the peer's separator, typically backslash).
+     */
     virt_path: string;
 };
 
@@ -706,9 +741,18 @@ export type StartSearchRequest = {
      * A URL to the JSON Schema for this object.
      */
     readonly $schema?: string;
+    /**
+     * Defaults to global. buddy sends a global FileSearch and keeps only responses from peers marked as buddies.
+     */
     mode?: 'global' | 'room' | 'buddy' | 'user';
     query: string;
+    /**
+     * Target chatroom name when mode is room.
+     */
     room?: string;
+    /**
+     * Target peer username when mode is user.
+     */
     username?: string;
 };
 
@@ -744,14 +788,17 @@ export type StatusSnapshot = {
 
 export type TransferPayload = {
     bytes_done: number;
-    direction: string;
+    direction: 'download' | 'upload';
     error?: string;
     id: string;
-    local_path?: string;
-    queue_pos?: number;
+    /**
+     * Canonical absolute local destination path; updated if a filename collision adds a numeric suffix.
+     */
+    local_path: string;
+    queue_pos: number;
     size: number;
     speed_bps: number;
-    state: string;
+    state: 'queued' | 'transferring' | 'paused' | 'completed' | 'errored';
     updated_at: number;
     username: string;
     virt_path: string;
@@ -770,11 +817,11 @@ export type TransfersTickPayload = {
     active_downloads: number;
     active_uploads: number;
     download_bps: number;
-    downloads: Array<TransferPayload> | null;
+    downloads: Array<TransferPayload>;
     errored_downloads: number;
     errored_uploads: number;
     upload_bps: number;
-    uploads: Array<TransferPayload> | null;
+    uploads: Array<TransferPayload>;
 };
 
 export type WishlistDto = {
@@ -785,7 +832,6 @@ export type WishlistDto = {
     auto_search: boolean;
     created_at: string;
     deleted?: boolean;
-    filter_json: string;
     hit_count: number;
     id: string;
     last_hit_at?: string;
@@ -798,27 +844,27 @@ export type WishlistDto = {
 
 export type BrowseChildrenDtoWritable = {
     fetched_at: string;
-    files: Array<RemoteFileDto> | null;
+    files: Array<RemoteFileDto>;
     path: string;
-    subfolders: Array<string> | null;
+    subfolders: Array<string>;
     username: string;
 };
 
 export type BrowseFolderDtoWritable = {
-    files: Array<RemoteFileDto> | null;
+    files: Array<RemoteFileDto>;
     is_private: boolean;
     path: string;
 };
 
 export type BrowseSearchDtoWritable = {
-    matches: Array<BrowseSearchHitDto> | null;
+    matches: Array<BrowseSearchHitDto>;
     query: string;
     username: string;
 };
 
 export type BrowseTreeDtoWritable = {
     fetched_at: string;
-    folders: Array<BrowseFolderDtoWritable> | null;
+    folders: Array<BrowseFolderDtoWritable>;
     username: string;
 };
 
@@ -833,7 +879,7 @@ export type ChatMessageDtoWritable = {
 };
 
 export type ClearTransfersInputBodyWritable = {
-    states?: Array<string> | null;
+    states?: Array<'queued' | 'transferring' | 'paused' | 'completed' | 'errored'>;
     user?: string;
 };
 
@@ -879,17 +925,17 @@ export type ConfigPatchRequestWritable = {
 };
 
 export type ConfigUpdateRequestWritable = {
-    allowed_origins?: Array<string> | null;
-    auto_buddy_note?: string;
+    allowed_origins: Array<string>;
+    auto_buddy_note: string;
     auto_buddy_on_download?: '' | 'off' | 'enqueue' | 'complete';
     auto_connect: boolean;
-    auto_join_rooms?: Array<string> | null;
+    auto_join_rooms: Array<string>;
     buddies_no_limits: boolean;
     clear_password?: boolean;
     data_dir: string;
     download_dir: string;
     download_path_template?: string;
-    http_auth_token?: string;
+    http_auth_token: string;
     http_listen_addr: string;
     incomplete_dir: string;
     listen_port: number;
@@ -910,26 +956,26 @@ export type ConfigUpdateRequestWritable = {
     search_rank_cutoff?: number;
     search_rank_spec?: string;
     server_addr: string;
-    share_filters: Array<string> | null;
-    shares: Array<ShareDir> | null;
+    share_filters: Array<string>;
+    shares: Array<ShareDir>;
     transfer_idle_timeout_sec: number;
     upload_slots: number;
-    user_info_description?: string;
-    user_info_picture?: string;
+    user_info_description: string;
+    user_info_picture: string;
     username: string;
 };
 
 export type ConfigViewWritable = {
-    allowed_origins?: Array<string> | null;
-    auto_buddy_note?: string;
+    allowed_origins: Array<string>;
+    auto_buddy_note: string;
     auto_buddy_on_download: 'off' | 'enqueue' | 'complete';
     auto_connect: boolean;
-    auto_join_rooms?: Array<string> | null;
+    auto_join_rooms: Array<string>;
     buddies_no_limits: boolean;
     data_dir: string;
     download_dir: string;
     download_path_template: string;
-    http_auth_token?: string;
+    http_auth_token: string;
     http_listen_addr: string;
     incomplete_dir: string;
     listen_port: number;
@@ -951,18 +997,20 @@ export type ConfigViewWritable = {
     search_rank_cutoff: number;
     search_rank_spec: string;
     server_addr: string;
-    share_filters: Array<string> | null;
-    shares: Array<ShareDir> | null;
+    share_filters: Array<string>;
+    shares: Array<ShareDir>;
     transfer_idle_timeout_sec: number;
     upload_slots: number;
-    user_info_description?: string;
-    user_info_picture?: string;
+    user_info_description: string;
+    user_info_picture: string;
     username: string;
 };
 
 export type CreateWishlistRequestWritable = {
     auto_search?: boolean;
-    filter_json?: string;
+    /**
+     * Optional active manual search ID to promote in place into this wishlist.
+     */
     from_search_id?: string;
     id?: string;
     query: string;
@@ -974,22 +1022,43 @@ export type DeleteWishlistOutputBodyWritable = {
 };
 
 export type DownloadFolderOutputBodyWritable = {
-    items: Array<SnapshotWritable> | null;
+    items: Array<SnapshotWritable>;
 };
 
 export type DownloadFolderRequestWritable = {
+    /**
+     * Optional relative subdirectory inside download_dir (e.g. staging/job-1); parent traversal and absolute paths are rejected.
+     */
     dest_subdir?: string;
-    exts?: Array<string> | null;
-    files?: Array<string> | null;
+    /**
+     * Optional extension allowlist (case-insensitive, leading dot optional), e.g. ["flac", "cue"].
+     */
+    exts?: Array<string>;
+    /**
+     * Optional exact filename allowlist inside the matched folder(s) for batch-downloading selected tracks.
+     */
+    files?: Array<string>;
     folder_path: string;
+    /**
+     * Include nested subfolders when present in the cached browse tree.
+     */
     recursive?: boolean;
 };
 
 export type EnqueueDownloadInputBodyWritable = {
+    /**
+     * Optional relative subdirectory inside download_dir (e.g. staging/job-1); parent traversal and absolute paths are rejected.
+     */
     dest_subdir?: string;
     paused?: boolean;
+    /**
+     * Expected file size in bytes. Pass size from search/browse hits to enable exact-size completion verification and already-downloaded skipping.
+     */
     size?: number;
     username: string;
+    /**
+     * Remote peer virtual path as returned by search or browse endpoints.
+     */
     virt_path: string;
 };
 
@@ -1001,7 +1070,7 @@ export type ErrorModelWritable = {
     /**
      * Optional list of individual error details
      */
-    errors?: Array<ErrorDetail> | null;
+    errors?: Array<ErrorDetail>;
     /**
      * A URI reference that identifies the specific occurrence of the problem.
      */
@@ -1025,29 +1094,29 @@ export type HealthOutputBodyWritable = {
 };
 
 export type ListCachedBrowsesOutputBodyWritable = {
-    items: Array<CachedBrowseDto> | null;
+    items: Array<CachedBrowseDto>;
 };
 
 export type ListChatMessagesOutputBodyWritable = {
-    items: Array<ChatMessageDtoWritable> | null;
+    items: Array<ChatMessageDtoWritable>;
 };
 
 export type ListHistoryOutputBodyWritable = {
-    items: Array<SearchHistoryDto> | null;
+    items: Array<SearchHistoryDto>;
 };
 
 export type ListPeersOutputBodyWritable = {
-    items: Array<PeerDtoWritable> | null;
+    items: Array<PeerDtoWritable>;
 };
 
 export type ListSearchesOutputBodyWritable = {
-    items: Array<SearchSessionDtoWritable> | null;
+    items: Array<SearchSessionDtoWritable>;
 };
 
 export type ListTransfersOutputBodyWritable = {
     counts: TransferStateCounts;
     download_counts: TransferStateCounts;
-    items: Array<SnapshotWritable> | null;
+    items: Array<SnapshotWritable>;
     total: number;
     total_users: number;
     upload_counts: TransferStateCounts;
@@ -1055,15 +1124,15 @@ export type ListTransfersOutputBodyWritable = {
 
 export type ListWishlistsOutputBodyWritable = {
     interval_sec: number;
-    items: Array<WishlistDtoWritable> | null;
+    items: Array<WishlistDtoWritable>;
     next_run_at?: string;
 };
 
 export type PeerDtoWritable = {
     description?: string;
-    dirs_count?: number;
-    files_count?: number;
-    has_picture?: boolean;
+    dirs_count: number;
+    files_count: number;
+    has_picture: boolean;
     is_banned: boolean;
     is_buddy: boolean;
     is_ignored: boolean;
@@ -1071,7 +1140,7 @@ export type PeerDtoWritable = {
     online: boolean;
     status: 'online' | 'away' | 'offline' | 'unknown';
     updated_at: string;
-    upload_speed?: number;
+    upload_speed: number;
     username: string;
 };
 
@@ -1087,9 +1156,9 @@ export type RescanSharesInputBodyWritable = {
 };
 
 export type RoomsSnapshotWritable = {
-    available: Array<RoomInfo> | null;
-    joined: Array<string> | null;
-    pm_peers: Array<string> | null;
+    available: Array<RoomInfo>;
+    joined: Array<string>;
+    pm_peers: Array<string>;
 };
 
 export type RuntimeDiagnosticsDtoWritable = {
@@ -1131,11 +1200,11 @@ export type SearchGroupedResultsPageWritable = {
     total_folders: number;
     total_hits: number;
     total_users: number;
-    users: Array<SearchUserGroupDto> | null;
+    users: Array<SearchUserGroupDto>;
 };
 
 export type SearchResultsPageWritable = {
-    items: Array<SearchHitDto> | null;
+    items: Array<SearchHitDto>;
     limit: number;
     offset: number;
     revision: number;
@@ -1147,8 +1216,11 @@ export type SearchSessionDtoWritable = {
     created_at: string;
     hit_count: number;
     id: string;
+    /**
+     * True once 15s have elapsed since the last hit (or search creation if no hits). Soulseek has no explicit end-of-search packet.
+     */
     idle: boolean;
-    last_hit_at: string;
+    last_hit_at?: string;
     mode: 'global' | 'room' | 'buddy' | 'user' | 'wishlist';
     peer_count: number;
     preferred_matches: number;
@@ -1169,7 +1241,7 @@ export type SharesSummaryWritable = {
     file_count: number;
     last_scan_at?: string;
     last_scan_duration_ms?: number;
-    roots: Array<ShareDir> | null;
+    roots: Array<ShareDir>;
     scanning: boolean;
     total_size: number;
 };
@@ -1177,23 +1249,41 @@ export type SharesSummaryWritable = {
 export type SnapshotWritable = {
     bytes_done: number;
     created_at: string;
-    direction: string;
+    direction: 'download' | 'upload';
     error?: string;
     id: string;
+    /**
+     * Canonical absolute local destination path; updated if a filename collision adds a numeric suffix.
+     */
     local_path: string;
     queue_pos: number;
+    /**
+     * Expected file size in bytes (0 if unknown when enqueued).
+     */
     size: number;
     speed_bps: number;
-    state: string;
+    state: 'queued' | 'transferring' | 'paused' | 'completed' | 'errored';
     updated_at: string;
     username: string;
+    /**
+     * Remote peer virtual path (uses the peer's separator, typically backslash).
+     */
     virt_path: string;
 };
 
 export type StartSearchRequestWritable = {
+    /**
+     * Defaults to global. buddy sends a global FileSearch and keeps only responses from peers marked as buddies.
+     */
     mode?: 'global' | 'room' | 'buddy' | 'user';
     query: string;
+    /**
+     * Target chatroom name when mode is room.
+     */
     room?: string;
+    /**
+     * Target peer username when mode is user.
+     */
     username?: string;
 };
 
@@ -1223,7 +1313,6 @@ export type WishlistDtoWritable = {
     auto_search: boolean;
     created_at: string;
     deleted?: boolean;
-    filter_json: string;
     hit_count: number;
     id: string;
     last_hit_at?: string;
@@ -1300,9 +1389,29 @@ export type BrowseUserData = {
 
 export type BrowseUserErrors = {
     /**
-     * Error
+     * Not Found
      */
-    default: ErrorModel;
+    404: ErrorModel;
+    /**
+     * Request Entity Too Large
+     */
+    413: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
+    /**
+     * Gateway Timeout
+     */
+    504: ErrorModel;
 };
 
 export type BrowseUserError = BrowseUserErrors[keyof BrowseUserErrors];
@@ -1357,9 +1466,29 @@ export type DownloadBrowseFolderData = {
 
 export type DownloadBrowseFolderErrors = {
     /**
-     * Error
+     * Bad Request
      */
-    default: ErrorModel;
+    400: ErrorModel;
+    /**
+     * Not Found
+     */
+    404: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
+    /**
+     * Gateway Timeout
+     */
+    504: ErrorModel;
 };
 
 export type DownloadBrowseFolderError = DownloadBrowseFolderErrors[keyof DownloadBrowseFolderErrors];
@@ -1386,9 +1515,25 @@ export type BrowseUserFolderData = {
 
 export type BrowseUserFolderErrors = {
     /**
-     * Error
+     * Not Found
      */
-    default: ErrorModel;
+    404: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
+    /**
+     * Gateway Timeout
+     */
+    504: ErrorModel;
 };
 
 export type BrowseUserFolderError = BrowseUserFolderErrors[keyof BrowseUserFolderErrors];
@@ -1524,9 +1669,21 @@ export type PatchConfigData = {
 
 export type PatchConfigErrors = {
     /**
-     * Error
+     * Bad Request
      */
-    default: ErrorModel;
+    400: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type PatchConfigError = PatchConfigErrors[keyof PatchConfigErrors];
@@ -1549,9 +1706,21 @@ export type UpdateConfigData = {
 
 export type UpdateConfigErrors = {
     /**
-     * Error
+     * Bad Request
      */
-    default: ErrorModel;
+    400: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type UpdateConfigError = UpdateConfigErrors[keyof UpdateConfigErrors];
@@ -1599,9 +1768,17 @@ export type GetProfilePictureData = {
 
 export type GetProfilePictureErrors = {
     /**
-     * Error
+     * Not Found
      */
-    default: ErrorModel;
+    404: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type GetProfilePictureError = GetProfilePictureErrors[keyof GetProfilePictureErrors];
@@ -1622,9 +1799,21 @@ export type UploadProfilePictureData = {
 
 export type UploadProfilePictureErrors = {
     /**
-     * Error
+     * Bad Request
      */
-    default: ErrorModel;
+    400: ErrorModel;
+    /**
+     * Request Entity Too Large
+     */
+    413: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type UploadProfilePictureError = UploadProfilePictureErrors[keyof UploadProfilePictureErrors];
@@ -1647,9 +1836,13 @@ export type ConnectData = {
 
 export type ConnectErrors = {
     /**
-     * Error
+     * Internal Server Error
      */
-    default: ErrorModel;
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type ConnectError = ConnectErrors[keyof ConnectErrors];
@@ -1672,9 +1865,13 @@ export type DisconnectData = {
 
 export type DisconnectErrors = {
     /**
-     * Error
+     * Internal Server Error
      */
-    default: ErrorModel;
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type DisconnectError = DisconnectErrors[keyof DisconnectErrors];
@@ -2342,9 +2539,21 @@ export type StartSearchData = {
 
 export type StartSearchErrors = {
     /**
-     * Error
+     * Bad Request
      */
-    default: ErrorModel;
+    400: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type StartSearchError = StartSearchErrors[keyof StartSearchErrors];
@@ -2369,9 +2578,21 @@ export type StopSearchData = {
 
 export type StopSearchErrors = {
     /**
-     * Error
+     * Not Found
      */
-    default: ErrorModel;
+    404: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type StopSearchError = StopSearchErrors[keyof StopSearchErrors];
@@ -2396,9 +2617,21 @@ export type GetSearchData = {
 
 export type GetSearchErrors = {
     /**
-     * Error
+     * Not Found
      */
-    default: ErrorModel;
+    404: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type GetSearchError = GetSearchErrors[keyof GetSearchErrors];
@@ -2421,11 +2654,29 @@ export type ListSearchGroupedResultsData = {
         offset?: number;
         limit?: number;
         dir?: '' | 'asc' | 'desc';
+        /**
+         * Sort field. username is an alias for user; quality sorts by audio quality (lossless/bit depth/bitrate).
+         */
         sort?: '' | 'rank' | 'size' | 'bitrate' | 'quality' | 'duration' | 'filename' | 'dir' | 'ext' | 'username' | 'user' | 'country' | 'speed' | 'queue';
+        /**
+         * Comma-separated allowed file extensions (e.g. flac,mp3).
+         */
         ext?: string;
+        /**
+         * Comma-separated extensions that a folder must contain.
+         */
         require_ext?: string;
+        /**
+         * Optional override for the ranking spec (defaults to config search_rank_spec).
+         */
         rank?: string;
+        /**
+         * Optional override for preferred-match cutoff rules.
+         */
         rank_cutoff?: number;
+        /**
+         * Case-insensitive substring filter applied within results.
+         */
         q?: string;
         min_bitrate?: number;
         min_size?: number;
@@ -2438,9 +2689,21 @@ export type ListSearchGroupedResultsData = {
 
 export type ListSearchGroupedResultsErrors = {
     /**
-     * Error
+     * Not Found
      */
-    default: ErrorModel;
+    404: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type ListSearchGroupedResultsError = ListSearchGroupedResultsErrors[keyof ListSearchGroupedResultsErrors];
@@ -2463,11 +2726,29 @@ export type ListSearchResultsData = {
         offset?: number;
         limit?: number;
         dir?: '' | 'asc' | 'desc';
+        /**
+         * Sort field. username is an alias for user; quality sorts by audio quality (lossless/bit depth/bitrate).
+         */
         sort?: '' | 'rank' | 'size' | 'bitrate' | 'quality' | 'duration' | 'filename' | 'dir' | 'ext' | 'username' | 'user' | 'country' | 'speed' | 'queue';
+        /**
+         * Comma-separated allowed file extensions (e.g. flac,mp3).
+         */
         ext?: string;
+        /**
+         * Comma-separated extensions that a folder must contain.
+         */
         require_ext?: string;
+        /**
+         * Optional override for the ranking spec (defaults to config search_rank_spec).
+         */
         rank?: string;
+        /**
+         * Optional override for preferred-match cutoff rules.
+         */
         rank_cutoff?: number;
+        /**
+         * Case-insensitive substring filter applied within results.
+         */
         q?: string;
         min_bitrate?: number;
         min_size?: number;
@@ -2480,9 +2761,21 @@ export type ListSearchResultsData = {
 
 export type ListSearchResultsErrors = {
     /**
-     * Error
+     * Not Found
      */
-    default: ErrorModel;
+    404: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type ListSearchResultsError = ListSearchResultsErrors[keyof ListSearchResultsErrors];
@@ -2530,9 +2823,21 @@ export type RescanSharesData = {
 
 export type RescanSharesErrors = {
     /**
-     * Error
+     * Conflict
      */
-    default: ErrorModel;
+    409: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type RescanSharesError = RescanSharesErrors[keyof RescanSharesErrors];
@@ -2580,9 +2885,21 @@ export type EnqueueDownloadData = {
 
 export type EnqueueDownloadErrors = {
     /**
-     * Error
+     * Bad Request
      */
-    default: ErrorModel;
+    400: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type EnqueueDownloadError = EnqueueDownloadErrors[keyof EnqueueDownloadErrors];
@@ -2642,9 +2959,21 @@ export type ClearTransfersData = {
 
 export type ClearTransfersErrors = {
     /**
-     * Error
+     * Bad Request
      */
-    default: ErrorModel;
+    400: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type ClearTransfersError = ClearTransfersErrors[keyof ClearTransfersErrors];
@@ -2672,9 +3001,21 @@ export type RemoveTransferData = {
 
 export type RemoveTransferErrors = {
     /**
-     * Error
+     * Not Found
      */
-    default: ErrorModel;
+    404: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type RemoveTransferError = RemoveTransferErrors[keyof RemoveTransferErrors];
@@ -2688,6 +3029,46 @@ export type RemoveTransferResponses = {
 
 export type RemoveTransferResponse = RemoveTransferResponses[keyof RemoveTransferResponses];
 
+export type GetTransferData = {
+    body?: never;
+    path: {
+        direction: 'download' | 'upload';
+        id: string;
+    };
+    query?: never;
+    url: '/api/v1/transfers/{direction}/{id}';
+};
+
+export type GetTransferErrors = {
+    /**
+     * Not Found
+     */
+    404: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
+};
+
+export type GetTransferError = GetTransferErrors[keyof GetTransferErrors];
+
+export type GetTransferResponses = {
+    /**
+     * OK
+     */
+    200: Snapshot;
+};
+
+export type GetTransferResponse = GetTransferResponses[keyof GetTransferResponses];
+
 export type PauseTransferData = {
     body?: never;
     path: {
@@ -2700,9 +3081,25 @@ export type PauseTransferData = {
 
 export type PauseTransferErrors = {
     /**
-     * Error
+     * Not Found
      */
-    default: ErrorModel;
+    404: ErrorModel;
+    /**
+     * Conflict
+     */
+    409: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type PauseTransferError = PauseTransferErrors[keyof PauseTransferErrors];
@@ -2728,9 +3125,25 @@ export type ResumeTransferData = {
 
 export type ResumeTransferErrors = {
     /**
-     * Error
+     * Not Found
      */
-    default: ErrorModel;
+    404: ErrorModel;
+    /**
+     * Conflict
+     */
+    409: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type ResumeTransferError = ResumeTransferErrors[keyof ResumeTransferErrors];
@@ -2756,9 +3169,25 @@ export type RetryTransferData = {
 
 export type RetryTransferErrors = {
     /**
-     * Error
+     * Not Found
      */
-    default: ErrorModel;
+    404: ErrorModel;
+    /**
+     * Conflict
+     */
+    409: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type RetryTransferError = RetryTransferErrors[keyof RetryTransferErrors];
@@ -2806,9 +3235,25 @@ export type UpsertWishlistData = {
 
 export type UpsertWishlistErrors = {
     /**
-     * Error
+     * Bad Request
      */
-    default: ErrorModel;
+    400: ErrorModel;
+    /**
+     * Conflict
+     */
+    409: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type UpsertWishlistError = UpsertWishlistErrors[keyof UpsertWishlistErrors];
@@ -2835,9 +3280,21 @@ export type DeleteWishlistData = {
 
 export type DeleteWishlistErrors = {
     /**
-     * Error
+     * Not Found
      */
-    default: ErrorModel;
+    404: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type DeleteWishlistError = DeleteWishlistErrors[keyof DeleteWishlistErrors];
@@ -2862,9 +3319,21 @@ export type OpenWishlistSearchData = {
 
 export type OpenWishlistSearchErrors = {
     /**
-     * Error
+     * Not Found
      */
-    default: ErrorModel;
+    404: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
 };
 
 export type OpenWishlistSearchError = OpenWishlistSearchErrors[keyof OpenWishlistSearchErrors];

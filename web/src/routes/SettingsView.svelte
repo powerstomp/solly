@@ -124,11 +124,11 @@
 
   function hydrate(cfg: ConfigView): void {
     draft = structuredClone(cfg);
-    rankDraft = parseRankSpec(cfg.search_rank_spec ?? '', cfg.search_rank_cutoff ?? 1);
+    rankDraft = parseRankSpec(cfg.search_rank_spec, cfg.search_rank_cutoff);
     passwordDraft = '';
     clearPassword = false;
-    autoJoinText = (cfg.auto_join_rooms ?? []).join(', ');
-    originsText = (cfg.allowed_origins ?? []).join(', ');
+    autoJoinText = cfg.auto_join_rooms.join(', ');
+    originsText = cfg.allowed_origins.join(', ');
     void loadOwnPicture();
   }
 

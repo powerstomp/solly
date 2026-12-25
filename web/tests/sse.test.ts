@@ -14,6 +14,7 @@ describe('SSE helpers', () => {
       JSON.stringify({
         search_id: 's1',
         token: 7,
+        mode: 'global',
         query: 'aphex',
         hit_count: 12,
         peer_count: 3,
@@ -25,6 +26,7 @@ describe('SSE helpers', () => {
     expect(parsed).toEqual({
       search_id: 's1',
       token: 7,
+      mode: 'global',
       query: 'aphex',
       hit_count: 12,
       peer_count: 3,

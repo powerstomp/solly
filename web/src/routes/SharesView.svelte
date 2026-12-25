@@ -58,15 +58,15 @@
 
   function draftFromConfig(cfg: ConfigView): ShareDraft {
     return {
-      shares: (cfg.shares ?? []).map((s) => ({
+      shares: cfg.shares.map((s) => ({
         virtual_name: s.virtual_name,
         path: s.path,
-        buddy_only: Boolean(s.buddy_only),
+        buddy_only: s.buddy_only,
       })),
-      share_filters: [...(cfg.share_filters ?? [])],
-      search_enabled: Boolean(cfg.search_enabled),
-      reveal_buddy_shares: Boolean(cfg.reveal_buddy_shares),
-      rescan_on_startup: Boolean(cfg.rescan_on_startup),
+      share_filters: [...cfg.share_filters],
+      search_enabled: cfg.search_enabled,
+      reveal_buddy_shares: cfg.reveal_buddy_shares,
+      rescan_on_startup: cfg.rescan_on_startup,
     };
   }
 

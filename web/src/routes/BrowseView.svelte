@@ -187,7 +187,7 @@
         }),
       );
       if (activeUser !== user) return;
-      childrenByParent.set(path, res.subfolders ?? []);
+      childrenByParent.set(path, res.subfolders);
     } catch {
       // Non-fatal for background ancestor expansion; primary view handles errors.
     } finally {
@@ -245,7 +245,7 @@
         }),
       );
       if (activeUser !== params.user) return res;
-      childrenByParent.set(params.path, res.subfolders ?? []);
+      childrenByParent.set(params.path, res.subfolders);
       if (params.path) {
         void syncTreeForPath(params.user, params.path);
       }
@@ -393,7 +393,7 @@
         }),
       );
       await transfersStore.refreshDirection('download');
-      const count = (res.items ?? []).length;
+      const count = res.items.length;
       toasts.success(`Queued ${count} file${count === 1 ? '' : 's'} from folder`);
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Folder download failed');

@@ -87,7 +87,6 @@
         id: w.id,
         query: q,
         auto_search: editingAuto,
-        filter_json: w.filter_json,
       });
       if (saved) {
         editingWishlistId = '';
@@ -102,7 +101,6 @@
         id: w.id,
         query: w.query,
         auto_search: !w.auto_search,
-        filter_json: w.filter_json,
       });
     });
   }

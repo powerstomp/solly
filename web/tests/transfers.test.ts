@@ -29,9 +29,11 @@ describe('transfer store helpers', () => {
       state: 'transferring',
       username: 'alice',
       virt_path: 'music\\track.flac',
+      local_path: '',
       size: 1000,
       bytes_done: 500,
       speed_bps: 125000,
+      queue_pos: 0,
       updated_at: 1796428800,
     };
 

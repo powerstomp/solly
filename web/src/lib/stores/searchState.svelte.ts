@@ -56,7 +56,7 @@ export class SearchStateStore {
     () => null,
     async (_v, _prev, { signal }) => {
       const res = await unwrap(listSearches({ signal }));
-      return res.items ?? ([] as SearchSessionDto[]);
+      return res.items;
     },
     { initialValue: [] as SearchSessionDto[] },
   );
@@ -66,8 +66,8 @@ export class SearchStateStore {
     async (_v, _prev, { signal }): Promise<WishlistBundle> => {
       const res = await unwrap(listWishlists({ signal }));
       return {
-        items: res.items ?? [],
-        intervalSec: res.interval_sec ?? 0,
+        items: res.items,
+        intervalSec: res.interval_sec,
         nextRunAt: res.next_run_at,
       };
     },
@@ -84,7 +84,7 @@ export class SearchStateStore {
     () => null,
     async (_v, _prev, { signal }) => {
       const res = await unwrap(listSearchHistory({ query: { limit: 100 }, signal }));
-      return res.items ?? ([] as SearchHistoryDto[]);
+      return res.items;
     },
     { initialValue: [] as SearchHistoryDto[] },
   );
@@ -140,10 +140,10 @@ export class SearchStateStore {
           ...prev,
           hit_count: ev.hit_count,
           peer_count: ev.peer_count,
-          preferred_matches: ev.preferred_matches ?? prev.preferred_matches,
+          preferred_matches: ev.preferred_matches,
           revision: ev.revision,
           idle: ev.idle,
-          ...(ev.mode ? { mode: ev.mode } : {}),
+          mode: ev.mode,
           ...(ev.wishlist_id !== undefined ? { wishlist_id: ev.wishlist_id || undefined } : {}),
         };
         this.sessionsRes.mutate(next);
@@ -217,7 +217,7 @@ export class SearchStateStore {
   hasUnseenPreferred(
     sess: Pick<SearchSessionDto, 'id' | 'hit_count' | 'preferred_matches'>,
   ): boolean {
-    return this.unseenHitsFor(sess) > 0 && (sess.preferred_matches ?? 0) > 0;
+    return this.unseenHitsFor(sess) > 0 && sess.preferred_matches > 0;
   }
 
   markSessionSeen(id: string, hitCount: number): void {
@@ -259,7 +259,6 @@ export class SearchStateStore {
             id: wId,
             query: trimmed,
             auto_search: existing?.auto_search ?? true,
-            filter_json: existing?.filter_json,
           },
         }),
       );

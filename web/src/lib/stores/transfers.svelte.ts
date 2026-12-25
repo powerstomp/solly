@@ -83,7 +83,7 @@ class TransfersStore {
   }
 
   private applyPageResult(dir: 'download' | 'upload', res: ListTransfersOutputBody): void {
-    const items = res.items ?? [];
+    const items = res.items;
     if (dir === 'download') {
       this.downloads = items;
       this.downloadTotal = res.total;
@@ -93,8 +93,8 @@ class TransfersStore {
       this.uploadTotal = res.total;
       this.uploadTotalUsers = res.total_users;
     }
-    this.downloadCounts = res.download_counts ?? emptyStateCounts();
-    this.uploadCounts = res.upload_counts ?? emptyStateCounts();
+    this.downloadCounts = res.download_counts;
+    this.uploadCounts = res.upload_counts;
   }
 
   private scheduleRefresh(): void {
@@ -248,8 +248,8 @@ class TransfersStore {
   }
 
   async clear(
-    direction: 'download' | 'upload',
-    states?: string[],
+    direction: Snapshot['direction'],
+    states?: Snapshot['state'][],
     userQuery?: string,
   ): Promise<void> {
     const clearKey = `${direction}:${(states ?? []).join(',')}`;

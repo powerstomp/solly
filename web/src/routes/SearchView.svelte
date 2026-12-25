@@ -415,7 +415,7 @@
       open: true,
       username,
       folderPath: folder.dir,
-      fallbackFiles: folder.files ?? [],
+      fallbackFiles: folder.files,
       childFolders: opts?.childFolders ?? [],
       initialDestSubdir: opts?.initialDestSubdir ?? '',
     };
@@ -459,7 +459,7 @@
     collapsedUsers.clear();
     folderOverrides.clear();
     for (const u of userGroups) {
-      for (const fg of u.folders ?? []) {
+      for (const fg of u.folders) {
         folderOverrides.set(folderGroupKey(u.username, fg.dir), true);
       }
     }

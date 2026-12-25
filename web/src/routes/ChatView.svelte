@@ -84,8 +84,8 @@
     () => null,
     async (_v, _prev, { signal }) => {
       const res = await unwrap(listRooms({ signal }));
-      const joined = res.joined ?? [];
-      const savedPms = res.pm_peers ?? [];
+      const joined = res.joined;
+      const savedPms = res.pm_peers;
       for (const peer of savedPms) {
         if (peer && !pmPeers.includes(peer)) {
           pmPeers = [...pmPeers, peer];
@@ -107,7 +107,7 @@
       }
       return {
         joined,
-        available: res.available ?? ([] as RoomInfo[]),
+        available: res.available,
       };
     },
     { once: true, initialValue: { joined: [] as string[], available: [] as RoomInfo[] } },
@@ -129,7 +129,7 @@
               listRoomMessages({ path: { room: ch.name }, query: { limit: 50 }, signal }),
             )
           : await unwrap(listPms({ path: { username: ch.name }, query: { limit: 50 }, signal }));
-      const raw = res.items ?? [];
+      const raw = res.items;
       if (scrollOnNextMessages) {
         scrollOnNextMessages = false;
         void scrollToBottom();
@@ -217,7 +217,7 @@
               }),
             );
       if (active?.kind !== target.kind || active?.name !== target.name) return;
-      const older = res.items ?? [];
+      const older = res.items;
       messagesRes.mutate({
         items: prependOlderPage(messages, older),
         hasMore: older.length >= 50,
@@ -353,7 +353,7 @@
     if (!q) return;
     try {
       const res = await unwrap(searchChat({ query: { q, limit: 50 } }));
-      searchResults = res.items ?? [];
+      searchResults = res.items;
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Chat search failed');
     }
