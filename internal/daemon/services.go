@@ -379,11 +379,20 @@ func parseSearchMode(s string) search.Mode {
 }
 
 func toSearchSessionDTO(sum search.SessionSummary, prefMatches int) api.SearchSessionDTO {
-	dto := api.SearchSessionDTO{
+	var room, username string
+	switch sum.Mode {
+	case search.ModeRoom:
+		room = sum.Target
+	case search.ModeUser:
+		username = sum.Target
+	}
+	return api.SearchSessionDTO{
 		ID:               sum.ID,
 		Token:            sum.Token,
 		Query:            sum.Query,
 		Mode:             searchModeName(sum.Mode),
+		Room:             room,
+		Username:         username,
 		WishlistID:       sum.WishlistID,
 		Idle:             sum.Idle,
 		Revision:         sum.Revision,
@@ -393,12 +402,6 @@ func toSearchSessionDTO(sum search.SessionSummary, prefMatches int) api.SearchSe
 		CreatedAt:        sum.CreatedAt,
 		LastHitAt:        sum.LastHitAt,
 	}
-	if sum.Mode == search.ModeRoom {
-		dto.Room = sum.Target
-	} else if sum.Mode == search.ModeUser {
-		dto.Username = sum.Target
-	}
-	return dto
 }
 
 func (s searchService) sessionDTO(sess *search.Session, cfg config.Config) api.SearchSessionDTO {
@@ -435,9 +438,10 @@ func (s searchService) StartSearch(ctx context.Context, req api.StartSearchReque
 	if err != nil {
 		return api.SearchSessionDTO{}, fmt.Errorf("%w: %w", api.ErrInvalidInput, err)
 	}
-	if mode == search.ModeRoom {
+	switch mode {
+	case search.ModeRoom:
 		sess.SetTarget(req.Room)
-	} else if mode == search.ModeUser {
+	case search.ModeUser:
 		sess.SetTarget(req.Username)
 	}
 	_ = s.d.db.RecordSearchHistory(ctx, sess.Query, time.Now().UTC())

@@ -9,10 +9,6 @@ import (
 	"github.com/powerstomp/solly/internal/transfers"
 )
 
-type transferDirectionInput struct {
-	Direction string `path:"direction" enum:"download,upload"`
-}
-
 type listTransfersInput struct {
 	Direction string `path:"direction" enum:"download,upload"`
 	State     string `query:"state" enum:",queued,transferring,paused,completed,errored"`
