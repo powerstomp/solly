@@ -291,10 +291,7 @@
   async function handleLeaveRoom(room: string): Promise<void> {
     try {
       await unwrap(leaveRoom({ path: { room } }));
-      roomsRes.mutate({
-        joined: joinedRooms.filter((r) => r !== room),
-        available: availableRooms,
-      });
+      await roomsRes.refetch();
       if (active?.kind === 'room' && active.name === room) {
         active = null;
         mobileShowThread = false;

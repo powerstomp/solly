@@ -8,9 +8,21 @@ ignorePatterns = ["openapi.json", "src/lib/api/generated/"]
 ignorePatterns = ["src/lib/api/generated/"]
 
 [lint.rules]
+no-console = "error"
+"typescript/no-explicit-any" = "error"
 no-restricted-imports = [
   "error",
   { name = "@lucide/svelte", message = "Import icons directly from '@lucide/svelte/icons/<name>' to avoid compiling all 2,199 icons." },
+  { name = "$lib/api/generated", message = "Import directly from '$lib/api/generated/sdk.gen' or '$lib/api/generated/types.gen'." },
+]
+no-restricted-globals = [
+  "error",
+  { name = "fetch", message = "Use the generated API client ($lib/api/generated/sdk.gen) with unwrap() instead of raw fetch()." },
+  { name = "alert", message = "Use toasts or ModalDialog instead of browser alert()." },
+  { name = "confirm", message = "Use ModalDialog instead of browser confirm()." },
+  { name = "prompt", message = "Use ModalDialog instead of browser prompt()." },
+  { name = "localStorage", message = "Use runed's PersistedState instead of raw localStorage." },
+  { name = "sessionStorage", message = "Use runed's PersistedState or an in-memory store instead of sessionStorage." },
 ]
 
 [test]

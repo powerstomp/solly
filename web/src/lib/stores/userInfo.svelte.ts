@@ -1,7 +1,6 @@
 import { unwrap } from '../api/client';
-import { getPeer, requestPeerInfo, updatePeer } from '../api/generated/sdk.gen';
+import { getPeer, getPeerPicture, requestPeerInfo, updatePeer } from '../api/generated/sdk.gen';
 import type { PeerDto } from '../api/generated/types.gen';
-import { auth } from './auth.svelte';
 import { router } from './router.svelte';
 import { toasts } from './toast.svelte';
 
@@ -28,18 +27,13 @@ class UserInfoModalStore {
   private async loadPicture(targetUser: string, seq: number): Promise<void> {
     this.clearPicture();
     try {
-      const headers: Record<string, string> = {};
-      if (auth.token.trim()) {
-        headers['Authorization'] = `Bearer ${auth.token.trim()}`;
-      }
-      const res = await fetch(`/api/v1/peers/${encodeURIComponent(targetUser)}/picture`, {
-        headers,
-      });
-      if (!res.ok || seq !== this.openSeq) {
-        return;
-      }
-      const blob = await res.blob();
-      if (seq !== this.openSeq) {
+      const blob = await unwrap(
+        getPeerPicture({
+          path: { username: targetUser },
+          parseAs: 'blob',
+        }),
+      );
+      if (seq !== this.openSeq || !(blob instanceof Blob)) {
         return;
       }
       this.pictureUrl = URL.createObjectURL(blob);

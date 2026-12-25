@@ -13,9 +13,14 @@
   import PageFrame from '$lib/components/PageFrame.svelte';
   import RankingEditor from '$lib/components/RankingEditor.svelte';
   import { unwrap } from '$lib/api/client';
-  import { getConfig, patchConfig } from '$lib/api/generated/sdk.gen';
+  import {
+    deleteProfilePicture,
+    getConfig,
+    getProfilePicture,
+    patchConfig,
+    uploadProfilePicture,
+  } from '$lib/api/generated/sdk.gen';
   import type { ConfigPatchRequest, ConfigView } from '$lib/api/generated/types.gen';
-  import { auth } from '$lib/stores/auth.svelte';
   import { uiPrefs } from '$lib/stores/preferences.svelte';
   import {
     createDefaultRankConfig,
@@ -59,12 +64,10 @@
     clearPicUrl();
     if (!draft?.user_info_picture) return;
     try {
-      const headers: Record<string, string> = {};
-      if (auth.token.trim()) headers['Authorization'] = `Bearer ${auth.token.trim()}`;
-      const res = await fetch('/api/v1/config/picture', { headers });
-      if (!res.ok) return;
-      const blob = await res.blob();
-      picUrl = URL.createObjectURL(blob);
+      const blob = await unwrap(getProfilePicture({ parseAs: 'blob' }));
+      if (blob instanceof Blob) {
+        picUrl = URL.createObjectURL(blob);
+      }
     } catch {
       // Optional preview; missing picture is fine.
     }
@@ -77,26 +80,14 @@
     if (!file || picBusy) return;
     picBusy = true;
     try {
-      const headers: Record<string, string> = {
-        'Content-Type': file.type || 'application/octet-stream',
-      };
-      if (auth.token.trim()) headers['Authorization'] = `Bearer ${auth.token.trim()}`;
-      const res = await fetch('/api/v1/config/picture', {
-        method: 'POST',
-        headers,
-        body: file,
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as {
-          detail?: string;
-          title?: string;
-        } | null;
-        throw new Error(body?.detail || body?.title || `Upload failed (${res.status})`);
-      }
-      const updated = (await res.json()) as ConfigView;
-      configRes.mutate(updated);
+      const updated = await unwrap(
+        uploadProfilePicture({
+          body: file,
+          headers: { 'Content-Type': file.type || 'application/octet-stream' },
+        }),
+      );
       if (draft) draft.user_info_picture = updated.user_info_picture;
-      await loadOwnPicture();
+      await Promise.all([configRes.refetch(), loadOwnPicture()]);
       toasts.success('Profile picture updated (resized & metadata stripped)');
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to upload profile picture');
@@ -109,23 +100,10 @@
     if (picBusy) return;
     picBusy = true;
     try {
-      const headers: Record<string, string> = {};
-      if (auth.token.trim()) headers['Authorization'] = `Bearer ${auth.token.trim()}`;
-      const res = await fetch('/api/v1/config/picture', {
-        method: 'DELETE',
-        headers,
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as {
-          detail?: string;
-          title?: string;
-        } | null;
-        throw new Error(body?.detail || body?.title || `Delete failed (${res.status})`);
-      }
-      const updated = (await res.json()) as ConfigView;
-      configRes.mutate(updated);
+      const updated = await unwrap(deleteProfilePicture());
       if (draft) draft.user_info_picture = updated.user_info_picture;
       clearPicUrl();
+      void configRes.refetch();
       toasts.success('Profile picture removed');
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to remove profile picture');
@@ -225,10 +203,9 @@
       }
 
       const updated = await unwrap(patchConfig({ body: patch }));
-      configRes.mutate(updated);
       hydrate(updated);
       uiPrefs.syncFromDaemon(updated);
-      await daemonStatus.refresh();
+      await Promise.all([configRes.refetch(), daemonStatus.refresh()]);
       toasts.success('Configuration saved & applied');
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to save config');

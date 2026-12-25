@@ -186,9 +186,8 @@
           },
         }),
       );
-      configRes.mutate(updated);
       draft = draftFromConfig(updated);
-      await Promise.all([sharesRes.refetch(), daemonStatus.refresh()]);
+      await Promise.all([configRes.refetch(), sharesRes.refetch(), daemonStatus.refresh()]);
       toasts.success('Share settings saved & rescan queued');
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to save share settings');

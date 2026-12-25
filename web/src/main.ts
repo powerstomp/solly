@@ -4,6 +4,8 @@ import App from './App.svelte';
 import './app.css';
 
 try {
+  // Read before Svelte mounts to avoid dark->light theme flash.
+  // oxlint-disable-next-line no-restricted-globals
   const raw = localStorage.getItem('solly.ui_prefs');
   const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
   const prefs = normalizeUiPreferences(parsed);
