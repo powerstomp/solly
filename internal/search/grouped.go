@@ -6,6 +6,20 @@ import (
 	"strings"
 )
 
+// FolderFile holds per-file metadata inside a FolderGroup without repeating parent peer/dir fields.
+type FolderFile struct {
+	Filename    string `json:"filename"`
+	Ext         string `json:"ext"`
+	Size        uint64 `json:"size"`
+	Duration    uint32 `json:"duration,omitempty"`
+	Bitrate     uint32 `json:"bitrate,omitempty"`
+	SampleRate  uint32 `json:"sample_rate,omitempty"`
+	BitDepth    uint8  `json:"bit_depth,omitempty"`
+	IsVBR       bool   `json:"is_vbr"`
+	IsPrivate   bool   `json:"is_private"`
+	IsPreferred bool   `json:"is_preferred"`
+}
+
 // FolderGroup represents one directory from a responding peer in grouped search results.
 type FolderGroup struct {
 	Dir             string       `json:"dir"`
@@ -20,7 +34,7 @@ type FolderGroup struct {
 	HasLog          bool         `json:"has_log"`
 	HasMixedFormats bool         `json:"has_mixed_formats"`
 	IsPreferred     bool         `json:"is_preferred"`
-	Files           []ResultItem `json:"files"`
+	Files           []FolderFile `json:"files"`
 }
 
 // UserGroup aggregates all matching folders and files for a single responding peer.
@@ -427,13 +441,21 @@ func buildUserGroupFromSlabs(
 			return compareFoldBytes(snap.nameBytes(snap.hits[ia]), snap.nameBytes(snap.hits[ib]))
 		})
 
-		files := make([]ResultItem, len(hitIDs))
+		files := make([]FolderFile, len(hitIDs))
 		for j, hid := range hitIDs {
 			h := snap.hits[hid]
-			it := makeResultItem(snap, h, p)
-			it.IsBuddy = u.isBuddy
-			it.IsPreferred = ranker.matchesCutoff(snap, h, p, fg.hasLog, u.isBuddy)
-			files[j] = it
+			files[j] = FolderFile{
+				Filename:    snap.nameString(h),
+				Ext:         snap.extString(h.ExtID),
+				Size:        h.Size,
+				Duration:    h.Duration,
+				Bitrate:     h.Bitrate,
+				SampleRate:  h.SampleRate,
+				BitDepth:    h.BitDepth,
+				IsVBR:       h.isVBR(),
+				IsPrivate:   h.isPrivate(),
+				IsPreferred: ranker.matchesCutoff(snap, h, p, fg.hasLog, u.isBuddy),
+			}
 		}
 
 		folders[i] = FolderGroup{

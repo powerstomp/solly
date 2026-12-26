@@ -13,8 +13,8 @@
   import LoadingState from '$lib/components/LoadingState.svelte';
   import UserGroupCard from '$lib/components/UserGroupCard.svelte';
   import type {
+    SearchFolderFileDto,
     SearchFolderGroupDto,
-    SearchHitDto,
     SearchSessionDto,
     SearchUserGroupDto,
   } from '$lib/api/generated/types.gen';
@@ -36,7 +36,7 @@
     onToggleUser: (username: string) => void;
     onToggleFolder: (ug: SearchUserGroupDto, key: string) => void;
     onClearFilters: () => void;
-    onDownloadHit: (hit: SearchHitDto) => void;
+    onDownloadHit: (username: string, hit: SearchFolderFileDto) => void;
     onOpenFolderModal: (
       username: string,
       fg: SearchFolderGroupDto,
@@ -287,13 +287,12 @@
                       <button
                         type="button"
                         class="btn btn-sm btn-accent-soft btn-icon"
-                        disabled={downloadingHits?.has(`${hit.username}\0${hit.virt_path}`) ??
-                          false}
+                        disabled={downloadingHits?.has(`${ug.username}\0${hit.virt_path}`) ?? false}
                         title="Download file"
                         aria-label="Download {hit.filename}"
-                        onclick={() => onDownloadHit(hit)}
+                        onclick={() => onDownloadHit(ug.username, hit)}
                       >
-                        {#if downloadingHits?.has(`${hit.username}\0${hit.virt_path}`)}
+                        {#if downloadingHits?.has(`${ug.username}\0${hit.virt_path}`)}
                           <span class="spin" aria-hidden="true"><LoaderCircle size={14} /></span>
                         {:else}
                           <Download size={14} />
@@ -307,10 +306,10 @@
                   <tbody>
                     {#each fg.files ?? [] as hit, idx (`${hit.virt_path}\0${idx}`)}
                       {@const busy =
-                        downloadingHits?.has(`${hit.username}\0${hit.virt_path}`) ?? false}
+                        downloadingHits?.has(`${ug.username}\0${hit.virt_path}`) ?? false}
                       <tr
                         class:preferred-match={hit.is_preferred}
-                        ondblclick={() => onDownloadHit(hit)}
+                        ondblclick={() => onDownloadHit(ug.username, hit)}
                       >
                         <td class="col-file" title={hit.virt_path}>
                           <span class="search-file-cell">
@@ -333,7 +332,7 @@
                             disabled={busy}
                             title="Download file"
                             aria-label="Download {hit.filename}"
-                            onclick={() => onDownloadHit(hit)}
+                            onclick={() => onDownloadHit(ug.username, hit)}
                           >
                             {#if busy}
                               <span class="spin" aria-hidden="true"><LoaderCircle size={13} /></span

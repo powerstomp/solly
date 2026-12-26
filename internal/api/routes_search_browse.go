@@ -30,20 +30,27 @@ type searchSessionOutput struct {
 
 // SearchFilterParams defines shared query filters for flat and grouped search results.
 type SearchFilterParams struct {
-	Sort          string `query:"sort" enum:",rank,size,bitrate,quality,duration,filename,dir,ext,username,user,country,speed,queue" default:"" doc:"Sort field. username is an alias for user; quality sorts by audio quality (lossless/bit depth/bitrate)."`
-	Ext           string `query:"ext" doc:"Comma-separated allowed file extensions (e.g. flac,mp3)."`
-	RequireExt    string `query:"require_ext" doc:"Comma-separated extensions that a folder must contain."`
-	Rank          string `query:"rank" doc:"Optional override for the ranking spec (defaults to config search_rank_spec)."`
-	RankCutoff    int    `query:"rank_cutoff" minimum:"0" doc:"Optional override for preferred-match cutoff rules."`
-	Query         string `query:"q" doc:"Case-insensitive substring filter applied within results."`
-	MinBitrate    uint32 `query:"min_bitrate"`
-	MinSize       uint64 `query:"min_size"`
-	MaxSize       uint64 `query:"max_size"`
-	SlotAvailable string `query:"slot_available" enum:",true,false"`
-	PublicOnly    string `query:"public_only" enum:",true,false"`
+	Sort          SearchSort `query:"sort" enum:",rank,arrival,none,size,bitrate,quality,duration,filename,dir,ext,username,user,country,speed,queue" default:"rank" doc:"Sort field. Defaults to rank; use arrival or none for raw arrival order. username is an alias for user; quality sorts by audio quality (lossless/bit depth/bitrate)."`
+	Ext           string     `query:"ext" doc:"Comma-separated allowed file extensions (e.g. flac,mp3)."`
+	RequireExt    string     `query:"require_ext" doc:"Comma-separated extensions that a folder must contain."`
+	Rank          string     `query:"rank" doc:"Optional override for the ranking spec (defaults to config search_rank_spec)."`
+	RankCutoff    int        `query:"rank_cutoff" minimum:"0" doc:"Optional override for preferred-match cutoff rules."`
+	Query         string     `query:"q" doc:"Case-insensitive substring filter applied within results."`
+	MinBitrate    uint32     `query:"min_bitrate"`
+	MinSize       uint64     `query:"min_size"`
+	MaxSize       uint64     `query:"max_size"`
+	SlotAvailable string     `query:"slot_available" enum:",true,false"`
+	PublicOnly    string     `query:"public_only" enum:",true,false"`
 }
 
-func (p SearchFilterParams) toQuery(offset, limit int, dir string) SearchResultsQuery {
+func (p SearchFilterParams) toQuery(offset, limit int, dir SortDir) SearchResultsQuery {
+	sortField := p.Sort
+	switch sortField {
+	case "":
+		sortField = SearchSortRank
+	case SearchSortArrival, SearchSortNone:
+		sortField = ""
+	}
 	var slotPtr *bool
 	switch p.SlotAvailable {
 	case "true":
@@ -65,8 +72,8 @@ func (p SearchFilterParams) toQuery(offset, limit int, dir string) SearchResults
 	return SearchResultsQuery{
 		Offset:        offset,
 		Limit:         limit,
-		Sort:          p.Sort,
-		Dir:           dir,
+		Sort:          string(sortField),
+		Dir:           string(dir),
 		Ext:           p.Ext,
 		RequireExt:    p.RequireExt,
 		Rank:          p.Rank,
@@ -81,10 +88,10 @@ func (p SearchFilterParams) toQuery(offset, limit int, dir string) SearchResults
 }
 
 type searchResultsInput struct {
-	ID     string `path:"id" minLength:"1"`
-	Offset int    `query:"offset" minimum:"0" default:"0"`
-	Limit  int    `query:"limit" minimum:"1" maximum:"500" default:"100"`
-	Dir    string `query:"dir" enum:",asc,desc" default:"desc"`
+	ID     string  `path:"id" minLength:"1"`
+	Offset int     `query:"offset" minimum:"0" default:"0"`
+	Limit  int     `query:"limit" minimum:"1" maximum:"500" default:"100"`
+	Dir    SortDir `query:"dir" enum:",asc,desc" default:"desc"`
 	SearchFilterParams
 }
 
@@ -93,10 +100,10 @@ type searchResultsOutput struct {
 }
 
 type searchGroupedResultsInput struct {
-	ID     string `path:"id" minLength:"1"`
-	Offset int    `query:"offset" minimum:"0" default:"0"`
-	Limit  int    `query:"limit" minimum:"1" maximum:"200" default:"30"`
-	Dir    string `query:"dir" enum:",asc,desc" default:"desc"`
+	ID     string  `path:"id" minLength:"1"`
+	Offset int     `query:"offset" minimum:"0" default:"0"`
+	Limit  int     `query:"limit" minimum:"1" maximum:"200" default:"30"`
+	Dir    SortDir `query:"dir" enum:",asc,desc" default:"desc"`
 	SearchFilterParams
 }
 

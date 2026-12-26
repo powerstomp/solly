@@ -18,8 +18,8 @@
   } from '$lib/api/generated/sdk.gen';
   import type {
     RemoteFileDto,
+    SearchFolderFileDto,
     SearchFolderGroupDto,
-    SearchHitDto,
   } from '$lib/api/generated/types.gen';
   import { router } from '$lib/stores/router.svelte';
   import { relativeSubfolderPath } from '$lib/stores/searchFolderTree';
@@ -33,7 +33,7 @@
     username: string;
     folderPath: string;
     preferredExts?: string[];
-    fallbackFiles?: SearchHitDto[];
+    fallbackFiles?: SearchFolderFileDto[];
     childFolders?: SearchFolderGroupDto[];
     initialDestSubdir?: string;
     onClose: () => void;
@@ -45,7 +45,7 @@
     relativePath: string;
     isRoot: boolean;
     files: RemoteFileDto[];
-    fallbackHits: SearchHitDto[];
+    fallbackHits: SearchFolderFileDto[];
     usingFallback: boolean;
     loadError: string;
   }
@@ -98,16 +98,16 @@
     return `${sectionPath}\0${filename}`;
   }
 
-  function hitsToRemoteFiles(hits: SearchHitDto[]): RemoteFileDto[] {
+  function hitsToRemoteFiles(hits: SearchFolderFileDto[]): RemoteFileDto[] {
     return hits.map((h) => ({
       name: h.filename,
       ext: h.ext,
       size: h.size,
-      duration: h.duration,
-      bitrate: h.bitrate,
-      sample_rate: h.sample_rate,
-      bit_depth: h.bit_depth,
-      is_vbr: h.is_vbr,
+      duration: h.duration ?? 0,
+      bitrate: h.bitrate ?? 0,
+      sample_rate: h.sample_rate ?? 0,
+      bit_depth: h.bit_depth ?? 0,
+      is_vbr: h.is_vbr ?? false,
     }));
   }
 
@@ -135,7 +135,7 @@
     path: string,
     relativePath: string,
     isRoot: boolean,
-    fbHits: SearchHitDto[],
+    fbHits: SearchFolderFileDto[],
     signal?: AbortSignal,
   ): Promise<FolderSection> {
     try {

@@ -1099,7 +1099,7 @@ func (d *Daemon) publishBrowseTree(username string, tree *browse.Tree) {
 
 func (d *Daemon) handleDownloadLifecycle(ctx context.Context, stage, username, virtPath string) {
 	cfg := d.snapshotConfig()
-	if cfg.AutoBuddyOnDownload == "" || cfg.AutoBuddyOnDownload == "off" || cfg.AutoBuddyOnDownload != stage {
+	if cfg.AutoBuddyOnDownload == "" || cfg.AutoBuddyOnDownload == config.AutoBuddyOff || string(cfg.AutoBuddyOnDownload) != stage {
 		return
 	}
 	if username == "" || username == cfg.Username {

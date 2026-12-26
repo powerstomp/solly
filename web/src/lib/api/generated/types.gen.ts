@@ -553,13 +553,27 @@ export type SayRoomInputBody = {
     body: string;
 };
 
+export type SearchFolderFileDto = {
+    bit_depth?: number;
+    bitrate?: number;
+    duration?: number;
+    ext: string;
+    filename: string;
+    is_preferred: boolean;
+    is_private: boolean;
+    is_vbr: boolean;
+    sample_rate?: number;
+    size: number;
+    virt_path: string;
+};
+
 export type SearchFolderGroupDto = {
     bit_depth: number;
     bitrate: number;
     dir: string;
     ext: string;
     file_count: number;
-    files: Array<SearchHitDto>;
+    files: Array<SearchFolderFileDto>;
     has_log: boolean;
     has_mixed_formats: boolean;
     is_preferred: boolean;
@@ -2655,9 +2669,9 @@ export type ListSearchGroupedResultsData = {
         limit?: number;
         dir?: '' | 'asc' | 'desc';
         /**
-         * Sort field. username is an alias for user; quality sorts by audio quality (lossless/bit depth/bitrate).
+         * Sort field. Defaults to rank; use arrival or none for raw arrival order. username is an alias for user; quality sorts by audio quality (lossless/bit depth/bitrate).
          */
-        sort?: '' | 'rank' | 'size' | 'bitrate' | 'quality' | 'duration' | 'filename' | 'dir' | 'ext' | 'username' | 'user' | 'country' | 'speed' | 'queue';
+        sort?: '' | 'rank' | 'arrival' | 'none' | 'size' | 'bitrate' | 'quality' | 'duration' | 'filename' | 'dir' | 'ext' | 'username' | 'user' | 'country' | 'speed' | 'queue';
         /**
          * Comma-separated allowed file extensions (e.g. flac,mp3).
          */
@@ -2727,9 +2741,9 @@ export type ListSearchResultsData = {
         limit?: number;
         dir?: '' | 'asc' | 'desc';
         /**
-         * Sort field. username is an alias for user; quality sorts by audio quality (lossless/bit depth/bitrate).
+         * Sort field. Defaults to rank; use arrival or none for raw arrival order. username is an alias for user; quality sorts by audio quality (lossless/bit depth/bitrate).
          */
-        sort?: '' | 'rank' | 'size' | 'bitrate' | 'quality' | 'duration' | 'filename' | 'dir' | 'ext' | 'username' | 'user' | 'country' | 'speed' | 'queue';
+        sort?: '' | 'rank' | 'arrival' | 'none' | 'size' | 'bitrate' | 'quality' | 'duration' | 'filename' | 'dir' | 'ext' | 'username' | 'user' | 'country' | 'speed' | 'queue';
         /**
          * Comma-separated allowed file extensions (e.g. flac,mp3).
          */

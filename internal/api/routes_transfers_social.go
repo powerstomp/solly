@@ -15,8 +15,8 @@ type listTransfersInput struct {
 	State     events.TransferState     `query:"state" enum:",queued,transferring,paused,completed,errored"`
 	User      string                   `query:"q"`
 	Grouped   bool                     `query:"grouped"`
-	Sort      string                   `query:"sort" enum:",status,created,recent,user"`
-	Dir       string                   `query:"dir" enum:",asc,desc"`
+	Sort      TransferSort             `query:"sort" enum:",status,created,recent,user"`
+	Dir       SortDir                  `query:"dir" enum:",asc,desc"`
 	Limit     int                      `query:"limit" minimum:"0" maximum:"500"`
 	Offset    int                      `query:"offset" minimum:"0" default:"0"`
 }
@@ -112,15 +112,15 @@ type sendPMInput struct {
 }
 
 type searchChatInput struct {
-	Query   string `query:"q" minLength:"1"`
-	Kind    string `query:"kind" enum:",room,pm"`
-	Channel string `query:"channel"`
-	Limit   int    `query:"limit" minimum:"1" maximum:"500" default:"50"`
-	Offset  int    `query:"offset" minimum:"0" default:"0"`
+	Query   string   `query:"q" minLength:"1"`
+	Kind    ChatKind `query:"kind" enum:",room,pm"`
+	Channel string   `query:"channel"`
+	Limit   int      `query:"limit" minimum:"1" maximum:"500" default:"50"`
+	Offset  int      `query:"offset" minimum:"0" default:"0"`
 }
 
 type listPeersInput struct {
-	Filter string `query:"filter" enum:",buddy,banned,ignored"`
+	Filter PeerFilter `query:"filter" enum:",buddy,banned,ignored"`
 }
 
 type listPeersOutput struct {
@@ -607,8 +607,8 @@ func handleListTransfers(
 		State:     statePtr,
 		UserQuery: in.User,
 		Grouped:   in.Grouped,
-		Sort:      in.Sort,
-		Dir:       in.Dir,
+		Sort:      string(in.Sort),
+		Dir:       string(in.Dir),
 		Limit:     in.Limit,
 		Offset:    in.Offset,
 	}

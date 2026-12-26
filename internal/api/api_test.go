@@ -109,10 +109,11 @@ func (s *stubShares) Rescan(_ context.Context, _ bool) error {
 }
 
 type stubSearch struct {
-	mu       sync.Mutex
-	searches map[string]SearchSessionDTO
-	wishes   map[string]WishlistDTO
-	history  []SearchHistoryDTO
+	mu        sync.Mutex
+	searches  map[string]SearchSessionDTO
+	wishes    map[string]WishlistDTO
+	history   []SearchHistoryDTO
+	lastQuery SearchResultsQuery
 }
 
 func newStubSearch() *stubSearch {
@@ -173,6 +174,7 @@ func (s *stubSearch) Results(_ context.Context, id string, q SearchResultsQuery)
 	if _, ok := s.searches[id]; !ok {
 		return SearchResultsPage{}, ErrNotFound
 	}
+	s.lastQuery = q
 	return SearchResultsPage{
 		SearchID: id,
 		Revision: 1,
@@ -196,6 +198,7 @@ func (s *stubSearch) GroupedResults(_ context.Context, id string, q SearchResult
 	if _, ok := s.searches[id]; !ok {
 		return SearchGroupedResultsPage{}, ErrNotFound
 	}
+	s.lastQuery = q
 	return SearchGroupedResultsPage{
 		SearchID:     id,
 		Revision:     1,
@@ -216,14 +219,11 @@ func (s *stubSearch) GroupedResults(_ context.Context, id string, q SearchResult
 				FileCount: 1,
 				TotalSize: 12345,
 				Ext:       "flac",
-				Files: []SearchHitDTO{{
-					Username:      "alice",
-					Dir:           "music",
-					VirtPath:      `music\track.flac`,
-					Filename:      "track.flac",
-					Ext:           "flac",
-					Size:          12345,
-					SlotAvailable: true,
+				Files: []SearchFolderFileDTO{{
+					VirtPath: `music\track.flac`,
+					Filename: "track.flac",
+					Ext:      "flac",
+					Size:     12345,
 				}},
 			}},
 		}},
@@ -471,7 +471,7 @@ func (s *stubChat) ListPMs(_ context.Context, username string, _ int64, _, _ int
 	return out, nil
 }
 
-func (s *stubChat) SearchMessages(_ context.Context, query, _, _ string, _, _ int) ([]ChatMessageDTO, error) {
+func (s *stubChat) SearchMessages(_ context.Context, query string, _ ChatKind, _ string, _, _ int) ([]ChatMessageDTO, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []ChatMessageDTO
@@ -492,7 +492,7 @@ func newStubPeers() *stubPeers {
 	return &stubPeers{peers: make(map[string]PeerDTO)}
 }
 
-func (s *stubPeers) ListPeers(_ context.Context, filter string) ([]PeerDTO, error) {
+func (s *stubPeers) ListPeers(_ context.Context, filter PeerFilter) ([]PeerDTO, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []PeerDTO
@@ -1134,5 +1134,41 @@ func TestGetTransferEndpoint(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("GET missing transfer status = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestSearchSortDefaultsAndArrivalOverride(t *testing.T) {
+	stub := newStubSearch()
+	stub.searches["s1"] = SearchSessionDTO{ID: "s1", Token: 1, Query: "test", Mode: "global"}
+	srv := httptest.NewServer(NewHandler(WithDependencies(Dependencies{Search: stub})))
+	defer srv.Close()
+
+	cases := []struct {
+		name     string
+		query    string
+		wantSort string
+	}{
+		{name: "omitted defaults to rank", query: "", wantSort: "rank"},
+		{name: "empty defaults to rank", query: "?sort=", wantSort: "rank"},
+		{name: "arrival maps to SortDefault", query: "?sort=arrival", wantSort: ""},
+		{name: "none maps to SortDefault", query: "?sort=none", wantSort: ""},
+		{name: "explicit quality preserved", query: "?sort=quality", wantSort: "quality"},
+	}
+	for _, endpoint := range []string{"/api/v1/searches/s1/results", "/api/v1/searches/s1/groups"} {
+		for _, tc := range cases {
+			t.Run(endpoint+" "+tc.name, func(t *testing.T) {
+				resp := doJSON(t, http.MethodGet, srv.URL+endpoint+tc.query, "", nil)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("status = %d, want 200", resp.StatusCode)
+				}
+				stub.mu.Lock()
+				got := stub.lastQuery.Sort
+				stub.mu.Unlock()
+				if got != tc.wantSort {
+					t.Fatalf("Sort = %q, want %q", got, tc.wantSort)
+				}
+			})
+		}
 	}
 }

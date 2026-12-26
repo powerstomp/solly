@@ -31,6 +31,7 @@
   import { listSearchGroupedResults, listSearchResults } from '$lib/api/generated/sdk.gen';
   import type {
     ListSearchResultsData,
+    SearchFolderFileDto,
     SearchFolderGroupDto,
     SearchGroupedResultsPage,
     SearchHitDto,
@@ -86,7 +87,7 @@
     open: boolean;
     username: string;
     folderPath: string;
-    fallbackFiles: SearchHitDto[];
+    fallbackFiles: SearchFolderFileDto[];
     childFolders: SearchFolderGroupDto[];
     initialDestSubdir: string;
   }>({
@@ -391,12 +392,16 @@
   const downloadingHits = new SvelteSet<string>();
 
   async function downloadHit(hit: SearchHitDto): Promise<void> {
-    const key = `${hit.username}\0${hit.virt_path}`;
+    await downloadFile(hit.username, hit);
+  }
+
+  async function downloadFile(username: string, hit: SearchFolderFileDto): Promise<void> {
+    const key = `${username}\0${hit.virt_path}`;
     if (downloadingHits.has(key)) return;
     downloadingHits.add(key);
     try {
       await transfersStore.enqueue({
-        username: hit.username,
+        username,
         virt_path: hit.virt_path,
         size: hit.size,
       });
@@ -959,7 +964,7 @@
         onToggleUser={toggleUser}
         onToggleFolder={toggleFolder}
         onClearFilters={clearFilters}
-        onDownloadHit={downloadHit}
+        onDownloadHit={downloadFile}
         onOpenFolderModal={openSearchFolderModal}
         onPointerHoverChange={(h) => (hoveringResults = h)}
         onScrollTopChange={(atTop) => (resultsAtTop = atTop)}

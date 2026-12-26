@@ -28,45 +28,54 @@ func (s ShareDir) VirtualPrefix() string {
 	return NormalizeVirtualName(s.VirtualName) + `\`
 }
 
+// AutoBuddyMode controls when a peer is automatically added as a buddy on downloads.
+type AutoBuddyMode string
+
+const (
+	AutoBuddyOff      AutoBuddyMode = "off"
+	AutoBuddyEnqueue  AutoBuddyMode = "enqueue"
+	AutoBuddyComplete AutoBuddyMode = "complete"
+)
+
 // Config holds the daemon runtime configuration.
 type Config struct {
-	ServerAddr              string     `json:"server_addr"`
-	Username                string     `json:"username"`
-	Password                string     `json:"password"`
-	ListenPort              uint16     `json:"listen_port"`
-	HTTPListenAddr          string     `json:"http_listen_addr"`
-	HTTPAuthToken           string     `json:"http_auth_token,omitempty"`
-	AllowedOrigins          []string   `json:"allowed_origins,omitempty"`
-	DataDir                 string     `json:"data_dir"`
-	DownloadDir             string     `json:"download_dir"`
-	IncompleteDir           string     `json:"incomplete_dir"`
-	MaxSearchResults        int        `json:"max_search_results"`
-	MinSearchChars          int        `json:"min_search_chars"`
-	SearchEnabled           bool       `json:"search_enabled"`
-	RevealBuddyShares       bool       `json:"reveal_buddy_shares"`
-	UploadSlots             int        `json:"upload_slots"`
-	MaxDownloadSpeedKBps    int        `json:"max_download_speed_kbps"`
-	MaxUploadSpeedKBps      int        `json:"max_upload_speed_kbps"`
-	MaxQueueSize            int        `json:"max_queue_size"`
-	MaxUserQueueFiles       int        `json:"max_user_queue_files"`
-	MaxPeers                int        `json:"max_peers"`
-	MaxBrowseFrameMB        int        `json:"max_browse_frame_mb"`
-	MaxBrowseDecompressedMB int        `json:"max_browse_decompressed_mb"`
-	TransferIdleTimeoutSec  int        `json:"transfer_idle_timeout_sec"`
-	PreferBuddies           bool       `json:"prefer_buddies"`
-	BuddiesNoLimits         bool       `json:"buddies_no_limits"`
-	DownloadPathTemplate    string     `json:"download_path_template"`
-	SearchRankSpec          string     `json:"search_rank_spec,omitempty"`
-	SearchRankCutoff        int        `json:"search_rank_cutoff"`
-	AutoBuddyOnDownload     string     `json:"auto_buddy_on_download"`
-	AutoBuddyNote           string     `json:"auto_buddy_note,omitempty"`
-	RescanOnStartup         bool       `json:"rescan_on_startup"`
-	AutoConnect             bool       `json:"auto_connect"`
-	AutoJoinRooms           []string   `json:"auto_join_rooms,omitempty"`
-	UserInfoDescription     string     `json:"user_info_description,omitempty"`
-	UserInfoPicture         string     `json:"user_info_picture,omitempty"`
-	ShareFilters            []string   `json:"share_filters"`
-	Shares                  []ShareDir `json:"shares"`
+	ServerAddr              string        `json:"server_addr"`
+	Username                string        `json:"username"`
+	Password                string        `json:"password"`
+	ListenPort              uint16        `json:"listen_port"`
+	HTTPListenAddr          string        `json:"http_listen_addr"`
+	HTTPAuthToken           string        `json:"http_auth_token,omitempty"`
+	AllowedOrigins          []string      `json:"allowed_origins,omitempty"`
+	DataDir                 string        `json:"data_dir"`
+	DownloadDir             string        `json:"download_dir"`
+	IncompleteDir           string        `json:"incomplete_dir"`
+	MaxSearchResults        int           `json:"max_search_results"`
+	MinSearchChars          int           `json:"min_search_chars"`
+	SearchEnabled           bool          `json:"search_enabled"`
+	RevealBuddyShares       bool          `json:"reveal_buddy_shares"`
+	UploadSlots             int           `json:"upload_slots"`
+	MaxDownloadSpeedKBps    int           `json:"max_download_speed_kbps"`
+	MaxUploadSpeedKBps      int           `json:"max_upload_speed_kbps"`
+	MaxQueueSize            int           `json:"max_queue_size"`
+	MaxUserQueueFiles       int           `json:"max_user_queue_files"`
+	MaxPeers                int           `json:"max_peers"`
+	MaxBrowseFrameMB        int           `json:"max_browse_frame_mb"`
+	MaxBrowseDecompressedMB int           `json:"max_browse_decompressed_mb"`
+	TransferIdleTimeoutSec  int           `json:"transfer_idle_timeout_sec"`
+	PreferBuddies           bool          `json:"prefer_buddies"`
+	BuddiesNoLimits         bool          `json:"buddies_no_limits"`
+	DownloadPathTemplate    string        `json:"download_path_template"`
+	SearchRankSpec          string        `json:"search_rank_spec,omitempty"`
+	SearchRankCutoff        int           `json:"search_rank_cutoff"`
+	AutoBuddyOnDownload     AutoBuddyMode `json:"auto_buddy_on_download"`
+	AutoBuddyNote           string        `json:"auto_buddy_note,omitempty"`
+	RescanOnStartup         bool          `json:"rescan_on_startup"`
+	AutoConnect             bool          `json:"auto_connect"`
+	AutoJoinRooms           []string      `json:"auto_join_rooms,omitempty"`
+	UserInfoDescription     string        `json:"user_info_description,omitempty"`
+	UserInfoPicture         string        `json:"user_info_picture,omitempty"`
+	ShareFilters            []string      `json:"share_filters"`
+	Shares                  []ShareDir    `json:"shares"`
 }
 
 // Default returns baseline daemon configuration.
@@ -90,7 +99,7 @@ func Default() Config {
 		TransferIdleTimeoutSec:  60,
 		DownloadPathTemplate:    dlpath.DefaultTemplate,
 		SearchRankCutoff:        1,
-		AutoBuddyOnDownload:     "off",
+		AutoBuddyOnDownload:     AutoBuddyOff,
 		RescanOnStartup:         true,
 		AutoConnect:             true,
 		ShareFilters: []string{
@@ -201,9 +210,9 @@ func (c *Config) Normalize() {
 	if c.SearchRankCutoff < 0 {
 		c.SearchRankCutoff = 0
 	}
-	c.AutoBuddyOnDownload = strings.ToLower(strings.TrimSpace(c.AutoBuddyOnDownload))
+	c.AutoBuddyOnDownload = AutoBuddyMode(strings.ToLower(strings.TrimSpace(string(c.AutoBuddyOnDownload))))
 	if c.AutoBuddyOnDownload == "" {
-		c.AutoBuddyOnDownload = "off"
+		c.AutoBuddyOnDownload = AutoBuddyOff
 	}
 	c.AutoBuddyNote = strings.TrimSpace(c.AutoBuddyNote)
 	if len(c.Shares) > 0 {
@@ -268,7 +277,7 @@ func (c Config) Validate() error {
 		return fmt.Errorf("search_rank_cutoff must be >= 0, got %d", c.SearchRankCutoff)
 	}
 	switch c.AutoBuddyOnDownload {
-	case "", "off", "enqueue", "complete":
+	case "", AutoBuddyOff, AutoBuddyEnqueue, AutoBuddyComplete:
 	default:
 		return fmt.Errorf("invalid auto_buddy_on_download %q", c.AutoBuddyOnDownload)
 	}

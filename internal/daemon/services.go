@@ -586,9 +586,25 @@ func (s searchService) GroupedResults(_ context.Context, id string, q api.Search
 	for i, ug := range res.Users {
 		folders := make([]api.SearchFolderGroupDTO, len(ug.Folders))
 		for j, fg := range ug.Folders {
-			files := make([]api.SearchHitDTO, len(fg.Files))
+			files := make([]api.SearchFolderFileDTO, len(fg.Files))
 			for k, f := range fg.Files {
-				files[k] = toSearchHitDTO(f)
+				virtPath := f.Filename
+				if fg.Dir != "" {
+					virtPath = fg.Dir + `\` + f.Filename
+				}
+				files[k] = api.SearchFolderFileDTO{
+					VirtPath:    virtPath,
+					Filename:    f.Filename,
+					Ext:         f.Ext,
+					Size:        f.Size,
+					Duration:    f.Duration,
+					Bitrate:     f.Bitrate,
+					SampleRate:  f.SampleRate,
+					BitDepth:    f.BitDepth,
+					IsVBR:       f.IsVBR,
+					IsPrivate:   f.IsPrivate,
+					IsPreferred: f.IsPreferred,
+				}
 			}
 			folders[j] = api.SearchFolderGroupDTO{
 				Dir:             fg.Dir,
@@ -1465,13 +1481,13 @@ func (s chatService) ListPMs(ctx context.Context, username string, beforeID int6
 	return toChatDTOs(rows), nil
 }
 
-func (s chatService) SearchMessages(ctx context.Context, query, kind, channel string, limit, offset int) ([]api.ChatMessageDTO, error) {
+func (s chatService) SearchMessages(ctx context.Context, query string, kind api.ChatKind, channel string, limit, offset int) ([]api.ChatMessageDTO, error) {
 	var kindPtr *store.ChatKind
 	switch kind {
-	case "room":
+	case api.ChatKindRoom:
 		k := store.ChatRoom
 		kindPtr = &k
-	case "pm":
+	case api.ChatKindPM:
 		k := store.ChatPrivate
 		kindPtr = &k
 	}
@@ -1512,17 +1528,17 @@ type peerService struct {
 	d *Daemon
 }
 
-func (s peerService) ListPeers(ctx context.Context, filter string) ([]api.PeerDTO, error) {
+func (s peerService) ListPeers(ctx context.Context, filter api.PeerFilter) ([]api.PeerDTO, error) {
 	var (
 		rows []store.PeerRecord
 		err  error
 	)
 	switch filter {
-	case "buddy":
+	case api.PeerFilterBuddy:
 		rows, err = s.d.db.ListBuddies(ctx)
-	case "banned":
+	case api.PeerFilterBanned:
 		rows, err = s.d.db.ListBannedPeers(ctx)
-	case "ignored":
+	case api.PeerFilterIgnored:
 		rows, err = s.d.db.ListIgnoredPeers(ctx)
 	default:
 		rows, err = s.d.db.ListPeers(ctx)
