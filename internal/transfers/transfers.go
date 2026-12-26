@@ -42,6 +42,7 @@ var (
 	ErrInvalidRequest   = errors.New("invalid transfer request")
 	ErrFileNotShared    = errors.New("file not shared")
 	ErrFileReadError    = errors.New("file read error")
+	ErrUserOffline      = errors.New("user is offline")
 )
 
 // Direction indicates whether a transfer is a download or upload.
@@ -148,6 +149,9 @@ type Transfer struct {
 	lastTickBytes uint64
 	lastTickAt    time.Time
 	session       *transferSession
+	retryAttempts int
+	retryGen      uint64
+	retryTimer    *time.Timer
 
 	// Protected by Manager.persistMu.
 	lastPersistedSeq uint64
@@ -169,8 +173,8 @@ func (t *Transfer) isAwaitingToken(token uint32) bool {
 	return t.isAwaitingPeer() && t.session.token == token
 }
 
-func (t *Transfer) snapshot() Snapshot {
-	return Snapshot{
+func (t *Transfer) snapshot() TransferDTO {
+	return TransferDTO{
 		ID:        t.ID,
 		Dir:       t.Dir,
 		Direction: t.Dir.Wire(),
@@ -202,7 +206,7 @@ func (t *Transfer) eventPayload() events.TransferPayload {
 		SpeedBps:  t.SpeedBps.Load(),
 		QueuePos:  t.QueuePos,
 		Error:     t.Err,
-		UpdatedAt: t.UpdatedAt.Unix(),
+		UpdatedAt: t.UpdatedAt,
 	}
 }
 
@@ -222,8 +226,8 @@ func (t *Transfer) persistenceRecord() PersistenceRecord {
 	}
 }
 
-// Snapshot is a race-free point-in-time copy of a Transfer.
-type Snapshot struct {
+// TransferDTO is a race-free point-in-time copy of a Transfer.
+type TransferDTO struct {
 	ID        string                   `json:"id"`
 	Dir       Direction                `json:"-"`
 	Direction events.TransferDirection `json:"direction" enum:"download,upload"`
@@ -322,7 +326,7 @@ type TransferStateCounts struct {
 
 // HistoryPage holds one page of transfer snapshots alongside totals and state counts.
 type HistoryPage struct {
-	Items      []Snapshot          `json:"items"`
+	Items      []TransferDTO       `json:"items"`
 	Total      int                 `json:"total"`
 	TotalUsers int                 `json:"total_users"`
 	Counts     TransferStateCounts `json:"counts"`
@@ -383,6 +387,7 @@ type Dependencies struct {
 	Policy              PeerPolicy
 	Store               TransferStore
 	OnDownloadLifecycle func(ctx context.Context, stage, username, virtPath string)
+	OnWatchUser         func(ctx context.Context, username string)
 }
 
 // peerTokenKey uniquely scopes a transfer token to a direction and peer.
@@ -543,6 +548,7 @@ func (m *Manager) SetOnline(ctx context.Context, online bool) {
 	if !online {
 		var toPause []*Transfer
 		for _, t := range m.live {
+			m.cancelRetryLocked(t)
 			if t.State == StateQueued || t.State == StateTransferring {
 				toPause = append(toPause, t)
 			}
@@ -755,6 +761,7 @@ type transitionResult struct {
 func (m *Manager) transitionLocked(tr *Transfer, next State, errMsg string) transitionResult {
 	if next != StateQueued && next != StateTransferring {
 		m.cleanupSessionLocked(tr)
+		m.cancelRetryLocked(tr)
 	}
 	if next != StateQueued {
 		m.dequeueUploadLocked(tr)
@@ -833,6 +840,7 @@ func (m *Manager) cleanupSessionLocked(tr *Transfer) {
 
 func (m *Manager) removeTransferLocked(tr *Transfer) {
 	m.cleanupSessionLocked(tr)
+	m.cancelRetryLocked(tr)
 	m.dequeueUploadLocked(tr)
 	delete(m.live, tr.ID)
 	delete(m.byID, tr.ID)
@@ -845,6 +853,7 @@ func (m *Manager) pauseTransfer(ctx context.Context, tr *Transfer, reason string
 		m.mu.Unlock()
 		return
 	}
+	m.cancelRetryLocked(tr)
 	wasUpload := tr.Dir == DirUpload
 	res := m.transitionLocked(tr, StatePaused, reason)
 	m.mu.Unlock()
@@ -1012,7 +1021,7 @@ func (m *Manager) queryByDir(ctx context.Context, dir Direction, q HistoryQuery)
 		recs, total, totalUsers, counts = queryPersistenceRecords(m.snapshotRecordsByDir(dir), q)
 	}
 
-	items := make([]Snapshot, len(recs))
+	items := make([]TransferDTO, len(recs))
 	m.mu.RLock()
 	for i, r := range recs {
 		if tr, exists := m.byID[r.ID]; exists {
@@ -1042,8 +1051,8 @@ func (m *Manager) snapshotRecordsByDir(dir Direction) []PersistenceRecord {
 	return out
 }
 
-func snapshotFromRecord(r PersistenceRecord) Snapshot {
-	return Snapshot{
+func snapshotFromRecord(r PersistenceRecord) TransferDTO {
+	return TransferDTO{
 		ID:        r.ID,
 		Dir:       r.Dir,
 		Direction: r.Dir.Wire(),
@@ -1088,25 +1097,25 @@ func (m *Manager) Count() int {
 }
 
 // Get returns a snapshot of a transfer by ID from memory.
-func (m *Manager) Get(id string) (Snapshot, bool) {
+func (m *Manager) Get(id string) (TransferDTO, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	tr, ok := m.byID[id]
 	if !ok {
-		return Snapshot{}, false
+		return TransferDTO{}, false
 	}
 	return m.snapshotLocked(tr), true
 }
 
 // GetByDir returns a transfer snapshot by direction and ID, checking live memory
 // first and falling back to persistent storage for evicted completed transfers.
-func (m *Manager) GetByDir(ctx context.Context, dir Direction, id string) (Snapshot, bool, error) {
+func (m *Manager) GetByDir(ctx context.Context, dir Direction, id string) (TransferDTO, bool, error) {
 	m.mu.RLock()
 	tr, ok := m.byID[id]
 	if ok {
 		if tr.Dir != dir {
 			m.mu.RUnlock()
-			return Snapshot{}, false, nil
+			return TransferDTO{}, false, nil
 		}
 		snap := m.snapshotLocked(tr)
 		m.mu.RUnlock()
@@ -1116,28 +1125,28 @@ func (m *Manager) GetByDir(ctx context.Context, dir Direction, id string) (Snaps
 	m.mu.RUnlock()
 
 	if store == nil {
-		return Snapshot{}, false, nil
+		return TransferDTO{}, false, nil
 	}
 	rec, found, err := store.GetTransfer(ctx, id)
 	if err != nil || !found || rec.Dir != dir {
-		return Snapshot{}, false, err
+		return TransferDTO{}, false, err
 	}
 	return snapshotFromRecord(rec), true, nil
 }
 
 // ListDownloads returns snapshots of all tracked downloads sorted newest first.
-func (m *Manager) ListDownloads() []Snapshot {
+func (m *Manager) ListDownloads() []TransferDTO {
 	return m.listByDir(DirDownload)
 }
 
 // ListUploads returns snapshots of all tracked uploads sorted newest first.
-func (m *Manager) ListUploads() []Snapshot {
+func (m *Manager) ListUploads() []TransferDTO {
 	return m.listByDir(DirUpload)
 }
 
-func (m *Manager) listByDir(dir Direction) []Snapshot {
+func (m *Manager) listByDir(dir Direction) []TransferDTO {
 	m.mu.RLock()
-	out := make([]Snapshot, 0)
+	out := make([]TransferDTO, 0)
 	for _, tr := range m.byID {
 		if tr.Dir == dir {
 			out = append(out, m.snapshotLocked(tr))
@@ -1145,7 +1154,7 @@ func (m *Manager) listByDir(dir Direction) []Snapshot {
 	}
 	m.mu.RUnlock()
 
-	slices.SortFunc(out, func(a, b Snapshot) int {
+	slices.SortFunc(out, func(a, b TransferDTO) int {
 		if a.CreatedAt.Equal(b.CreatedAt) {
 			return strings.Compare(a.ID, b.ID)
 		}
@@ -1157,7 +1166,7 @@ func (m *Manager) listByDir(dir Direction) []Snapshot {
 	return out
 }
 
-func (m *Manager) snapshotLocked(tr *Transfer) Snapshot {
+func (m *Manager) snapshotLocked(tr *Transfer) TransferDTO {
 	snap := tr.snapshot()
 	if tr.Dir == DirUpload && tr.isQueuedLocally() {
 		snap.QueuePos = m.computeQueuePositionLocked(tr)

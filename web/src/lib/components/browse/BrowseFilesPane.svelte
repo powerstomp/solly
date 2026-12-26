@@ -4,6 +4,7 @@
   import Lock from '@lucide/svelte/icons/lock';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import EmptyState from '$lib/components/EmptyState.svelte';
+  import FilenameText from '$lib/components/FilenameText.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import type { BrowseSearchHitDto, RemoteFileDto } from '$lib/api/generated/types.gen';
   import { formatAudioQuality, formatBytes, formatDuration } from '$lib/utils/format';
@@ -55,23 +56,19 @@
     </div>
 
     {#snippet matchFileCell(m: BrowseSearchHitDto)}
-      <span class="browse-file-cell" title="{m.folder_path}\{m.file.name}">
-        <FileTypeIcon ext={m.file.ext} name={m.file.name} />
+      <span class="browse-file-cell" title="{m.dir}\{m.file.filename}">
+        <FileTypeIcon ext={m.file.ext} name={m.file.filename} />
         <span class="match-path-stack">
           <span class="browse-file-name">
-            {m.file.name}
+            <FilenameText name={m.file.filename} />
             {#if m.is_private}
               <span class="badge" title="Private / buddy-only share">
                 <Lock size={10} />
               </span>
             {/if}
           </span>
-          <button
-            type="button"
-            class="match-folder-link"
-            onclick={() => onOpenSearchFolder(m.folder_path)}
-          >
-            {m.folder_path}
+          <button type="button" class="match-folder-link" onclick={() => onOpenSearchFolder(m.dir)}>
+            {m.dir}
           </button>
         </span>
       </span>
@@ -86,13 +83,13 @@
     {/snippet}
 
     {#snippet matchDlCell(m: BrowseSearchHitDto)}
-      {@const dlBusy = downloadingKeys?.has(`${m.folder_path}\0${m.file.name}`) ?? false}
+      {@const dlBusy = downloadingKeys?.has(`${m.dir}\0${m.file.filename}`) ?? false}
       <button
         type="button"
         class="btn btn-sm btn-ghost btn-icon row-dl-btn"
         disabled={dlBusy}
         title="Download file"
-        aria-label="Download {m.file.name}"
+        aria-label="Download {m.file.filename}"
         onclick={() => onDownloadSearchHit(m)}
       >
         {#if dlBusy}
@@ -107,15 +104,11 @@
       <div class="mc-row">
         <div class="mc-main">
           <span class="browse-file-cell">
-            <FileTypeIcon ext={m.file.ext} name={m.file.name} />
-            <span class="mc-name">{m.file.name}</span>
+            <FileTypeIcon ext={m.file.ext} name={m.file.filename} />
+            <span class="mc-name"><FilenameText name={m.file.filename} /></span>
           </span>
-          <button
-            type="button"
-            class="match-folder-link"
-            onclick={() => onOpenSearchFolder(m.folder_path)}
-          >
-            {m.folder_path}
+          <button type="button" class="match-folder-link" onclick={() => onOpenSearchFolder(m.dir)}>
+            {m.dir}
           </button>
           <span class="muted tabular-nums">
             {formatAudioQuality(m.file)} · {formatBytes(m.file.size)}
@@ -140,7 +133,7 @@
     {:else}
       <DataTable
         rows={searchMatches}
-        rowKey={(m) => `${m.folder_path}\0${m.file.name}`}
+        rowKey={(m) => `${m.dir}\0${m.file.filename}`}
         loading={searchLoading}
         loadingText="Searching cached share list..."
         mobileCard={matchMobileCard}
@@ -165,9 +158,9 @@
     </div>
 
     {#snippet nameCell(f: RemoteFileDto)}
-      <span class="browse-file-cell" title={f.name}>
-        <FileTypeIcon ext={f.ext} name={f.name} />
-        <span class="browse-file-name">{f.name}</span>
+      <span class="browse-file-cell" title={f.filename}>
+        <FileTypeIcon ext={f.ext} name={f.filename} />
+        <FilenameText name={f.filename} class="browse-file-name" />
       </span>
     {/snippet}
 
@@ -184,13 +177,13 @@
     {/snippet}
 
     {#snippet dlCell(f: RemoteFileDto)}
-      {@const dlBusy = downloadingKeys?.has(`${currentPath}\0${f.name}`) ?? false}
+      {@const dlBusy = downloadingKeys?.has(`${currentPath}\0${f.filename}`) ?? false}
       <button
         type="button"
         class="btn btn-sm btn-ghost btn-icon row-dl-btn"
         disabled={dlBusy}
         title="Download file"
-        aria-label="Download {f.name}"
+        aria-label="Download {f.filename}"
         onclick={() => onDownloadFile(f)}
       >
         {#if dlBusy}
@@ -205,8 +198,8 @@
       <div class="mc-row">
         <div class="mc-main">
           <span class="browse-file-cell">
-            <FileTypeIcon ext={f.ext} name={f.name} />
-            <span class="mc-name">{f.name}</span>
+            <FileTypeIcon ext={f.ext} name={f.filename} />
+            <span class="mc-name"><FilenameText name={f.filename} /></span>
           </span>
           <span class="muted tabular-nums">
             {formatAudioQuality(f)} · {formatBytes(f.size)} · {formatDuration(f.duration)}
@@ -218,7 +211,7 @@
 
     <DataTable
       rows={files}
-      rowKey={(f) => f.name}
+      rowKey={(f) => f.filename}
       loading={childrenLoading}
       loadingText="Loading folder contents..."
       mobileCard={fileMobileCard}
@@ -329,8 +322,7 @@
   .mc-name {
     font-size: 13px;
     font-weight: 500;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    display: inline-flex;
+    min-width: 0;
   }
 </style>

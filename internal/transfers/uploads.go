@@ -731,6 +731,54 @@ func (m *Manager) ClearUploadsFiltered(ctx context.Context, userQuery string, st
 	return m.clearByDirFiltered(ctx, DirUpload, userQuery, states...)
 }
 
+// RetryErroredUploads retries errored uploads matching optional userQuery and returns how many were re-queued.
+func (m *Manager) RetryErroredUploads(ctx context.Context, userQuery string) int {
+	return m.retryErroredByDir(ctx, DirUpload, userQuery)
+}
+
+func matchesTransferFilter(tr *Transfer, dir Direction, userNeedle string, stateSet map[State]struct{}) bool {
+	if tr.Dir != dir {
+		return false
+	}
+	if len(stateSet) > 0 {
+		if _, ok := stateSet[tr.State]; !ok {
+			return false
+		}
+	}
+	if userNeedle != "" && !strings.Contains(strings.ToLower(tr.Username), userNeedle) {
+		return false
+	}
+	return true
+}
+
+func (m *Manager) retryErroredByDir(ctx context.Context, dir Direction, userQuery string) int {
+	userNeedle := strings.ToLower(strings.TrimSpace(userQuery))
+	stateSet := map[State]struct{}{StateErrored: {}}
+	m.mu.RLock()
+	var ids []string
+	for _, tr := range m.byID {
+		if !matchesTransferFilter(tr, dir, userNeedle, stateSet) {
+			continue
+		}
+		ids = append(ids, tr.ID)
+	}
+	m.mu.RUnlock()
+
+	retried := 0
+	for _, id := range ids {
+		var err error
+		if dir == DirUpload {
+			err = m.RetryUpload(ctx, id)
+		} else {
+			err = m.RetryDownload(ctx, id)
+		}
+		if err == nil {
+			retried++
+		}
+	}
+	return retried
+}
+
 func (m *Manager) clearByDirFiltered(ctx context.Context, dir Direction, userQuery string, states ...State) error {
 	stateSet := make(map[State]struct{}, len(states))
 	for _, st := range states {
@@ -741,15 +789,7 @@ func (m *Manager) clearByDirFiltered(ctx context.Context, dir Direction, userQue
 	m.mu.Lock()
 	var removed []*Transfer
 	for _, tr := range m.byID {
-		if tr.Dir != dir {
-			continue
-		}
-		if len(stateSet) > 0 {
-			if _, ok := stateSet[tr.State]; !ok {
-				continue
-			}
-		}
-		if userNeedle != "" && !strings.Contains(strings.ToLower(tr.Username), userNeedle) {
+		if !matchesTransferFilter(tr, dir, userNeedle, stateSet) {
 			continue
 		}
 		m.removeTransferLocked(tr)

@@ -1,12 +1,9 @@
-import type { Snapshot, TransferPayload } from '../api/generated/types.gen';
+import type { TransferDto, TransferPayload } from '../api/generated/types.gen';
 
-function payloadToSnapshot(p: TransferPayload, existing: Snapshot): Snapshot {
-  const updatedIso =
-    p.updated_at > 0
-      ? new Date(p.updated_at > 1e12 ? p.updated_at : p.updated_at * 1000).toISOString()
-      : existing.updated_at;
+function payloadToSnapshot(p: TransferPayload, existing: TransferDto): TransferDto {
+  const updatedIso = p.updated_at || existing.updated_at;
 
-  const snap: Snapshot = {
+  const snap: TransferDto = {
     ...existing,
     state: p.state,
     size: p.size,
@@ -28,9 +25,9 @@ function payloadToSnapshot(p: TransferPayload, existing: Snapshot): Snapshot {
  * Never prepends or reorders — the server owns list membership, order, and counts.
  */
 export function patchTickPayloads(
-  list: Snapshot[],
+  list: TransferDto[],
   ticks: Array<TransferPayload> | null | undefined,
-): Snapshot[] {
+): TransferDto[] {
   if (!ticks || ticks.length === 0 || list.length === 0) {
     return list;
   }

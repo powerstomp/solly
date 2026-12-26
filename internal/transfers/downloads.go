@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/powerstomp/solly/internal/dlpath"
@@ -25,9 +26,9 @@ type DownloadRequest struct {
 }
 
 // EnqueueDownload registers a download and sends QueueUpload when online.
-func (m *Manager) EnqueueDownload(ctx context.Context, req DownloadRequest) (Snapshot, error) {
+func (m *Manager) EnqueueDownload(ctx context.Context, req DownloadRequest) (TransferDTO, error) {
 	if req.Username == "" || req.VirtPath == "" {
-		return Snapshot{}, ErrInvalidRequest
+		return TransferDTO{}, ErrInvalidRequest
 	}
 
 	m.mu.Lock()
@@ -43,13 +44,13 @@ func (m *Manager) EnqueueDownload(ctx context.Context, req DownloadRequest) (Sna
 
 	destRel, err := dlpath.ExpandRelPath(tmpl, req.Username, req.VirtPath, req.DestSubdir)
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+		return TransferDTO{}, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
 	var alreadyComplete bool
 	if req.Size > 0 && !req.Paused {
 		alreadyComplete, err = storage.existsWithSize(destRel, req.Size)
 		if err != nil {
-			return Snapshot{}, err
+			return TransferDTO{}, err
 		}
 	}
 	localPath := storage.displayPath(destRel)
@@ -111,6 +112,113 @@ func (m *Manager) EnqueueDownload(ctx context.Context, req DownloadRequest) (Sna
 	return snap, nil
 }
 
+var downloadRetryBackoff = []time.Duration{15 * time.Second, 60 * time.Second}
+
+type dlFailAction uint8
+
+const (
+	dlFailErrored dlFailAction = iota
+	dlFailWaitPeer
+	dlFailRetryLater
+)
+
+func classifyDownloadErr(err error, msg string) dlFailAction {
+	if errors.Is(err, ErrUserOffline) {
+		return dlFailWaitPeer
+	}
+	if err != nil {
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return dlFailRetryLater
+		}
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+			errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+			return dlFailRetryLater
+		}
+	}
+	switch msg {
+	case "upload failed", "connection timeout", ReasonPendingShutdown:
+		return dlFailRetryLater
+	default:
+		return dlFailErrored
+	}
+}
+
+func (m *Manager) cancelRetryLocked(tr *Transfer) {
+	tr.retryGen++
+	if tr.retryTimer != nil {
+		tr.retryTimer.Stop()
+		tr.retryTimer = nil
+	}
+}
+
+// OfflineWaitingUsers returns unique usernames with downloads paused for "user offline".
+func (m *Manager) OfflineWaitingUsers() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	seen := make(map[string]struct{})
+	var out []string
+	for _, tr := range m.byID {
+		if tr.Dir == DirDownload && tr.State == StatePaused && tr.Err == "user offline" {
+			if _, ok := seen[tr.Username]; !ok {
+				seen[tr.Username] = struct{}{}
+				out = append(out, tr.Username)
+			}
+		}
+	}
+	return out
+}
+
+func (m *Manager) failOrRetryDownloadLocked(tr *Transfer, err error, msg string) (transitionResult, string) {
+	m.cleanupSessionLocked(tr)
+	m.cancelRetryLocked(tr)
+
+	switch classifyDownloadErr(err, msg) {
+	case dlFailWaitPeer:
+		return m.transitionLocked(tr, StatePaused, "user offline"), tr.Username
+	case dlFailRetryLater:
+		if m.online && tr.retryAttempts < len(downloadRetryBackoff) {
+			delay := downloadRetryBackoff[tr.retryAttempts]
+			tr.retryAttempts++
+			gen := tr.retryGen
+			tr.retryTimer = time.AfterFunc(delay, func() {
+				m.runScheduledDownloadRetry(tr, gen)
+			})
+			return m.transitionLocked(tr, StateQueued, msg), ""
+		}
+	}
+	return m.transitionLocked(tr, StateErrored, msg), ""
+}
+
+func (m *Manager) runScheduledDownloadRetry(tr *Transfer, gen uint64) {
+	m.mu.Lock()
+	if tr.retryGen != gen || tr.State != StateQueued || tr.session != nil || !m.online {
+		m.mu.Unlock()
+		return
+	}
+	tr.retryTimer = nil
+	m.mu.Unlock()
+
+	m.spawnAsync(func(bgCtx context.Context) {
+		m.dispatchDownloadRequest(bgCtx, tr)
+	})
+}
+
+func (m *Manager) notifyWatchUser(username string) {
+	if username == "" {
+		return
+	}
+	m.mu.RLock()
+	hook := m.deps.OnWatchUser
+	m.mu.RUnlock()
+	if hook == nil {
+		return
+	}
+	m.spawnAsync(func(bgCtx context.Context) {
+		hook(bgCtx, username)
+	})
+}
+
 func (m *Manager) dispatchDownloadRequest(ctx context.Context, tr *Transfer) {
 	m.mu.Lock()
 	if tr.State != StateQueued {
@@ -136,16 +244,18 @@ func (m *Manager) dispatchDownloadRequest(ctx context.Context, tr *Transfer) {
 	if err := sender.SendQueueUpload(ctx, username, virtPath); err != nil {
 		m.mu.Lock()
 		var (
-			changed bool
-			res     transitionResult
+			changed   bool
+			res       transitionResult
+			watchUser string
 		)
 		if tr.isQueuedLocally() {
-			res = m.transitionLocked(tr, StateErrored, err.Error())
+			res, watchUser = m.failOrRetryDownloadLocked(tr, err, err.Error())
 			changed = true
 		}
 		m.mu.Unlock()
 		if changed {
 			m.finishTransition(ctx, res, false)
+			m.notifyWatchUser(watchUser)
 		}
 	}
 }
@@ -171,6 +281,8 @@ func (m *Manager) ResumeDownload(ctx context.Context, id string) error {
 		m.mu.Unlock()
 		return nil
 	}
+	tr.retryAttempts = 0
+	m.cancelRetryLocked(tr)
 	res := m.transitionLocked(tr, StateQueued, "")
 	shouldDispatch := m.online
 	m.mu.Unlock()
@@ -187,6 +299,11 @@ func (m *Manager) ResumeDownload(ctx context.Context, id string) error {
 // RetryDownload retries a paused or errored download.
 func (m *Manager) RetryDownload(ctx context.Context, id string) error {
 	return m.ResumeDownload(ctx, id)
+}
+
+// RetryErroredDownloads retries errored downloads matching optional userQuery and returns how many were re-queued.
+func (m *Manager) RetryErroredDownloads(ctx context.Context, userQuery string) int {
+	return m.retryErroredByDir(ctx, DirDownload, userQuery)
 }
 
 // RemoveDownload cancels and removes a download from memory and persistent storage.
@@ -281,15 +398,20 @@ func (m *Manager) HandleUploadDenied(ctx context.Context, username, virtPath, re
 		return
 	}
 
-	m.cleanupSessionLocked(tr)
-	nextState := StateErrored
+	var res transitionResult
 	if reason == ReasonTooManyFiles || reason == ReasonTooManyMegabytes || strings.HasPrefix(reason, "User limit of") {
-		nextState = StateQueued
+		m.cleanupSessionLocked(tr)
+		m.cancelRetryLocked(tr)
+		res = m.transitionLocked(tr, StateQueued, reason)
+		m.mu.Unlock()
+		m.finishTransition(ctx, res, false)
+		return
 	}
-	res := m.transitionLocked(tr, nextState, reason)
+	res, watchUser := m.failOrRetryDownloadLocked(tr, nil, reason)
 	m.mu.Unlock()
 
 	m.finishTransition(ctx, res, false)
+	m.notifyWatchUser(watchUser)
 }
 
 // HandleUploadFailed processes a peer UploadFailed message for one of our downloads.
@@ -300,10 +422,11 @@ func (m *Manager) HandleUploadFailed(ctx context.Context, username, virtPath str
 		m.mu.Unlock()
 		return
 	}
-	res := m.transitionLocked(tr, StateErrored, "upload failed")
+	res, watchUser := m.failOrRetryDownloadLocked(tr, nil, "upload failed")
 	m.mu.Unlock()
 
 	m.finishTransition(ctx, res, false)
+	m.notifyWatchUser(watchUser)
 }
 
 // HandleIncomingFileConn reads the 4-byte FileTransferInit token on an incoming "F" socket
@@ -417,20 +540,23 @@ func (m *Manager) beginDownloadStream(ctx context.Context, tr *Transfer, conn ne
 func (m *Manager) finishDownloadError(ctx context.Context, tr *Transfer, conn net.Conn, err error) {
 	m.mu.Lock()
 	var (
-		changed bool
-		res     transitionResult
+		changed   bool
+		res       transitionResult
+		watchUser string
 	)
 	if tr.State != StatePaused && tr.session != nil && tr.session.activeConn == conn {
 		if errors.Is(err, context.Canceled) {
+			m.cancelRetryLocked(tr)
 			res = m.transitionLocked(tr, StatePaused, "")
 		} else {
-			res = m.transitionLocked(tr, StateErrored, err.Error())
+			res, watchUser = m.failOrRetryDownloadLocked(tr, err, err.Error())
 		}
 		changed = true
 	}
 	m.mu.Unlock()
 	if changed {
 		m.finishTransition(ctx, res, false)
+		m.notifyWatchUser(watchUser)
 	}
 }
 
@@ -554,10 +680,11 @@ func (m *Manager) failDownloadStream(ctx context.Context, tr *Transfer, conn net
 		m.mu.Unlock()
 		return
 	}
-	res := m.transitionLocked(tr, StateErrored, errMsg)
+	res, watchUser := m.failOrRetryDownloadLocked(tr, nil, errMsg)
 	m.mu.Unlock()
 
 	m.finishTransition(ctx, res, false)
+	m.notifyWatchUser(watchUser)
 }
 
 func (m *Manager) handleAwaitingTimeout(tr *Transfer, token uint32) {
@@ -567,11 +694,20 @@ func (m *Manager) handleAwaitingTimeout(tr *Transfer, token uint32) {
 		return
 	}
 	dir := tr.Dir
-	res := m.transitionLocked(tr, StateErrored, "connection timeout")
+	var (
+		res       transitionResult
+		watchUser string
+	)
+	if dir == DirDownload {
+		res, watchUser = m.failOrRetryDownloadLocked(tr, nil, "connection timeout")
+	} else {
+		res = m.transitionLocked(tr, StateErrored, "connection timeout")
+	}
 	m.mu.Unlock()
 
 	ctx := context.Background()
 	m.finishTransition(ctx, res, false)
+	m.notifyWatchUser(watchUser)
 	if dir == DirUpload {
 		m.scheduleUploads(ctx)
 	}

@@ -8,6 +8,7 @@
   import LoaderCircle from '@lucide/svelte/icons/loader-circle';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import X from '@lucide/svelte/icons/x';
+  import FilenameText from '$lib/components/FilenameText.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import ModalDialog from '$lib/components/ModalDialog.svelte';
   import { unwrap } from '$lib/api/client';
@@ -100,7 +101,7 @@
 
   function hitsToRemoteFiles(hits: SearchFolderFileDto[]): RemoteFileDto[] {
     return hits.map((h) => ({
-      name: h.filename,
+      filename: h.filename,
       ext: h.ext,
       size: h.size,
       duration: h.duration ?? 0,
@@ -118,7 +119,7 @@
       for (const f of sec.files) {
         const ext = f.ext.toLowerCase();
         if (pref.size === 0 || !AUDIO_EXTS.has(ext) || pref.has(ext)) {
-          selectedKeys.add(selKey(sec.path, f.name));
+          selectedKeys.add(selKey(sec.path, f.filename));
         }
       }
     }
@@ -142,12 +143,12 @@
       const res = await unwrap(
         browseUserFolder({
           path: { username: user },
-          query: { path },
+          query: { dir: path },
           signal,
         }),
       );
       return {
-        path: res.path || path,
+        path: res.dir || path,
         relativePath,
         isRoot,
         files: res.files ?? [],
@@ -281,7 +282,7 @@
     let bytes = 0;
     for (const sec of sections) {
       for (const f of sec.files) {
-        if (selectedKeys.has(selKey(sec.path, f.name))) {
+        if (selectedKeys.has(selKey(sec.path, f.filename))) {
           count += 1;
           bytes += f.size;
         }
@@ -301,14 +302,14 @@
 
   function isSectionSelected(sec: FolderSection): boolean {
     return (
-      sec.files.length > 0 && sec.files.every((f) => selectedKeys.has(selKey(sec.path, f.name)))
+      sec.files.length > 0 && sec.files.every((f) => selectedKeys.has(selKey(sec.path, f.filename)))
     );
   }
 
   function toggleSection(sec: FolderSection): void {
     const allChecked = isSectionSelected(sec);
     for (const f of sec.files) {
-      const k = selKey(sec.path, f.name);
+      const k = selKey(sec.path, f.filename);
       if (allChecked) selectedKeys.delete(k);
       else selectedKeys.add(k);
     }
@@ -317,7 +318,7 @@
   function selectAll(): void {
     for (const sec of sections) {
       for (const f of sec.files) {
-        selectedKeys.add(selKey(sec.path, f.name));
+        selectedKeys.add(selKey(sec.path, f.filename));
       }
     }
   }
@@ -332,7 +333,7 @@
       for (const f of sec.files) {
         const ext = f.ext.toLowerCase();
         if (!AUDIO_EXTS.has(ext) || ext === extTarget) {
-          selectedKeys.add(selKey(sec.path, f.name));
+          selectedKeys.add(selKey(sec.path, f.filename));
         }
       }
     }
@@ -345,7 +346,7 @@
       const res = await unwrap(
         browseUserChildren({
           path: { username },
-          query: { path: resolvedPath },
+          query: { dir: resolvedPath },
         }),
       );
       const seen = new Set(sections.map((s) => s.path.toLowerCase()));
@@ -370,7 +371,7 @@
           for (const f of sec.files) {
             const ext = f.ext.toLowerCase();
             if (pref.size === 0 || !AUDIO_EXTS.has(ext) || pref.has(ext)) {
-              selectedKeys.add(selKey(sec.path, f.name));
+              selectedKeys.add(selKey(sec.path, f.filename));
             }
           }
         }
@@ -399,7 +400,7 @@
     const manual = destSubdir.trim().replaceAll('\\', '/').replace(/\/+$/, '');
     const rootName = manual || leafName(resolvedPath);
     const childSecs = sections.filter(
-      (s) => !s.isRoot && s.files.some((f) => selectedKeys.has(selKey(s.path, f.name))),
+      (s) => !s.isRoot && s.files.some((f) => selectedKeys.has(selKey(s.path, f.filename))),
     );
     if (childSecs.length === 0) {
       return manual ? `Saves into ${manual}/` : 'Saves using default download path template';
@@ -423,7 +424,7 @@
       let partialError = '';
 
       for (const sec of sections) {
-        const chosen = sec.files.filter((f) => selectedKeys.has(selKey(sec.path, f.name)));
+        const chosen = sec.files.filter((f) => selectedKeys.has(selKey(sec.path, f.filename)));
         if (chosen.length === 0) continue;
         const secDest = sectionDestSubdir(sec);
         if (!sec.usingFallback) {
@@ -432,9 +433,9 @@
               downloadBrowseFolder({
                 path: { username },
                 body: {
-                  folder_path: sec.path,
+                  dir: sec.path,
                   recursive: false,
-                  files: chosen.map((f) => f.name),
+                  files: chosen.map((f) => f.filename),
                   ...(secDest ? { dest_subdir: secDest } : {}),
                 },
               }),
@@ -445,10 +446,10 @@
           }
         } else {
           for (const f of chosen) {
-            const hit = sec.fallbackHits.find((h) => h.filename === f.name);
+            const hit = sec.fallbackHits.find((h) => h.filename === f.filename);
             fallbackReqs.push({
               username,
-              virt_path: hit?.virt_path || joinVirtPath(sec.path, f.name),
+              virt_path: hit?.virt_path || joinVirtPath(sec.path, f.filename),
               size: f.size,
               ...(secDest ? { dest_subdir: secDest } : {}),
             });
@@ -630,26 +631,26 @@
                   </td>
                 </tr>
               {/if}
-              {#each sec.files as f (selKey(sec.path, f.name))}
-                {@const checked = selectedKeys.has(selKey(sec.path, f.name))}
+              {#each sec.files as f (selKey(sec.path, f.filename))}
+                {@const checked = selectedKeys.has(selKey(sec.path, f.filename))}
                 <tr class:unchecked={!checked}>
                   <td class="col-chk">
                     <input
                       type="checkbox"
                       {checked}
-                      aria-label="Select {f.name}"
-                      onchange={() => toggleFile(sec.path, f.name)}
+                      aria-label="Select {f.filename}"
+                      onchange={() => toggleFile(sec.path, f.filename)}
                     />
                   </td>
-                  <td class="col-name" title={f.name}>
+                  <td class="col-name" title={f.filename}>
                     <button
                       type="button"
                       class="name-toggle"
-                      onclick={() => toggleFile(sec.path, f.name)}
+                      onclick={() => toggleFile(sec.path, f.filename)}
                     >
                       <span class="name-cell">
-                        <FileTypeIcon ext={f.ext} name={f.name} />
-                        <span class="file-text">{f.name}</span>
+                        <FileTypeIcon ext={f.ext} name={f.filename} />
+                        <FilenameText name={f.filename} class="file-text" />
                       </span>
                     </button>
                   </td>

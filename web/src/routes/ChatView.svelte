@@ -234,17 +234,17 @@
   }
 
   useSseEvent('chat.message', (ev) => {
-    if (active?.kind === 'room' && active.name === ev.room) {
+    if (active?.kind === 'room' && active.name === ev.channel) {
       const stick = msgScroll.arrived.bottom;
       messagesRes.mutate({
         items: appendLiveMessage(messages, {
           id: ev.id,
           kind: 'room',
-          channel: ev.room,
+          channel: ev.channel,
           sender: ev.sender,
           body: ev.body,
           is_outgoing: ev.is_outgoing,
-          timestamp: new Date(ev.timestamp * 1000).toISOString(),
+          timestamp: ev.timestamp,
         }),
         hasMore,
       });
@@ -253,20 +253,20 @@
   });
 
   useSseEvent('pm.message', (ev) => {
-    if (!pmPeers.includes(ev.peer)) {
-      pmPeers = [ev.peer, ...pmPeers];
+    if (!pmPeers.includes(ev.channel)) {
+      pmPeers = [ev.channel, ...pmPeers];
     }
-    if (active?.kind === 'pm' && active.name === ev.peer) {
+    if (active?.kind === 'pm' && active.name === ev.channel) {
       const stick = msgScroll.arrived.bottom;
       messagesRes.mutate({
         items: appendLiveMessage(messages, {
           id: ev.id,
           kind: 'pm',
-          channel: ev.peer,
+          channel: ev.channel,
           sender: ev.sender,
           body: ev.body,
           is_outgoing: ev.is_outgoing,
-          timestamp: new Date(ev.timestamp * 1000).toISOString(),
+          timestamp: ev.timestamp,
         }),
         hasMore,
       });

@@ -8,6 +8,7 @@
   import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
   import SearchIcon from '@lucide/svelte/icons/search';
   import EmptyState from '$lib/components/EmptyState.svelte';
+  import FilenameText from '$lib/components/FilenameText.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import FolderGroupBlock from '$lib/components/FolderGroupBlock.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
@@ -271,7 +272,7 @@
                       <div class="mobile-file-info">
                         <span class="search-file-cell">
                           <FileTypeIcon ext={hit.ext} name={hit.filename} />
-                          <span class="mobile-file-name">{hit.filename}</span>
+                          <span class="mobile-file-name"><FilenameText name={hit.filename} /></span>
                           {#if hit.is_private && !fg.is_private}
                             <span class="badge" title="Private / buddy-only share">
                               <Lock size={10} />
@@ -314,7 +315,9 @@
                         <td class="col-file" title={hit.virt_path}>
                           <span class="search-file-cell">
                             <FileTypeIcon ext={hit.ext} name={hit.filename} />
-                            <span class="search-file-name">{hit.filename}</span>
+                            <span class="search-file-name"
+                              ><FilenameText name={hit.filename} /></span
+                            >
                             {#if hit.is_private && !fg.is_private}
                               <span class="badge" title="Private / buddy-only share">
                                 <Lock size={10} />
@@ -397,9 +400,8 @@
   }
 
   .search-file-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    display: inline-flex;
+    min-width: 0;
   }
 
   .row-dl-btn {
@@ -490,8 +492,7 @@
   .mobile-file-name {
     font-size: 13px;
     font-weight: 500;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    display: inline-flex;
+    min-width: 0;
   }
 </style>

@@ -180,7 +180,7 @@
   );
 
   useSseEvent('search.updated', (ev) => {
-    if (ev.search_id === activeId) {
+    if (ev.id === activeId) {
       const isEmpty =
         uiPrefs.searchLayout === 'grouped' ? userGroups.length === 0 : flatRows.length === 0;
       const isAtTop = sv.offset === 0 && resultsAtTop;
@@ -480,7 +480,7 @@
 
   let flatRows = $derived(flatRes.current?.items ?? []);
   let flatTotalHits = $derived(flatRes.current?.total ?? 0);
-  let userGroups = $derived(groupedRes.current?.users ?? []);
+  let userGroups = $derived(groupedRes.current?.items ?? []);
   let allUsersCollapsed = $derived(
     userGroups.length > 0 && userGroups.every((ug) => collapsedUsers.has(ug.username)),
   );

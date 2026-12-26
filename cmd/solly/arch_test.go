@@ -172,6 +172,36 @@ func TestAPIStructAndHandlerConventionsCatchesViolations(t *testing.T) {
 			wantSubstr: "omitempty on response bool",
 		},
 		{
+			name:       "query param named query",
+			pkg:        "internal/api",
+			src:        "package api\ntype BadInput struct { Q string `query:\"query\"` }",
+			wantSubstr: `query:"q"`,
+		},
+		{
+			name:       "deprecated folder_path json tag",
+			pkg:        "internal/api",
+			src:        "package api\ntype BadDTO struct { FolderPath string `json:\"folder_path\"` }",
+			wantSubstr: "folder_path",
+		},
+		{
+			name:       "deprecated search_id json tag",
+			pkg:        "internal/events",
+			src:        "package events\ntype BadPayload struct { SearchID string `json:\"search_id\"` }",
+			wantSubstr: "search_id",
+		},
+		{
+			name:       "bare string State field",
+			pkg:        "internal/api",
+			src:        "package api\ntype BadDTO struct { State string `json:\"state\"` }",
+			wantSubstr: "bare string for State",
+		},
+		{
+			name:       "int64 timestamp in events",
+			pkg:        "internal/events",
+			src:        "package events\ntype BadPayload struct { Timestamp int64 `json:\"timestamp\"` }",
+			wantSubstr: "time.Time",
+		},
+		{
 			name:       "nil slice composite literal guard",
 			pkg:        "internal/api",
 			src:        "package api\nfunc f(xs []string) { if xs == nil { xs = []string{} } }",
@@ -231,11 +261,6 @@ func collectAPIConventionViolations(rel string, fset *token.FileSet, file *ast.F
 	boolOmitAllow := map[string]bool{
 		"WishlistDTO.Deleted": true,
 	}
-	configEnumAllow := map[string]bool{
-		"ConfigView.AutoBuddyOnDownload":          true,
-		"ConfigUpdateRequest.AutoBuddyOnDownload": true,
-		"ConfigPatchRequest.AutoBuddyOnDownload":  true,
-	}
 
 	var violations []string
 	ast.Inspect(file, func(n ast.Node) bool {
@@ -246,7 +271,7 @@ func collectAPIConventionViolations(rel string, fset *token.FileSet, file *ast.F
 			}
 			typeName := ts.Name.Name
 			isInput := strings.HasSuffix(typeName, "Request") || strings.Contains(typeName, "Input")
-			violations = append(violations, checkAPIStruct(fset, typeName, st, isInput, boolOmitAllow, configEnumAllow)...)
+			violations = append(violations, checkAPIStruct(rel, fset, typeName, st, isInput, boolOmitAllow)...)
 		}
 		if rel == "internal/api" {
 			if ifs, ok := n.(*ast.IfStmt); ok && isNilSliceInitGuard(ifs) {
@@ -260,37 +285,37 @@ func collectAPIConventionViolations(rel string, fset *token.FileSet, file *ast.F
 }
 
 func checkAPIStruct(
+	rel string,
 	fset *token.FileSet,
 	typeName string,
 	st *ast.StructType,
 	isInput bool,
 	boolOmitAllow map[string]bool,
-	configEnumAllow map[string]bool,
 ) []string {
 	if st == nil || st.Fields == nil {
 		return nil
 	}
 	var out []string
 	for _, field := range st.Fields.List {
-		out = append(out, checkAPIStructField(fset, typeName, field, isInput, boolOmitAllow, configEnumAllow)...)
+		out = append(out, checkAPIStructField(rel, fset, typeName, field, isInput, boolOmitAllow)...)
 		if nested, ok := field.Type.(*ast.StructType); ok {
 			nestedName := typeName
 			if len(field.Names) > 0 {
 				nestedName += "." + field.Names[0].Name
 			}
-			out = append(out, checkAPIStruct(fset, nestedName, nested, isInput, boolOmitAllow, configEnumAllow)...)
+			out = append(out, checkAPIStruct(rel, fset, nestedName, nested, isInput, boolOmitAllow)...)
 		}
 	}
 	return out
 }
 
 func checkAPIStructField(
+	rel string,
 	fset *token.FileSet,
 	typeName string,
 	field *ast.Field,
 	isInput bool,
 	boolOmitAllow map[string]bool,
-	configEnumAllow map[string]bool,
 ) []string {
 	var out []string
 	pos := fset.Position(field.Pos())
@@ -318,8 +343,24 @@ func checkAPIStructField(
 	if isTime(field.Type) && hasOmitEmpty {
 		out = append(out, pos.String()+" ("+key+") uses time.Time with omitempty; use omitzero instead")
 	}
-	if jsonTag != "" && jsonTag != "-" && hasEnum && isBareString(field.Type) && !configEnumAllow[key] {
+	if jsonTag != "" && jsonTag != "-" && hasEnum && isBareString(field.Type) {
 		out = append(out, pos.String()+" ("+key+") uses bare string with enum tag; use a named Go string enum type")
+	}
+	if tag.Get("query") == "query" {
+		out = append(out, pos.String()+" ("+key+`) uses query:"query"; use query:"q"`)
+	}
+	jsonName, _, _ := strings.Cut(jsonTag, ",")
+	if jsonName == "folder_path" {
+		out = append(out, pos.String()+" ("+key+") uses deprecated json key folder_path; use dir")
+	}
+	if jsonName == "search_id" && rel == "internal/events" {
+		out = append(out, pos.String()+" ("+key+") uses deprecated json key search_id; use id")
+	}
+	if fieldName == "State" && jsonTag != "" && jsonTag != "-" && isBareString(field.Type) {
+		out = append(out, pos.String()+" ("+key+") uses bare string for State; use a named Go enum type")
+	}
+	if (fieldName == "Timestamp" || fieldName == "UpdatedAt") && jsonTag != "" && jsonTag != "-" && !isTime(field.Type) {
+		out = append(out, pos.String()+" ("+key+") should use time.Time (RFC3339), not unix integer/string")
 	}
 	if !isInput && jsonTag != "" && jsonTag != "-" && hasOmitEmpty {
 		if _, isSlice := field.Type.(*ast.ArrayType); isSlice {

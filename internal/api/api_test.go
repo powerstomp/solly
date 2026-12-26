@@ -207,7 +207,7 @@ func (s *stubSearch) GroupedResults(_ context.Context, id string, q SearchResult
 		TotalFolders: 1,
 		Offset:       q.Offset,
 		Limit:        q.Limit,
-		Users: []SearchUserGroupDTO{{
+		Items: []SearchUserGroupDTO{{
 			Username:      "alice",
 			SlotAvailable: true,
 			FolderCount:   1,
@@ -337,8 +337,8 @@ func (s *stubBrowse) CloseCached(_ context.Context, _ string) bool {
 
 func (s *stubBrowse) GetFolder(_ context.Context, _ string, folderPath string) (BrowseFolderDTO, error) {
 	return BrowseFolderDTO{
-		Path:  folderPath,
-		Files: []RemoteFileDTO{{Name: "01.flac", Ext: "flac", Size: 2048}},
+		Dir:   folderPath,
+		Files: []RemoteFileDTO{{Filename: "01.flac", Ext: "flac", Size: 2048}},
 	}, nil
 }
 
@@ -346,9 +346,9 @@ func (s *stubBrowse) SearchTree(_ context.Context, username, query string, _ int
 	return BrowseSearchDTO{
 		Username: username,
 		Query:    query,
-		Matches: []BrowseSearchHitDTO{{
-			FolderPath: `music\album`,
-			File:       RemoteFileDTO{Name: "01.flac", Ext: "flac", Size: 2048},
+		Items: []BrowseSearchHitDTO{{
+			Dir:  `music\album`,
+			File: RemoteFileDTO{Filename: "01.flac", Ext: "flac", Size: 2048},
 		}},
 	}, nil
 }
@@ -358,8 +358,8 @@ func (s *stubBrowse) GetTree(_ context.Context, username, _ string, _ bool) (Bro
 		Username:  username,
 		FetchedAt: time.Now(),
 		Folders: []BrowseFolderDTO{{
-			Path:  `music\album`,
-			Files: []RemoteFileDTO{{Name: "01.flac", Ext: "flac", Size: 2048}},
+			Dir:   `music\album`,
+			Files: []RemoteFileDTO{{Filename: "01.flac", Ext: "flac", Size: 2048}},
 		}},
 	}, nil
 }
@@ -369,7 +369,7 @@ func (s *stubBrowse) GetChildren(_ context.Context, username, parentPath string,
 		return BrowseChildrenDTO{
 			Username:   username,
 			FetchedAt:  time.Now(),
-			Path:       "",
+			Dir:        "",
 			Subfolders: []string{"music"},
 			Files:      []RemoteFileDTO{},
 		}, nil
@@ -377,9 +377,9 @@ func (s *stubBrowse) GetChildren(_ context.Context, username, parentPath string,
 	return BrowseChildrenDTO{
 		Username:   username,
 		FetchedAt:  time.Now(),
-		Path:       parentPath,
+		Dir:        parentPath,
 		Subfolders: []string{parentPath + `\album`},
-		Files:      []RemoteFileDTO{{Name: "01.flac", Ext: "flac", Size: 2048}},
+		Files:      []RemoteFileDTO{{Filename: "01.flac", Ext: "flac", Size: 2048}},
 	}, nil
 }
 
@@ -387,17 +387,17 @@ func (s *stubBrowse) RefreshTree(_ context.Context, _ string) error {
 	return nil
 }
 
-func (s *stubBrowse) DownloadFolder(ctx context.Context, username string, req DownloadFolderRequest) ([]transfers.Snapshot, error) {
+func (s *stubBrowse) DownloadFolder(ctx context.Context, username string, req DownloadFolderRequest) ([]transfers.TransferDTO, error) {
 	snap, err := s.tm.EnqueueDownload(ctx, transfers.DownloadRequest{
 		Username:   username,
-		VirtPath:   req.FolderPath + `\01.flac`,
+		VirtPath:   req.Dir + `\01.flac`,
 		DestSubdir: req.DestSubdir,
 		Size:       2048,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return []transfers.Snapshot{snap}, nil
+	return []transfers.TransferDTO{snap}, nil
 }
 
 type stubChat struct {
@@ -742,7 +742,7 @@ func TestRESTEndpointsAndOpenAPI(t *testing.T) {
 
 	// Browse & folder download -> creates transfer in TransferManager.
 	resp = doJSON(t, http.MethodPost, srv.URL+"/api/v1/browse/alice/download-folder", "", DownloadFolderRequest{
-		FolderPath: `music\album`,
+		Dir: `music\album`,
 	})
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated {
@@ -751,7 +751,7 @@ func TestRESTEndpointsAndOpenAPI(t *testing.T) {
 
 	resp = doJSON(t, http.MethodGet, srv.URL+"/api/v1/transfers/download", "", nil)
 	var dlList struct {
-		Items []transfers.Snapshot `json:"items"`
+		Items []transfers.TransferDTO `json:"items"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&dlList)
 	_ = resp.Body.Close()
@@ -780,7 +780,7 @@ func TestRESTEndpointsAndOpenAPI(t *testing.T) {
 
 	resp = doJSON(t, http.MethodGet, srv.URL+"/api/v1/transfers/download?q=caro&grouped=false&limit=1&offset=0", "", nil)
 	var dlFiltered struct {
-		Items          []transfers.Snapshot          `json:"items"`
+		Items          []transfers.TransferDTO       `json:"items"`
 		Total          int                           `json:"total"`
 		TotalUsers     int                           `json:"total_users"`
 		Counts         transfers.TransferStateCounts `json:"counts"`
@@ -890,7 +890,7 @@ func TestSSEEventStream(t *testing.T) {
 			if strings.Contains(line, "search.updated") {
 				sawSearch = true
 			}
-			if strings.Contains(line, `"search_id":"s1"`) {
+			if strings.Contains(line, `"id":"s1"`) {
 				sawSearchID = true
 			}
 			if strings.Contains(line, "config.updated") {
@@ -934,7 +934,7 @@ func TestPatchConfigAndBrowseChildren(t *testing.T) {
 	}
 
 	// GET /api/v1/browse/{username}/children
-	childReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/api/v1/browse/alice/children?path=music", nil)
+	childReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/api/v1/browse/alice/children?dir=music", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1037,7 +1037,7 @@ func TestDebugPprofSecurityGateAndBrowseEndpoints(t *testing.T) {
 		t.Fatalf("GET /api/v1/browse unexpected: status=%d items=%+v", resp.StatusCode, listed.Items)
 	}
 
-	resp = doJSON(t, http.MethodGet, srv.URL+"/api/v1/browse/alice/folder?path=music%5Calbum", "pprof-secret", nil)
+	resp = doJSON(t, http.MethodGet, srv.URL+"/api/v1/browse/alice/folder?dir=music%5Calbum", "pprof-secret", nil)
 	var folder BrowseFolderDTO
 	_ = json.NewDecoder(resp.Body).Decode(&folder)
 	_ = resp.Body.Close()
@@ -1049,7 +1049,7 @@ func TestDebugPprofSecurityGateAndBrowseEndpoints(t *testing.T) {
 	var bsearch BrowseSearchDTO
 	_ = json.NewDecoder(resp.Body).Decode(&bsearch)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || len(bsearch.Matches) != 1 {
+	if resp.StatusCode != http.StatusOK || len(bsearch.Items) != 1 {
 		t.Fatalf("GET /api/v1/browse/alice/search unexpected: status=%d body=%+v", resp.StatusCode, bsearch)
 	}
 
@@ -1106,7 +1106,7 @@ func TestGetTransferEndpoint(t *testing.T) {
 
 	// Live hit
 	resp := doJSON(t, http.MethodGet, srv.URL+"/api/v1/transfers/download/"+enq.ID, "", nil)
-	var gotTx transfers.Snapshot
+	var gotTx transfers.TransferDTO
 	_ = json.NewDecoder(resp.Body).Decode(&gotTx)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || gotTx.ID != enq.ID || gotTx.Direction != events.TransferDirDownload {
@@ -1115,7 +1115,7 @@ func TestGetTransferEndpoint(t *testing.T) {
 
 	// Cold store fallback
 	resp = doJSON(t, http.MethodGet, srv.URL+"/api/v1/transfers/download/"+coldID, "", nil)
-	var gotCold transfers.Snapshot
+	var gotCold transfers.TransferDTO
 	_ = json.NewDecoder(resp.Body).Decode(&gotCold)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || gotCold.ID != coldID || gotCold.LocalPath != "/tmp/cold (1).flac" || gotCold.StateName != events.TransferStateCompleted {

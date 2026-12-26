@@ -23,7 +23,7 @@ type listTransfersInput struct {
 
 type listTransfersOutput struct {
 	Body struct {
-		Items          []transfers.Snapshot          `json:"items"`
+		Items          []transfers.TransferDTO       `json:"items"`
 		Total          int                           `json:"total"`
 		TotalUsers     int                           `json:"total_users"`
 		Counts         transfers.TransferStateCounts `json:"counts"`
@@ -43,7 +43,7 @@ type enqueueDownloadInput struct {
 }
 
 type transferOutput struct {
-	Body transfers.Snapshot
+	Body transfers.TransferDTO
 }
 
 type transferIDInput struct {
@@ -62,6 +62,19 @@ type clearTransfersInput struct {
 	Body      struct {
 		States []events.TransferState `json:"states,omitempty" enum:"queued,transferring,paused,completed,errored"`
 		User   string                 `json:"user,omitempty"`
+	}
+}
+
+type retryErroredInput struct {
+	Direction events.TransferDirection `path:"direction" enum:"download,upload"`
+	Body      struct {
+		User string `json:"user,omitempty"`
+	}
+}
+
+type retryErroredOutput struct {
+	Body struct {
+		Retried int `json:"retried"`
 	}
 }
 
@@ -86,11 +99,13 @@ type listChatMessagesOutput struct {
 	}
 }
 
+type chatMessageBody struct {
+	Body string `json:"body" minLength:"1"`
+}
+
 type sayRoomInput struct {
 	Room string `path:"room" minLength:"1"`
-	Body struct {
-		Body string `json:"body" minLength:"1"`
-	}
+	Body chatMessageBody
 }
 
 type chatMessageOutput struct {
@@ -106,9 +121,7 @@ type listPMsInput struct {
 
 type sendPMInput struct {
 	Username string `path:"username" minLength:"1"`
-	Body     struct {
-		Body string `json:"body" minLength:"1"`
-	}
+	Body     chatMessageBody
 }
 
 type searchChatInput struct {
@@ -317,6 +330,28 @@ func registerTransferRoutes(api huma.API, deps Dependencies) {
 			return nil, mapErr(err)
 		}
 		return okStatus(), nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "retry-errored-transfers",
+		Method:      http.MethodPost,
+		Path:        "/api/v1/transfers/{direction}/retry-errored",
+		Summary:     "Retry errored transfers matching optional username filter",
+		Errors:      []int{http.StatusServiceUnavailable},
+		Tags:        []string{"Transfers"},
+	}, func(ctx context.Context, in *retryErroredInput) (*retryErroredOutput, error) {
+		if deps.Transfers == nil {
+			return nil, mapErr(ErrUnavailable)
+		}
+		var n int
+		if parseTransferDirection(in.Direction) == transfers.DirUpload {
+			n = deps.Transfers.RetryErroredUploads(ctx, in.Body.User)
+		} else {
+			n = deps.Transfers.RetryErroredDownloads(ctx, in.Body.User)
+		}
+		out := &retryErroredOutput{}
+		out.Body.Retried = n
+		return out, nil
 	})
 }
 

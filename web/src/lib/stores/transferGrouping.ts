@@ -1,4 +1,4 @@
-import type { Snapshot } from '../api/generated/types.gen';
+import type { TransferDto } from '../api/generated/types.gen';
 import { dirnameVirtPath } from '../utils/format';
 
 export interface TransferStateCounts {
@@ -13,7 +13,7 @@ export interface TransferFolderGroup {
   key: string;
   username: string;
   folder: string;
-  items: Snapshot[];
+  items: TransferDto[];
   totalSize: number;
   bytesDone: number;
   speedBps: number;
@@ -62,7 +62,9 @@ export function folderKey(username: string, folder: string): string {
   return `${username}\0${folder}`;
 }
 
-export function groupTransfersByUserAndFolder(items: ReadonlyArray<Snapshot>): TransferUserGroup[] {
+export function groupTransfersByUserAndFolder(
+  items: ReadonlyArray<TransferDto>,
+): TransferUserGroup[] {
   const userMap = new Map<
     string,
     {

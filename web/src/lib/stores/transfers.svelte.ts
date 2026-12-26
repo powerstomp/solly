@@ -6,12 +6,13 @@ import {
   pauseTransfer,
   removeTransfer,
   resumeTransfer,
+  retryErroredTransfers,
   retryTransfer,
 } from '../api/generated/sdk.gen';
 import type {
   EnqueueDownloadInputBody,
   ListTransfersOutputBody,
-  Snapshot,
+  TransferDto,
   TransferStateCounts,
 } from '../api/generated/types.gen';
 import { BusySet } from '../utils/busy.svelte';
@@ -47,8 +48,8 @@ function emptyStateCounts(): TransferStateCounts {
 }
 
 class TransfersStore {
-  downloads = $state.raw<Snapshot[]>([]);
-  uploads = $state.raw<Snapshot[]>([]);
+  downloads = $state.raw<TransferDto[]>([]);
+  uploads = $state.raw<TransferDto[]>([]);
   downloadCounts = $state<TransferStateCounts>(emptyStateCounts());
   uploadCounts = $state<TransferStateCounts>(emptyStateCounts());
   downloadTotal = $state<number>(0);
@@ -162,7 +163,7 @@ class TransfersStore {
     await this.refresh();
   }
 
-  async enqueue(req: EnqueueDownloadInputBody): Promise<Snapshot | null> {
+  async enqueue(req: EnqueueDownloadInputBody): Promise<TransferDto | null> {
     try {
       const snap = await unwrap(enqueueDownload({ body: req }));
       void daemonStatus.refresh().catch(() => {});
@@ -247,9 +248,33 @@ class TransfersStore {
     });
   }
 
+  async retryErrored(direction: TransferDto['direction'], userQuery?: string): Promise<void> {
+    const key = `${direction}:retry-errored`;
+    await this.clearingKeys.run(key, async () => {
+      try {
+        const user = userQuery?.trim() || undefined;
+        const res = await unwrap(
+          retryErroredTransfers({
+            path: { direction },
+            body: user ? { user } : {},
+          }),
+        );
+        void daemonStatus.refresh().catch(() => {});
+        await this.refresh();
+        if (res.retried > 0) {
+          toasts.success(`Retried ${res.retried} ${direction}${res.retried === 1 ? '' : 's'}`);
+        } else {
+          toasts.push(`No errored ${direction}s to retry`);
+        }
+      } catch (err) {
+        toasts.error(err instanceof Error ? err.message : 'Retry failed');
+      }
+    });
+  }
+
   async clear(
-    direction: Snapshot['direction'],
-    states?: Snapshot['state'][],
+    direction: TransferDto['direction'],
+    states?: TransferDto['state'][],
     userQuery?: string,
   ): Promise<void> {
     const clearKey = `${direction}:${(states ?? []).join(',')}`;

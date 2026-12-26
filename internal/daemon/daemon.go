@@ -238,6 +238,11 @@ func New(ctx context.Context, logger *slog.Logger, cfgPath string, cfg config.Co
 			Policy:              transferPolicyAdapter{d: d},
 			Store:               transferStoreAdapter{db: db},
 			OnDownloadLifecycle: d.handleDownloadLifecycle,
+			OnWatchUser: func(ctx context.Context, username string) {
+				if nm := d.currentNet(); nm != nil && nm.State() == slsk.StateOnline {
+					_ = nm.SendServer(ctx, &slsk.WatchUser{Username: username})
+				}
+			},
 		}),
 	)
 	// Start offline until server login completes so queued downloads don't
@@ -750,6 +755,11 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 						_ = nm.SendServer(ctx, &slsk.WatchUser{Username: p.Username})
 					}
 				}
+				if d.transferMgr != nil {
+					for _, u := range d.transferMgr.OfflineWaitingUsers() {
+						_ = nm.SendServer(ctx, &slsk.WatchUser{Username: u})
+					}
+				}
 				for _, room := range cfg.AutoJoinRooms {
 					if strings.TrimSpace(room) != "" {
 						_ = nm.SendServer(ctx, &slsk.JoinRoom{RoomName: room})
@@ -775,7 +785,7 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 		},
 
 		OnFileSearchResponse: func(username string, msg *slsk.FileSearchResponse) {
-			if d.bg.Closing() {
+			if d.bg.Closing() || d.policy.IsBanned(username) {
 				return
 			}
 			if sess, ok := d.searchMgr.GetByToken(msg.Token); ok && sess.Mode == search.ModeBuddy && !d.policy.IsBuddy(username) {
@@ -982,11 +992,12 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 			}
 			d.broker.Publish(events.TypeChatMessage, events.ChatMessagePayload{
 				ID:         id,
-				Room:       msg.RoomName,
+				Kind:       events.ChatKindRoom,
+				Channel:    msg.RoomName,
 				Sender:     msg.Username,
 				Body:       msg.Message,
 				IsOutgoing: msg.Username == d.snapshotConfig().Username,
-				Timestamp:  now.Unix(),
+				Timestamp:  now,
 			})
 		},
 
@@ -1017,13 +1028,14 @@ func (d *Daemon) slskHandlers() slsk.Handlers {
 			if err != nil {
 				d.log.Warn("persist private message", "err", err)
 			}
-			d.broker.Publish(events.TypePrivateMessage, events.PrivateMessagePayload{
+			d.broker.Publish(events.TypePrivateMessage, events.ChatMessagePayload{
 				ID:         id,
-				Peer:       msg.Username,
+				Kind:       events.ChatKindPM,
+				Channel:    msg.Username,
 				Sender:     msg.Username,
 				Body:       msg.Message,
 				IsOutgoing: false,
-				Timestamp:  ts.Unix(),
+				Timestamp:  ts,
 			})
 		},
 

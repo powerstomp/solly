@@ -154,12 +154,12 @@ type listHistoryOutput struct {
 }
 
 type deleteHistoryInput struct {
-	Query string `query:"query"`
+	Query string `query:"q"`
 }
 
 type browseInput struct {
 	Username string `path:"username" minLength:"1"`
-	Path     string `query:"path"`
+	Dir      string `query:"dir"`
 	Refresh  bool   `query:"refresh"`
 }
 
@@ -183,7 +183,7 @@ type listCachedBrowsesOutput struct {
 
 type browseFolderInput struct {
 	Username string `path:"username" minLength:"1"`
-	Path     string `query:"path" minLength:"1"`
+	Dir      string `query:"dir" minLength:"1"`
 }
 
 type browseFolderOutput struct {
@@ -207,7 +207,7 @@ type downloadFolderInput struct {
 
 type downloadFolderOutput struct {
 	Body struct {
-		Items []transfers.Snapshot `json:"items"`
+		Items []transfers.TransferDTO `json:"items"`
 	}
 }
 
@@ -483,7 +483,7 @@ func registerBrowseRoutes(api huma.API, deps Dependencies) {
 		if deps.Browse == nil {
 			return nil, mapErr(ErrUnavailable)
 		}
-		tree, err := deps.Browse.GetTree(ctx, in.Username, in.Path, in.Refresh)
+		tree, err := deps.Browse.GetTree(ctx, in.Username, in.Dir, in.Refresh)
 		if err != nil {
 			return nil, mapErr(err)
 		}
@@ -501,7 +501,7 @@ func registerBrowseRoutes(api huma.API, deps Dependencies) {
 		if deps.Browse == nil {
 			return nil, mapErr(ErrUnavailable)
 		}
-		folder, err := deps.Browse.GetFolder(ctx, in.Username, in.Path)
+		folder, err := deps.Browse.GetFolder(ctx, in.Username, in.Dir)
 		if err != nil {
 			return nil, mapErr(err)
 		}
@@ -513,6 +513,7 @@ func registerBrowseRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodGet,
 		Path:        "/api/v1/browse/{username}/search",
 		Summary:     "Search files inside a remote user's cached browse tree",
+		Errors:      []int{http.StatusNotFound, http.StatusServiceUnavailable},
 		Tags:        []string{"Browse"},
 	}, func(ctx context.Context, in *browseSearchInput) (*browseSearchOutput, error) {
 		if deps.Browse == nil {
@@ -530,12 +531,13 @@ func registerBrowseRoutes(api huma.API, deps Dependencies) {
 		Method:      http.MethodGet,
 		Path:        "/api/v1/browse/{username}/children",
 		Summary:     "List immediate child folders and files under a remote user's path",
+		Errors:      []int{http.StatusNotFound, http.StatusRequestEntityTooLarge, http.StatusServiceUnavailable, http.StatusGatewayTimeout},
 		Tags:        []string{"Browse"},
 	}, func(ctx context.Context, in *browseInput) (*browseChildrenOutput, error) {
 		if deps.Browse == nil {
 			return nil, mapErr(ErrUnavailable)
 		}
-		children, err := deps.Browse.GetChildren(ctx, in.Username, in.Path, in.Refresh)
+		children, err := deps.Browse.GetChildren(ctx, in.Username, in.Dir, in.Refresh)
 		if err != nil {
 			return nil, mapErr(err)
 		}

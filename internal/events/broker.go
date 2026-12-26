@@ -5,6 +5,7 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Type identifies a live daemon event emitted over SSE.
@@ -93,7 +94,7 @@ const (
 
 // SearchUpdatedPayload summarizes an outbound search update.
 type SearchUpdatedPayload struct {
-	SearchID         string     `json:"search_id"`
+	ID               string     `json:"id"`
 	WishlistID       string     `json:"wishlist_id,omitempty"`
 	Mode             SearchMode `json:"mode" enum:"global,room,buddy,user,wishlist"`
 	Token            uint32     `json:"token"`
@@ -118,7 +119,7 @@ type TransferPayload struct {
 	SpeedBps  uint64            `json:"speed_bps"`
 	QueuePos  uint32            `json:"queue_pos"`
 	Error     string            `json:"error,omitempty"`
-	UpdatedAt int64             `json:"updated_at"`
+	UpdatedAt time.Time         `json:"updated_at"`
 }
 
 // TransfersTickPayload carries the 1Hz coalesced transfer progress snapshot.
@@ -133,24 +134,23 @@ type TransfersTickPayload struct {
 	ErroredUploads   int               `json:"errored_uploads"`
 }
 
-// ChatMessagePayload notifies subscribers of a chatroom message.
-type ChatMessagePayload struct {
-	ID         int64  `json:"id"`
-	Room       string `json:"room"`
-	Sender     string `json:"sender"`
-	Body       string `json:"body"`
-	IsOutgoing bool   `json:"is_outgoing"`
-	Timestamp  int64  `json:"timestamp"`
-}
+// ChatKind distinguishes public chatroom messages from private messages.
+type ChatKind string
 
-// PrivateMessagePayload notifies subscribers of a private message.
-type PrivateMessagePayload struct {
-	ID         int64  `json:"id"`
-	Peer       string `json:"peer"`
-	Sender     string `json:"sender"`
-	Body       string `json:"body"`
-	IsOutgoing bool   `json:"is_outgoing"`
-	Timestamp  int64  `json:"timestamp"`
+const (
+	ChatKindRoom ChatKind = "room"
+	ChatKindPM   ChatKind = "pm"
+)
+
+// ChatMessagePayload notifies subscribers of a room or private chat message.
+type ChatMessagePayload struct {
+	ID         int64     `json:"id"`
+	Kind       ChatKind  `json:"kind" enum:"room,pm"`
+	Channel    string    `json:"channel"`
+	Sender     string    `json:"sender"`
+	Body       string    `json:"body"`
+	IsOutgoing bool      `json:"is_outgoing"`
+	Timestamp  time.Time `json:"timestamp"`
 }
 
 // ConnStatusPayload reports daemon connection state changes.

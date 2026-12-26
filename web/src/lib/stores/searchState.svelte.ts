@@ -132,7 +132,7 @@ export class SearchStateStore {
   constructor() {
     useSseEvent('search.updated', (ev) => {
       const list = this.sessionsRes.current;
-      const idx = list.findIndex((s) => s.id === ev.search_id);
+      const idx = list.findIndex((s) => s.id === ev.id);
       if (idx >= 0) {
         const next = list.slice();
         const prev = next[idx]!;
@@ -151,8 +151,8 @@ export class SearchStateStore {
         void this.sessionsRes.refetch();
       }
 
-      if (this.onSearchRoute && this.activeSearchId === ev.search_id) {
-        this.markSessionSeen(ev.search_id, ev.hit_count);
+      if (this.onSearchRoute && this.activeSearchId === ev.id) {
+        this.markSessionSeen(ev.id, ev.hit_count);
       }
     });
 
@@ -391,7 +391,7 @@ export class SearchStateStore {
 
   async removeHistory(query?: string): Promise<void> {
     try {
-      await unwrap(deleteSearchHistory(query ? { query: { query } } : undefined));
+      await unwrap(deleteSearchHistory(query ? { query: { q: query } } : undefined));
       await this.historyRes.refetch();
     } catch (err) {
       toasts.error(err instanceof Error ? err.message : 'Failed to delete history');

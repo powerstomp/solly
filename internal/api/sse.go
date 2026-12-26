@@ -23,7 +23,7 @@ func registerSSERoute(api huma.API, deps Dependencies) {
 		string(events.TypeTransfersTick):   events.TransfersTickPayload{},
 		string(events.TypeTransferState):   events.TransferPayload{},
 		string(events.TypeChatMessage):     events.ChatMessagePayload{},
-		string(events.TypePrivateMessage):  events.PrivateMessagePayload{},
+		string(events.TypePrivateMessage):  events.ChatMessagePayload{},
 		string(events.TypeConnStatus):      events.ConnStatusPayload{},
 		string(events.TypeSharesUpdated):   SharesSummary{},
 		string(events.TypeBrowseUpdated):   BrowseUpdatedEvent{},
@@ -121,11 +121,11 @@ func normalizeSSEPayload(ev events.Event) (any, bool) {
 		if !ok {
 			return nil, false
 		}
-		if p.SearchID == "" {
+		if p.ID == "" {
 			if fb, ok2 := coercePayload[struct {
 				SessionID string `json:"session_id"`
 			}](ev.Payload); ok2 && fb.SessionID != "" {
-				p.SearchID = fb.SessionID
+				p.ID = fb.SessionID
 			}
 		}
 		return p, true
@@ -133,10 +133,8 @@ func normalizeSSEPayload(ev events.Event) (any, bool) {
 		return coercePayload[events.TransfersTickPayload](ev.Payload)
 	case events.TypeTransferState:
 		return coercePayload[events.TransferPayload](ev.Payload)
-	case events.TypeChatMessage:
+	case events.TypeChatMessage, events.TypePrivateMessage:
 		return coercePayload[events.ChatMessagePayload](ev.Payload)
-	case events.TypePrivateMessage:
-		return coercePayload[events.PrivateMessagePayload](ev.Payload)
 	case events.TypeConnStatus:
 		return coercePayload[events.ConnStatusPayload](ev.Payload)
 	case events.TypeSharesUpdated:

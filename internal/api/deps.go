@@ -179,7 +179,7 @@ type ConfigUpdateRequest struct {
 	DownloadPathTemplate    string               `json:"download_path_template,omitempty"`
 	SearchRankSpec          string               `json:"search_rank_spec,omitempty"`
 	SearchRankCutoff        int                  `json:"search_rank_cutoff,omitempty"`
-	AutoBuddyOnDownload     config.AutoBuddyMode `json:"auto_buddy_on_download,omitempty" enum:",off,enqueue,complete"`
+	AutoBuddyOnDownload     config.AutoBuddyMode `json:"auto_buddy_on_download,omitempty" enum:"off,enqueue,complete"`
 	AutoBuddyNote           string               `json:"auto_buddy_note"`
 	RescanOnStartup         bool                 `json:"rescan_on_startup"`
 	AutoConnect             bool                 `json:"auto_connect"`
@@ -407,30 +407,30 @@ type SharesSummary struct {
 
 // RuntimeDiagnosticsDTO exposes daemon network, search, cache, and Go runtime metrics.
 type RuntimeDiagnosticsDTO struct {
-	State               string    `json:"state"`
-	ListenPort          uint16    `json:"listen_port"`
-	ActivePeers         int       `json:"active_peers"`
-	HasDistribParent    bool      `json:"has_distrib_parent"`
-	IsServerParent      bool      `json:"is_server_parent"`
-	DistribBranchLevel  int32     `json:"distrib_branch_level"`
-	DistribBranchRoot   string    `json:"distrib_branch_root,omitempty"`
-	DistribChildren     int       `json:"distrib_children"`
-	InboundQueriesPerS  float64   `json:"inbound_queries_per_sec"`
-	InboundQueriesTotal uint64    `json:"inbound_queries_total"`
-	InboundRepliesTotal uint64    `json:"inbound_replies_total"`
-	InboundDroppedTotal uint64    `json:"inbound_dropped_total"`
-	InboundSkippedTotal uint64    `json:"inbound_skipped_total"`
-	EventsDroppedTotal  uint64    `json:"events_dropped_total"`
-	SearchEvalQueue     int       `json:"search_eval_queue"`
-	SearchSendQueue     int       `json:"search_send_queue"`
-	SearchSessions      int       `json:"search_sessions"`
-	BrowseCacheUsers    int       `json:"browse_cache_users"`
-	BrowseCacheBytes    int64     `json:"browse_cache_bytes"`
-	WishlistIntervalSec int       `json:"wishlist_interval_sec"`
-	NextWishlistAt      time.Time `json:"next_wishlist_at,omitzero"`
-	LastScanDurationMs  int64     `json:"last_scan_duration_ms,omitempty"`
-	Goroutines          int       `json:"goroutines"`
-	HeapAllocBytes      uint64    `json:"heap_alloc_bytes"`
+	State               events.ConnState `json:"state" enum:"disconnected,connecting,handshaking,online,reconnecting,auth_failed,shutting_down,unknown"`
+	ListenPort          uint16           `json:"listen_port"`
+	ActivePeers         int              `json:"active_peers"`
+	HasDistribParent    bool             `json:"has_distrib_parent"`
+	IsServerParent      bool             `json:"is_server_parent"`
+	DistribBranchLevel  int32            `json:"distrib_branch_level"`
+	DistribBranchRoot   string           `json:"distrib_branch_root,omitempty"`
+	DistribChildren     int              `json:"distrib_children"`
+	InboundQueriesPerS  float64          `json:"inbound_queries_per_sec"`
+	InboundQueriesTotal uint64           `json:"inbound_queries_total"`
+	InboundRepliesTotal uint64           `json:"inbound_replies_total"`
+	InboundDroppedTotal uint64           `json:"inbound_dropped_total"`
+	InboundSkippedTotal uint64           `json:"inbound_skipped_total"`
+	EventsDroppedTotal  uint64           `json:"events_dropped_total"`
+	SearchEvalQueue     int              `json:"search_eval_queue"`
+	SearchSendQueue     int              `json:"search_send_queue"`
+	SearchSessions      int              `json:"search_sessions"`
+	BrowseCacheUsers    int              `json:"browse_cache_users"`
+	BrowseCacheBytes    int64            `json:"browse_cache_bytes"`
+	WishlistIntervalSec int              `json:"wishlist_interval_sec"`
+	NextWishlistAt      time.Time        `json:"next_wishlist_at,omitzero"`
+	LastScanDurationMs  int64            `json:"last_scan_duration_ms,omitempty"`
+	Goroutines          int              `json:"goroutines"`
+	HeapAllocBytes      uint64           `json:"heap_alloc_bytes"`
 }
 
 // SearchSessionDTO describes an outbound search session.
@@ -490,10 +490,10 @@ type SearchHitDTO struct {
 	Filename      string `json:"filename"`
 	Ext           string `json:"ext"`
 	Size          uint64 `json:"size"`
-	Duration      uint32 `json:"duration"`
-	Bitrate       uint32 `json:"bitrate"`
-	SampleRate    uint32 `json:"sample_rate"`
-	BitDepth      uint8  `json:"bit_depth"`
+	Duration      uint32 `json:"duration,omitempty"`
+	Bitrate       uint32 `json:"bitrate,omitempty"`
+	SampleRate    uint32 `json:"sample_rate,omitempty"`
+	BitDepth      uint8  `json:"bit_depth,omitempty"`
 	IsVBR         bool   `json:"is_vbr"`
 	IsPrivate     bool   `json:"is_private"`
 	IsPreferred   bool   `json:"is_preferred"`
@@ -532,9 +532,9 @@ type SearchFolderGroupDTO struct {
 	FileCount       int                   `json:"file_count"`
 	TotalSize       uint64                `json:"total_size"`
 	Ext             string                `json:"ext"`
-	Bitrate         uint32                `json:"bitrate"`
-	SampleRate      uint32                `json:"sample_rate"`
-	BitDepth        uint8                 `json:"bit_depth"`
+	Bitrate         uint32                `json:"bitrate,omitempty"`
+	SampleRate      uint32                `json:"sample_rate,omitempty"`
+	BitDepth        uint8                 `json:"bit_depth,omitempty"`
 	IsVBR           bool                  `json:"is_vbr"`
 	IsPrivate       bool                  `json:"is_private"`
 	HasLog          bool                  `json:"has_log"`
@@ -555,9 +555,9 @@ type SearchUserGroupDTO struct {
 	FileCount     int                    `json:"file_count"`
 	TotalSize     uint64                 `json:"total_size"`
 	Ext           string                 `json:"ext"`
-	Bitrate       uint32                 `json:"bitrate"`
-	SampleRate    uint32                 `json:"sample_rate"`
-	BitDepth      uint8                  `json:"bit_depth"`
+	Bitrate       uint32                 `json:"bitrate,omitempty"`
+	SampleRate    uint32                 `json:"sample_rate,omitempty"`
+	BitDepth      uint8                  `json:"bit_depth,omitempty"`
 	IsVBR         bool                   `json:"is_vbr"`
 	IsPreferred   bool                   `json:"is_preferred"`
 	Folders       []SearchFolderGroupDTO `json:"folders"`
@@ -572,7 +572,7 @@ type SearchGroupedResultsPage struct {
 	TotalFolders int                  `json:"total_folders"`
 	Offset       int                  `json:"offset"`
 	Limit        int                  `json:"limit"`
-	Users        []SearchUserGroupDTO `json:"users"`
+	Items        []SearchUserGroupDTO `json:"items"`
 }
 
 // WishlistDTO represents a saved wishlist query.
@@ -613,19 +613,19 @@ type SearchHistoryDTO struct {
 
 // RemoteFileDTO describes one file in a remote peer's browse tree.
 type RemoteFileDTO struct {
-	Name       string `json:"name"`
+	Filename   string `json:"filename"`
 	Ext        string `json:"ext"`
 	Size       uint64 `json:"size"`
-	Duration   uint32 `json:"duration"`
-	Bitrate    uint32 `json:"bitrate"`
-	SampleRate uint32 `json:"sample_rate"`
-	BitDepth   uint8  `json:"bit_depth"`
+	Duration   uint32 `json:"duration,omitempty"`
+	Bitrate    uint32 `json:"bitrate,omitempty"`
+	SampleRate uint32 `json:"sample_rate,omitempty"`
+	BitDepth   uint8  `json:"bit_depth,omitempty"`
 	IsVBR      bool   `json:"is_vbr"`
 }
 
 // BrowseFolderDTO groups remote files under a folder path.
 type BrowseFolderDTO struct {
-	Path      string          `json:"path"`
+	Dir       string          `json:"dir"`
 	IsPrivate bool            `json:"is_private"`
 	Files     []RemoteFileDTO `json:"files"`
 }
@@ -641,7 +641,7 @@ type BrowseTreeDTO struct {
 type BrowseChildrenDTO struct {
 	Username   string          `json:"username"`
 	FetchedAt  time.Time       `json:"fetched_at"`
-	Path       string          `json:"path"`
+	Dir        string          `json:"dir"`
 	Subfolders []string        `json:"subfolders"`
 	Files      []RemoteFileDTO `json:"files"`
 }
@@ -665,21 +665,21 @@ type CachedBrowseDTO struct {
 
 // BrowseSearchHitDTO pairs a matching file with its folder path inside a cached browse tree.
 type BrowseSearchHitDTO struct {
-	FolderPath string        `json:"folder_path"`
-	IsPrivate  bool          `json:"is_private"`
-	File       RemoteFileDTO `json:"file"`
+	Dir       string        `json:"dir"`
+	IsPrivate bool          `json:"is_private"`
+	File      RemoteFileDTO `json:"file"`
 }
 
 // BrowseSearchDTO contains search hits within a peer's cached browse tree.
 type BrowseSearchDTO struct {
 	Username string               `json:"username"`
 	Query    string               `json:"query"`
-	Matches  []BrowseSearchHitDTO `json:"matches"`
+	Items    []BrowseSearchHitDTO `json:"items"`
 }
 
 // DownloadFolderRequest requests downloading all or selected files in a remote folder.
 type DownloadFolderRequest struct {
-	FolderPath string   `json:"folder_path" minLength:"1"`
+	Dir        string   `json:"dir" minLength:"1"`
 	DestSubdir string   `json:"dest_subdir,omitempty" doc:"Optional relative subdirectory inside download_dir (e.g. staging/job-1); parent traversal and absolute paths are rejected."`
 	Recursive  bool     `json:"recursive,omitempty" doc:"Include nested subfolders when present in the cached browse tree."`
 	Exts       []string `json:"exts,omitempty" doc:"Optional extension allowlist (case-insensitive, leading dot optional), e.g. [\"flac\", \"cue\"]."`
@@ -790,7 +790,7 @@ type BrowseService interface {
 	GetFolder(ctx context.Context, username string, folderPath string) (BrowseFolderDTO, error)
 	SearchTree(ctx context.Context, username string, query string, limit int) (BrowseSearchDTO, error)
 	RefreshTree(ctx context.Context, username string) error
-	DownloadFolder(ctx context.Context, username string, req DownloadFolderRequest) ([]transfers.Snapshot, error)
+	DownloadFolder(ctx context.Context, username string, req DownloadFolderRequest) ([]transfers.TransferDTO, error)
 }
 
 // ChatService manages chatrooms, private messages, and FTS5 message search.

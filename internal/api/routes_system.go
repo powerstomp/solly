@@ -10,12 +10,6 @@ import (
 	"github.com/powerstomp/solly/internal/events"
 )
 
-type healthOutput struct {
-	Body struct {
-		Status string `json:"status"`
-	}
-}
-
 type statusOutput struct {
 	Body StatusSnapshot
 }
@@ -57,10 +51,8 @@ func registerSystemRoutes(api huma.API, deps Dependencies) {
 		Path:        "/healthz",
 		Summary:     "Daemon liveness probe",
 		Tags:        []string{"System"},
-	}, func(_ context.Context, _ *struct{}) (*healthOutput, error) {
-		out := &healthOutput{}
-		out.Body.Status = "ok"
-		return out, nil
+	}, func(_ context.Context, _ *struct{}) (*statusMessageOutput, error) {
+		return okStatus(), nil
 	})
 
 	huma.Register(api, huma.Operation{

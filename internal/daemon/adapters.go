@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"sync"
@@ -427,7 +428,11 @@ func (a transferNetAdapter) SendQueueUpload(ctx context.Context, username, virtP
 	if nm == nil {
 		return slsk.ErrNotConnected
 	}
-	return nm.SendPeer(ctx, username, &slsk.QueueUpload{FilePath: virtPath})
+	err := nm.SendPeer(ctx, username, &slsk.QueueUpload{FilePath: virtPath})
+	if errors.Is(err, slsk.ErrUserOffline) {
+		return fmt.Errorf("%w: %w", transfers.ErrUserOffline, err)
+	}
+	return err
 }
 
 func (a transferNetAdapter) SendPlaceInQueueRequest(ctx context.Context, username, virtPath string) error {
@@ -530,7 +535,7 @@ func (a searchEventAdapter) Publish(typ events.Type, payload any) {
 				prefMatches = sess.PreferredMatchCount(cfg.SearchRankSpec, cfg.SearchRankCutoff, a.d.policy.IsBuddy)
 			}
 			a.d.broker.Publish(typ, events.SearchUpdatedPayload{
-				SearchID:         ev.SessionID,
+				ID:               ev.SessionID,
 				WishlistID:       wID,
 				Mode:             mode,
 				Token:            ev.Token,

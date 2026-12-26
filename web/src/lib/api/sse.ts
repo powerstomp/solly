@@ -4,7 +4,6 @@ import type {
   ConfigUpdatedPayload,
   ConnStatusPayload,
   PeerDto,
-  PrivateMessagePayload,
   SearchUpdatedPayload,
   SharesSummary,
   TransferPayload,
@@ -18,7 +17,7 @@ export interface SseEventMap {
   'transfers.tick': TransfersTickPayload;
   'transfer.state': TransferPayload;
   'chat.message': ChatMessagePayload;
-  'pm.message': PrivateMessagePayload;
+  'pm.message': ChatMessagePayload;
   'shares.updated': SharesSummary;
   'browse.updated': BrowseUpdatedEvent;
   'peer.updated': PeerDto;

@@ -88,7 +88,7 @@
               class="badge badge-danger tabular-nums"
               title="{erroredTransfers} errored transfer{erroredTransfers === 1 ? '' : 's'}"
             >
-              !{erroredTransfers}
+              {erroredTransfers}
             </span>
           {:else if item.id === 'transfers' && activeDownloads + activeUploads > 0}
             <span

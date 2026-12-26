@@ -10,6 +10,7 @@
   import ClearableInput from '$lib/components/ClearableInput.svelte';
   import DataTable, { type TableColumn } from '$lib/components/DataTable.svelte';
   import EmptyState from '$lib/components/EmptyState.svelte';
+  import FilenameText from '$lib/components/FilenameText.svelte';
   import FileTypeIcon from '$lib/components/FileTypeIcon.svelte';
   import LoadingState from '$lib/components/LoadingState.svelte';
   import ModalDialog from '$lib/components/ModalDialog.svelte';
@@ -18,7 +19,7 @@
   import StatusBadge from '$lib/components/StatusBadge.svelte';
   import TransferGroupList from '$lib/components/transfers/TransferGroupList.svelte';
   import TransferProgress from '$lib/components/transfers/TransferProgress.svelte';
-  import type { Snapshot } from '$lib/api/generated/types.gen';
+  import type { TransferDto } from '$lib/api/generated/types.gen';
   import { uiPrefs } from '$lib/stores/preferences.svelte';
   import { isAllCompletedGroup, type TransferFolderGroup } from '$lib/stores/transferGrouping';
   import {
@@ -124,14 +125,14 @@
 
   let userGroups = $derived(groupTransfersByUserAndFolder(rows));
 
-  function itemProgressTone(t: Snapshot): 'ok' | 'danger' | 'warn' | 'accent' {
+  function itemProgressTone(t: TransferDto): 'ok' | 'danger' | 'warn' | 'accent' {
     if (t.state === 'completed') return 'ok';
     if (t.state === 'errored') return 'danger';
     if (t.state === 'paused') return 'warn';
     return 'accent';
   }
 
-  function formatTransferSpeedCell(t: Snapshot): string {
+  function formatTransferSpeedCell(t: TransferDto): string {
     if (t.state === 'transferring' && t.speed_bps > 0) {
       return formatSpeed(t.speed_bps);
     }
@@ -212,12 +213,12 @@
   );
 </script>
 
-{#snippet fileCell(t: Snapshot)}
+{#snippet fileCell(t: TransferDto)}
   {@const name = basenameVirtPath(t.virt_path)}
   <div class="file-cell" title={t.virt_path}>
     <div class="file-line">
       <FileTypeIcon {name} />
-      <span class="file-name">{name}</span>
+      <span class="file-name"><FilenameText {name} /></span>
     </div>
     {#if t.error}
       <span class="file-err" title={t.error}>{t.error}</span>
@@ -225,13 +226,13 @@
   </div>
 {/snippet}
 
-{#snippet userCell(t: Snapshot)}
+{#snippet userCell(t: TransferDto)}
   <button type="button" class="user-link" onclick={() => void userInfoModal.open(t.username)}>
     {t.username}
   </button>
 {/snippet}
 
-{#snippet stateCell(t: Snapshot)}
+{#snippet stateCell(t: TransferDto)}
   <StatusBadge
     kind="transfer"
     value={t.state}
@@ -239,7 +240,7 @@
   />
 {/snippet}
 
-{#snippet progressCell(t: Snapshot)}
+{#snippet progressCell(t: TransferDto)}
   {@const pct = formatPercent(t.bytes_done, t.size)}
   <TransferProgress
     {pct}
@@ -250,12 +251,12 @@
   />
 {/snippet}
 
-{#snippet speedCell(t: Snapshot)}
+{#snippet speedCell(t: TransferDto)}
   {@const label = formatTransferSpeedCell(t)}
   <span class="tabular-nums" class:muted={label === '—'}>{label}</span>
 {/snippet}
 
-{#snippet actionsCell(t: Snapshot)}
+{#snippet actionsCell(t: TransferDto)}
   {@const rowBusy = transfersStore.isBusy(t.id)}
   <span class="row-actions">
     {#if t.state === 'transferring' || t.state === 'queued'}
@@ -309,7 +310,7 @@
   </span>
 {/snippet}
 
-{#snippet transferMobileCard(t: Snapshot)}
+{#snippet transferMobileCard(t: TransferDto)}
   <div class="mc-top">
     <div class="mc-file">{@render fileCell(t)}</div>
     {@render stateCell(t)}
@@ -458,6 +459,18 @@
       <button
         type="button"
         class="btn btn-sm btn-ghost"
+        disabled={(stateCounts.errored ?? 0) === 0 ||
+          transfersStore.clearingKeys.has(`${tv.direction}:retry-errored`)}
+        onclick={() => transfersStore.retryErrored(tv.direction, userQuery)}
+      >
+        {#if transfersStore.clearingKeys.has(`${tv.direction}:retry-errored`)}
+          <span class="spin" aria-hidden="true"><LoaderCircle size={12} /></span>
+        {/if}
+        Retry errors
+      </button>
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost"
         disabled={(stateCounts.completed ?? 0) === 0 ||
           transfersStore.clearingKeys.has(`${tv.direction}:completed`)}
         onclick={() => transfersStore.clear(tv.direction, ['completed'], userQuery)}
@@ -523,7 +536,7 @@
         { key: 'progress', label: 'Progress', width: '24%', cell: progressCell },
         { key: 'speed', label: 'Speed', align: 'right', width: '10%', cell: speedCell },
         { key: 'actions', label: '', align: 'right', width: '80px', cell: actionsCell },
-      ] satisfies Array<TableColumn<Snapshot>>}
+      ] satisfies Array<TableColumn<TransferDto>>}
       emptyText="No {tv.direction}s matching filter"
     />
   {/if}
@@ -619,9 +632,8 @@
   }
 
   .file-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    display: inline-flex;
+    min-width: 0;
   }
 
   .file-err {

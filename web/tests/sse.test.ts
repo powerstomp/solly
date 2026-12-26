@@ -12,7 +12,7 @@ describe('SSE helpers', () => {
     const parsed = parseSsePayload(
       'search.updated',
       JSON.stringify({
-        search_id: 's1',
+        id: 's1',
         token: 7,
         mode: 'global',
         query: 'aphex',
@@ -24,7 +24,7 @@ describe('SSE helpers', () => {
       }),
     );
     expect(parsed).toEqual({
-      search_id: 's1',
+      id: 's1',
       token: 7,
       mode: 'global',
       query: 'aphex',

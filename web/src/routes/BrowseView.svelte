@@ -183,7 +183,7 @@
       const res = await unwrap(
         browseUserChildren({
           path: { username: user },
-          query: path ? { path } : undefined,
+          query: path ? { dir: path } : undefined,
         }),
       );
       if (activeUser !== user) return;
@@ -238,7 +238,7 @@
         browseUserChildren({
           path: { username: params.user },
           query: {
-            ...(params.path ? { path: params.path } : {}),
+            ...(params.path ? { dir: params.path } : {}),
             ...(refresh ? { refresh: true } : {}),
           },
           signal,
@@ -352,13 +352,13 @@
 
   async function downloadFile(file: RemoteFileDto): Promise<void> {
     if (!activeUser) return;
-    const key = `${currentPath}\0${file.name}`;
+    const key = `${currentPath}\0${file.filename}`;
     if (downloadingFiles.has(key)) return;
     downloadingFiles.add(key);
     try {
       await transfersStore.enqueue({
         username: activeUser,
-        virt_path: joinVirtPath(currentPath, file.name),
+        virt_path: joinVirtPath(currentPath, file.filename),
         size: file.size,
       });
     } finally {
@@ -368,13 +368,13 @@
 
   async function downloadMatchedFile(m: BrowseSearchHitDto): Promise<void> {
     if (!activeUser) return;
-    const key = `${m.folder_path}\0${m.file.name}`;
+    const key = `${m.dir}\0${m.file.filename}`;
     if (downloadingFiles.has(key)) return;
     downloadingFiles.add(key);
     try {
       await transfersStore.enqueue({
         username: activeUser,
-        virt_path: joinVirtPath(m.folder_path, m.file.name),
+        virt_path: joinVirtPath(m.dir, m.file.filename),
         size: m.file.size,
       });
     } finally {
@@ -389,7 +389,7 @@
       const res = await unwrap(
         downloadBrowseFolder({
           path: { username: activeUser },
-          body: { folder_path: folderPath, recursive: true },
+          body: { dir: folderPath, recursive: true },
         }),
       );
       await transfersStore.refreshDirection('download');
@@ -660,7 +660,7 @@
 
           <BrowseFilesPane
             {treeSearchQuery}
-            searchMatches={searchTreeRes.current?.matches ?? []}
+            searchMatches={searchTreeRes.current?.items ?? []}
             searchLoading={searchTreeRes.loading}
             searchError={searchTreeRes.error}
             {currentPath}

@@ -13,7 +13,7 @@
   import FolderGroupBlock from '$lib/components/FolderGroupBlock.svelte';
   import TransferProgress from '$lib/components/transfers/TransferProgress.svelte';
   import UserGroupCard from '$lib/components/UserGroupCard.svelte';
-  import type { Snapshot } from '$lib/api/generated/types.gen';
+  import type { TransferDto } from '$lib/api/generated/types.gen';
   import { router } from '$lib/stores/router.svelte';
   import type {
     TransferFolderGroup,
@@ -33,11 +33,11 @@
     onToggleUser: (username: string) => void;
     onToggleFolder: (fg: TransferFolderGroup) => void;
     onShowAllStates: () => void;
-    fileCell: Snippet<[Snapshot]>;
-    stateCell: Snippet<[Snapshot]>;
-    progressCell: Snippet<[Snapshot]>;
-    speedCell: Snippet<[Snapshot]>;
-    actionsCell: Snippet<[Snapshot]>;
+    fileCell: Snippet<[TransferDto]>;
+    stateCell: Snippet<[TransferDto]>;
+    progressCell: Snippet<[TransferDto]>;
+    speedCell: Snippet<[TransferDto]>;
+    actionsCell: Snippet<[TransferDto]>;
     scrollKey?: string;
   }
 
@@ -84,7 +84,10 @@
     return 'accent';
   }
 
-  function idsForStates(items: ReadonlyArray<Snapshot>, allowed: ReadonlyArray<string>): string[] {
+  function idsForStates(
+    items: ReadonlyArray<TransferDto>,
+    allowed: ReadonlyArray<string>,
+  ): string[] {
     return items.filter((t) => allowed.includes(t.state)).map((t) => t.id);
   }
 
@@ -146,7 +149,7 @@
           <span class="badge">{formatCountSummary(ug.counts)}</span>
           {#if ug.counts.errored > 0}
             <span class="badge badge-danger tabular-nums" title="Errored transfers for peer">
-              !{ug.counts.errored} error
+              {ug.counts.errored} error{ug.counts.errored === 1 ? '' : 's'}
             </span>
           {/if}
         {/snippet}
@@ -243,7 +246,7 @@
               <span class="badge">{formatCountSummary(fg.counts)}</span>
               {#if fg.counts.errored > 0}
                 <span class="badge badge-danger tabular-nums" title="Errored transfers in folder">
-                  !{fg.counts.errored} error
+                  {fg.counts.errored} error{fg.counts.errored === 1 ? '' : 's'}
                 </span>
               {/if}
             {/snippet}

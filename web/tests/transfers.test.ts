@@ -4,9 +4,9 @@ import {
   groupTransfersByUserAndFolder,
   isAllCompletedGroup,
 } from '../src/lib/stores/transferGrouping.ts';
-import type { Snapshot, TransferPayload } from '../src/lib/api/generated/types.gen.ts';
+import type { TransferDto, TransferPayload } from '../src/lib/api/generated/types.gen.ts';
 
-const baseSnap: Snapshot = {
+const baseSnap: TransferDto = {
   id: 't1',
   direction: 'download',
   state: 'queued',
@@ -34,7 +34,7 @@ describe('transfer store helpers', () => {
       bytes_done: 500,
       speed_bps: 125000,
       queue_pos: 0,
-      updated_at: 1796428800,
+      updated_at: '2026-12-05T00:00:00Z',
     };
 
     const next = patchTickPayloads([baseSnap], [tick]);
@@ -57,7 +57,7 @@ describe('transfer store helpers', () => {
   });
 
   test('groupTransfersByUserAndFolder aggregates user -> folder -> files in stable order', () => {
-    const list: Snapshot[] = [
+    const list: TransferDto[] = [
       {
         ...baseSnap,
         id: 'c1',

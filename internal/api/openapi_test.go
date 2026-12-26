@@ -63,10 +63,12 @@ func TestOpenAPISchemaInvariants(t *testing.T) {
 		}
 	}
 
-	for _, name := range []string{"Snapshot", "TransferPayload"} {
+	for _, name := range []string{"TransferDTO", "TransferPayload", "StatusSnapshot", "ConnStatusPayload", "RuntimeDiagnosticsDTO"} {
 		sc := doc.Components.Schemas[name]
-		if _, hasEnum := sc.Properties["direction"]["enum"]; !hasEnum {
-			t.Errorf("%s.direction missing enum", name)
+		if name == "TransferDTO" || name == "TransferPayload" {
+			if _, hasEnum := sc.Properties["direction"]["enum"]; !hasEnum {
+				t.Errorf("%s.direction missing enum", name)
+			}
 		}
 		if _, hasEnum := sc.Properties["state"]["enum"]; !hasEnum {
 			t.Errorf("%s.state missing enum", name)
@@ -89,6 +91,32 @@ func TestOpenAPISchemaInvariants(t *testing.T) {
 		if slices.Contains(sc.Required, field) {
 			t.Errorf("%s.%s should be optional (omitzero)", schemaName, field)
 		}
+	}
+
+	// Regression guards for unified OpenAPI / SSE contracts.
+	for _, removed := range []string{"PrivateMessagePayload", "HealthOutputBody", "Snapshot"} {
+		if _, exists := doc.Components.Schemas[removed]; exists {
+			t.Errorf("removed schema %s reappeared in OpenAPI", removed)
+		}
+	}
+	for _, schemaName := range []string{"SearchGroupedResultsPage", "BrowseSearchDTO"} {
+		if _, ok := doc.Components.Schemas[schemaName].Properties["items"]; !ok {
+			t.Errorf("%s missing unified items field", schemaName)
+		}
+	}
+	if _, ok := doc.Components.Schemas["RemoteFileDTO"].Properties["filename"]; !ok {
+		t.Errorf("RemoteFileDTO missing unified filename field")
+	}
+	for schemaName, field := range map[string]string{
+		"TransferPayload":    "updated_at",
+		"ChatMessagePayload": "timestamp",
+	} {
+		if gotType := doc.Components.Schemas[schemaName].Properties[field]["type"]; gotType != "string" {
+			t.Errorf("%s.%s type = %v, want string (RFC3339)", schemaName, field, gotType)
+		}
+	}
+	if _, ok := doc.Components.Schemas["SearchUpdatedPayload"].Properties["id"]; !ok {
+		t.Errorf("SearchUpdatedPayload missing unified id field")
 	}
 }
 

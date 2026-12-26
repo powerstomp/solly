@@ -649,7 +649,7 @@ func (s searchService) GroupedResults(_ context.Context, id string, q api.Search
 		TotalFolders: res.TotalFolders,
 		Offset:       res.Offset,
 		Limit:        res.Limit,
-		Users:        users,
+		Items:        users,
 	}, nil
 }
 
@@ -770,7 +770,7 @@ func (s searchService) UpsertWishlist(ctx context.Context, req api.CreateWishlis
 	if promotedSess != nil {
 		sum := promotedSess.Summary()
 		s.d.broker.Publish(events.TypeSearchUpdated, events.SearchUpdatedPayload{
-			SearchID:         sum.ID,
+			ID:               sum.ID,
 			WishlistID:       sum.WishlistID,
 			Mode:             searchModeName(sum.Mode),
 			Token:            sum.Token,
@@ -802,7 +802,7 @@ func (s searchService) DeleteWishlist(ctx context.Context, id string, demoteSess
 			dto := s.sessionDTO(newSess, cfg)
 			demoted = &dto
 			s.d.broker.Publish(events.TypeSearchUpdated, events.SearchUpdatedPayload{
-				SearchID:         dto.ID,
+				ID:               dto.ID,
 				WishlistID:       "",
 				Mode:             dto.Mode,
 				Token:            dto.Token,
@@ -818,7 +818,7 @@ func (s searchService) DeleteWishlist(ctx context.Context, id string, demoteSess
 			dto := s.sessionDTO(newSess, cfg)
 			demoted = &dto
 			s.d.broker.Publish(events.TypeSearchUpdated, events.SearchUpdatedPayload{
-				SearchID:         dto.ID,
+				ID:               dto.ID,
 				WishlistID:       "",
 				Mode:             dto.Mode,
 				Token:            dto.Token,
@@ -1013,7 +1013,7 @@ func toRemoteFileDTOs(files []browse.RemoteFile) []api.RemoteFileDTO {
 	out := make([]api.RemoteFileDTO, len(files))
 	for i, rf := range files {
 		out[i] = api.RemoteFileDTO{
-			Name:       rf.Name,
+			Filename:   rf.Name,
 			Ext:        rf.Ext,
 			Size:       rf.Size,
 			Duration:   rf.Duration,
@@ -1036,7 +1036,7 @@ func (s browseService) GetTree(ctx context.Context, username, pathFilter string,
 	dtoFolders := make([]api.BrowseFolderDTO, len(folders))
 	for i, f := range folders {
 		dtoFolders[i] = api.BrowseFolderDTO{
-			Path:      f.Path,
+			Dir:       f.Path,
 			IsPrivate: f.IsPrivate,
 			Files:     toRemoteFileDTOs(f.Files),
 		}
@@ -1057,7 +1057,7 @@ func (s browseService) GetChildren(ctx context.Context, username, parentPath str
 	return api.BrowseChildrenDTO{
 		Username:   tree.Username,
 		FetchedAt:  tree.FetchedAt,
-		Path:       parentPath,
+		Dir:        parentPath,
 		Subfolders: subfolders,
 		Files:      toRemoteFileDTOs(files),
 	}, nil
@@ -1118,7 +1118,7 @@ func (s browseService) GetFolder(ctx context.Context, username, folderPath strin
 	if tree, ok := s.d.browseMgr.Get(username); ok && tree != nil {
 		if folders := tree.ListFolders(folderPath, false); len(folders) > 0 {
 			return api.BrowseFolderDTO{
-				Path:      folders[0].Path,
+				Dir:       folders[0].Path,
 				IsPrivate: folders[0].IsPrivate,
 				Files:     toRemoteFileDTOs(folders[0].Files),
 			}, nil
@@ -1149,7 +1149,7 @@ func (s browseService) GetFolder(ctx context.Context, username, folderPath strin
 		return api.BrowseFolderDTO{}, api.ErrNotFound
 	}
 	return api.BrowseFolderDTO{
-		Path:      chosenPath,
+		Dir:       chosenPath,
 		IsPrivate: folders[0].IsPrivate,
 		Files:     toRemoteFileDTOs(merged),
 	}, nil
@@ -1164,10 +1164,10 @@ func (s browseService) SearchTree(_ context.Context, username, query string, lim
 	out := make([]api.BrowseSearchHitDTO, len(matches))
 	for i, m := range matches {
 		out[i] = api.BrowseSearchHitDTO{
-			FolderPath: m.FolderPath,
-			IsPrivate:  m.IsPrivate,
+			Dir:       m.FolderPath,
+			IsPrivate: m.IsPrivate,
 			File: api.RemoteFileDTO{
-				Name:       m.File.Name,
+				Filename:   m.File.Name,
 				Ext:        m.File.Ext,
 				Size:       m.File.Size,
 				Duration:   m.File.Duration,
@@ -1181,20 +1181,20 @@ func (s browseService) SearchTree(_ context.Context, username, query string, lim
 	return api.BrowseSearchDTO{
 		Username: tree.Username,
 		Query:    query,
-		Matches:  out,
+		Items:    out,
 	}, nil
 }
 
-func (s browseService) DownloadFolder(ctx context.Context, username string, req api.DownloadFolderRequest) ([]transfers.Snapshot, error) {
+func (s browseService) DownloadFolder(ctx context.Context, username string, req api.DownloadFolderRequest) ([]transfers.TransferDTO, error) {
 	var folders []browse.Folder
 	if tree, ok := s.d.browseMgr.Get(username); ok && tree != nil {
-		folders = tree.ListFolders(req.FolderPath, req.Recursive)
+		folders = tree.ListFolders(req.Dir, req.Recursive)
 	}
 
 	if len(folders) == 0 {
-		if !req.Recursive && req.FolderPath != "" {
+		if !req.Recursive && req.Dir != "" {
 			var err error
-			folders, err = s.fetchFolderContents(ctx, username, req.FolderPath)
+			folders, err = s.fetchFolderContents(ctx, username, req.Dir)
 			if err != nil {
 				return nil, err
 			}
@@ -1203,7 +1203,7 @@ func (s browseService) DownloadFolder(ctx context.Context, username string, req 
 			if err != nil {
 				return nil, err
 			}
-			folders = tree.ListFolders(req.FolderPath, req.Recursive)
+			folders = tree.ListFolders(req.Dir, req.Recursive)
 		}
 	}
 	if len(folders) == 0 {
@@ -1263,22 +1263,22 @@ func (s browseService) enqueueFolders(
 	username string,
 	folders []browse.Folder,
 	req api.DownloadFolderRequest,
-) ([]transfers.Snapshot, error) {
+) ([]transfers.TransferDTO, error) {
 	baseSubdir, err := dlpath.SanitizeSubdir(req.DestSubdir)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", api.ErrInvalidInput, err)
 	}
 	var fallbackRoot string
 	if baseSubdir == "" && req.Recursive {
-		fallbackRoot = dlpath.BuildVars(username, strings.TrimRight(req.FolderPath, `\/`)+"/x").Folder
+		fallbackRoot = dlpath.BuildVars(username, strings.TrimRight(req.Dir, `\/`)+"/x").Folder
 	}
 	extFilter := normalizeDownloadExtFilter(req.Exts)
 	fileFilter := normalizeDownloadFileFilter(req.Files)
-	out := make([]transfers.Snapshot, 0)
+	out := make([]transfers.TransferDTO, 0)
 	for _, folder := range folders {
 		destSubdir := baseSubdir
 		if req.Recursive {
-			if rel := relativeSubfolderPath(req.FolderPath, folder.Path); rel != "" {
+			if rel := relativeSubfolderPath(req.Dir, folder.Path); rel != "" {
 				if relSub, subErr := dlpath.SanitizeSubdir(rel); subErr == nil && relSub != "" {
 					root := destSubdir
 					if root == "" {
@@ -1396,11 +1396,12 @@ func (s chatService) SayRoom(ctx context.Context, room, body string) (api.ChatMe
 	}
 	s.d.broker.Publish(events.TypeChatMessage, events.ChatMessagePayload{
 		ID:         id,
-		Room:       room,
+		Kind:       events.ChatKindRoom,
+		Channel:    room,
 		Sender:     sender,
 		Body:       body,
 		IsOutgoing: true,
-		Timestamp:  now.Unix(),
+		Timestamp:  now,
 	})
 	return api.ChatMessageDTO{
 		ID:         id,
@@ -1448,13 +1449,14 @@ func (s chatService) SendPM(ctx context.Context, username, body string) (api.Cha
 	if err != nil {
 		return api.ChatMessageDTO{}, err
 	}
-	s.d.broker.Publish(events.TypePrivateMessage, events.PrivateMessagePayload{
+	s.d.broker.Publish(events.TypePrivateMessage, events.ChatMessagePayload{
 		ID:         id,
-		Peer:       username,
+		Kind:       events.ChatKindPM,
+		Channel:    username,
 		Sender:     sender,
 		Body:       body,
 		IsOutgoing: true,
-		Timestamp:  now.Unix(),
+		Timestamp:  now,
 	})
 	return api.ChatMessageDTO{
 		ID:         id,
@@ -1744,7 +1746,7 @@ func (s diagnosticsService) Runtime(_ context.Context) api.RuntimeDiagnosticsDTO
 
 	nowSec := time.Now().Unix()
 	return api.RuntimeDiagnosticsDTO{
-		State:               netStats.State.String(),
+		State:               events.ConnState(netStats.State.String()),
 		ListenPort:          netStats.ListenPort,
 		ActivePeers:         netStats.ActivePeers,
 		HasDistribParent:    netStats.HasDistribParent,

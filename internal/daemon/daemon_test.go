@@ -711,7 +711,7 @@ func TestBrowseDownloadFolderCachedAndOfflineError(t *testing.T) {
 
 	svc := browseService{d: d}
 	snaps, err := svc.DownloadFolder(ctx, "halofan", api.DownloadFolderRequest{
-		FolderPath: `Music\SA-002`,
+		Dir: `Music\SA-002`,
 	})
 	if err != nil {
 		t.Fatalf("DownloadFolder cached failed: %v", err)
@@ -730,22 +730,22 @@ func TestBrowseDownloadFolderCachedAndOfflineError(t *testing.T) {
 		},
 	}}))
 	flacOnly, err := svc.DownloadFolder(ctx, "mixedpeer", api.DownloadFolderRequest{
-		FolderPath: `Music\Mixed`,
-		Exts:       []string{"flac", "log"},
+		Dir:  `Music\Mixed`,
+		Exts: []string{"flac", "log"},
 	})
 	if err != nil || len(flacOnly) != 2 {
 		t.Fatalf("DownloadFolder with Exts filter = %d (%+v), err=%v; want 2", len(flacOnly), flacOnly, err)
 	}
 	exactFile, err := svc.DownloadFolder(ctx, "mixedpeer", api.DownloadFolderRequest{
-		FolderPath: `Music\Mixed`,
-		Files:      []string{"01.mp3"},
+		Dir:   `Music\Mixed`,
+		Files: []string{"01.mp3"},
 	})
 	if err != nil || len(exactFile) != 1 || !strings.HasSuffix(exactFile[0].VirtPath, "01.mp3") {
 		t.Fatalf("DownloadFolder with Files filter unexpected: %+v err=%v", exactFile, err)
 	}
 
 	if _, err := svc.DownloadFolder(ctx, "uncached_peer", api.DownloadFolderRequest{
-		FolderPath: `Music\Unknown`,
+		Dir: `Music\Unknown`,
 	}); !errors.Is(err, api.ErrUnavailable) {
 		t.Fatalf("expected ErrUnavailable when offline & uncached, got %v", err)
 	}
@@ -754,7 +754,7 @@ func TestBrowseDownloadFolderCachedAndOfflineError(t *testing.T) {
 	if cached := svc.ListCached(ctx); len(cached) == 0 {
 		t.Fatal("expected cached browse entries")
 	}
-	if srch, err := svc.SearchTree(ctx, "mixedpeer", "flac", 10); err != nil || len(srch.Matches) != 1 {
+	if srch, err := svc.SearchTree(ctx, "mixedpeer", "flac", 10); err != nil || len(srch.Items) != 1 {
 		t.Fatalf("SearchTree unexpected: %+v err=%v", srch, err)
 	}
 	if !svc.CloseCached(ctx, "mixedpeer") || svc.CloseCached(ctx, "mixedpeer") {
@@ -1251,8 +1251,8 @@ func TestWishlistPromoteDemoteAndNestedRecursiveDownload(t *testing.T) {
 
 	bsvc := browseService{d: d}
 	snaps, err := bsvc.DownloadFolder(ctx, "nestedpeer", api.DownloadFolderRequest{
-		FolderPath: `Music\Album`,
-		Recursive:  true,
+		Dir:       `Music\Album`,
+		Recursive: true,
 	})
 	if err != nil {
 		t.Fatalf("DownloadFolder recursive: %v", err)
@@ -1273,4 +1273,114 @@ func TestWishlistPromoteDemoteAndNestedRecursiveDownload(t *testing.T) {
 			t.Fatalf("missing expected nested output path %q in %+v", wantRel, gotLocal)
 		}
 	}
+}
+
+type stubOfflineSender struct {
+	transfers.PeerSender
+	mu      sync.Mutex
+	offline bool
+}
+
+func (s *stubOfflineSender) SendQueueUpload(_ context.Context, _, _ string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.offline {
+		return errors.Join(transfers.ErrUserOffline, slsk.ErrUserOffline)
+	}
+	return nil
+}
+
+func TestDaemonOfflinePeerWaitWatchAndBannedSearch(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Default()
+	cfg.ListenPort = 0
+	cfg.DataDir = filepath.Join(tmp, "data")
+	cfg.DownloadDir = filepath.Join(tmp, "dl")
+	cfg.IncompleteDir = filepath.Join(tmp, "inc")
+	cfg.AutoConnect = false
+	cfg.RescanOnStartup = false
+	cfg.Shares = []config.ShareDir{}
+
+	ctx := t.Context()
+	d, err := New(ctx, nil, filepath.Join(tmp, "config.json"), cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	d.Start(ctx, true, true)
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = d.Shutdown(shutCtx)
+	}()
+
+	// Outbound search responses from banned peers are ignored.
+	sess, err := d.searchMgr.StartSession("test album", search.ModeGlobal)
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	d.policy.UpdateFlags("badpeer", false, true, false)
+	handlers := d.slskHandlers()
+	handlers.OnFileSearchResponse("badpeer", &slsk.FileSearchResponse{
+		Token:       sess.Summary().Token,
+		PublicFiles: []slsk.SharedFile{{Path: `music\bad.flac`, Size: 123}},
+	})
+	handlers.OnFileSearchResponse("goodpeer", &slsk.FileSearchResponse{
+		Token:       sess.Summary().Token,
+		PublicFiles: []slsk.SharedFile{{Path: `music\good.flac`, Size: 456}},
+	})
+	if res := sess.QueryResults(search.QueryParams{Limit: 10}); len(res.Items) != 1 || res.Items[0].Username != "goodpeer" {
+		t.Fatalf("expected only goodpeer hit after ban filter, got %+v", res.Items)
+	}
+
+	// Offline peer pause -> WatchUser -> OnUserStatus(online) auto-resume.
+	watched := make(chan string, 2)
+	sender := &stubOfflineSender{offline: true}
+	d.transferMgr = transfers.NewManager(
+		transfers.WithConfig(transfersConfigFromApp(cfg)),
+		transfers.WithDependencies(transfers.Dependencies{
+			Broker: d.broker,
+			Sender: sender,
+			Policy: transferPolicyAdapter{d: d},
+			OnWatchUser: func(_ context.Context, username string) {
+				watched <- username
+			},
+		}),
+	)
+	d.transferMgr.SetOnline(ctx, true)
+
+	snap, err := d.transferMgr.EnqueueDownload(ctx, transfers.DownloadRequest{
+		Username: "offlinepeer",
+		VirtPath: `music\album\01.m4a`,
+		Size:     100,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueDownload: %v", err)
+	}
+	select {
+	case u := <-watched:
+		if u != "offlinepeer" {
+			t.Fatalf("watched %q, want offlinepeer", u)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for WatchUser callback")
+	}
+	if waiting := d.transferMgr.OfflineWaitingUsers(); len(waiting) != 1 || waiting[0] != "offlinepeer" {
+		t.Fatalf("OfflineWaitingUsers = %v, want [offlinepeer]", waiting)
+	}
+
+	sender.mu.Lock()
+	sender.offline = false
+	sender.mu.Unlock()
+	handlers.OnUserStatus(&slsk.GetUserStatus{Username: "offlinepeer", Status: slsk.StatusOnline})
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		got, _ := d.transferMgr.Get(snap.ID)
+		if got.State == transfers.StateQueued && got.Err == "" {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	got, _ := d.transferMgr.Get(snap.ID)
+	t.Fatalf("expected auto-resume after OnUserStatus(online), got %+v", got)
 }

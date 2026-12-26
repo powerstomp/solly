@@ -40,7 +40,7 @@ func TestBrokerPublishSubscribeLifecycle(t *testing.T) {
 		t.Fatalf("SubscriberCount() = %d, want 1", got)
 	}
 
-	b.Publish(TypeChatMessage, ChatMessagePayload{Room: "indie", Sender: "bob", Body: "hi"})
+	b.Publish(TypeChatMessage, ChatMessagePayload{Kind: ChatKindRoom, Channel: "indie", Sender: "bob", Body: "hi"})
 	ev2 = <-ch2
 	if ev2.ID != 2 || ev2.Type != TypeChatMessage {
 		t.Fatalf("unexpected second event: %+v", ev2)

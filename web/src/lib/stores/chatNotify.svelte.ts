@@ -26,11 +26,11 @@ class ChatNotifyStore {
     this.bound = true;
 
     sse.on('chat.message', (ev) => {
-      this.handleIncoming('room', ev.room, ev.sender, ev.body, ev.is_outgoing);
+      this.handleIncoming('room', ev.channel, ev.sender, ev.body, ev.is_outgoing);
     });
 
     sse.on('pm.message', (ev) => {
-      this.handleIncoming('pm', ev.peer, ev.sender, ev.body, ev.is_outgoing);
+      this.handleIncoming('pm', ev.channel, ev.sender, ev.body, ev.is_outgoing);
     });
   }
 
