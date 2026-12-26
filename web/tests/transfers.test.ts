@@ -50,10 +50,21 @@ describe('transfer store helpers', () => {
 
     const errored = patchTickPayloads(
       [{ ...baseSnap, error: 'old' }],
-      [{ ...tick, state: 'errored', error: 'UploadDenied' }],
+      [
+        {
+          ...tick,
+          state: 'errored',
+          error: 'UploadDenied',
+          updated_at: '2026-12-06T01:02:03Z',
+        },
+      ],
     );
     expect(errored[0]?.error).toBe('UploadDenied');
     expect(errored[0]?.state).toBe('errored');
+    expect(errored[0]?.updated_at).toBe('2026-12-06T01:02:03Z');
+
+    const emptyTs = patchTickPayloads([baseSnap], [{ ...tick, updated_at: '' }]);
+    expect(emptyTs[0]?.updated_at).toBe('2026-12-05T00:00:00Z');
   });
 
   test('groupTransfersByUserAndFolder aggregates user -> folder -> files in stable order', () => {

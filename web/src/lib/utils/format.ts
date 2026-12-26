@@ -192,3 +192,11 @@ export function folderLeaf(dir: string): string {
   const parts = dir.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? dir;
 }
+
+export function splitFilename(name: string): { stem: string; ext: string } {
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0 || dot >= name.length - 1 || name.length - dot > 10) {
+    return { stem: name, ext: '' };
+  }
+  return { stem: name.slice(0, dot), ext: name.slice(dot) };
+}

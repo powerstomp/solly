@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { splitFilename } from '$lib/utils/format';
+
   interface Props {
     name: string;
     class?: string;
@@ -6,13 +8,7 @@
 
   let { name, class: className = '' }: Props = $props();
 
-  let parts = $derived.by(() => {
-    const dot = name.lastIndexOf('.');
-    if (dot <= 0 || dot >= name.length - 1 || name.length - dot > 10) {
-      return { stem: name, ext: '' };
-    }
-    return { stem: name.slice(0, dot), ext: name.slice(dot) };
-  });
+  let parts = $derived(splitFilename(name));
 </script>
 
 <span class="fn-wrap {className}">

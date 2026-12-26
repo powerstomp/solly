@@ -52,5 +52,22 @@ describe('SSE helpers', () => {
       search_rank_spec: 'format:opus,slot',
       search_rank_cutoff: 2,
     });
+
+    const msg = {
+      id: 42,
+      kind: 'pm' as const,
+      channel: 'bob',
+      sender: 'bob',
+      body: 'hey',
+      is_outgoing: false,
+      timestamp: '2026-12-26T03:00:00Z',
+    };
+    expect(parseSsePayload('pm.message', JSON.stringify(msg))).toEqual(msg);
+    expect(
+      parseSsePayload(
+        'chat.message',
+        JSON.stringify({ ...msg, kind: 'room' as const, channel: 'indie' }),
+      ),
+    ).toEqual({ ...msg, kind: 'room' as const, channel: 'indie' });
   });
 });

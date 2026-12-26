@@ -15,6 +15,7 @@ import {
   formatPercent,
   formatRelativeTime,
   formatSpeed,
+  splitFilename,
 } from '../src/lib/utils/format.ts';
 
 describe('format utilities', () => {
@@ -86,6 +87,22 @@ describe('format utilities', () => {
     });
     expect(folderLeaf('music\\Miles Davis\\Kind of Blue')).toBe('Kind of Blue');
     expect(folderLeaf('single')).toBe('single');
+  });
+
+  test('splitFilename preserves short extensions and handles edge cases', () => {
+    expect(splitFilename('01 - Track Name.flac')).toEqual({
+      stem: '01 - Track Name',
+      ext: '.flac',
+    });
+    expect(splitFilename('無題.log')).toEqual({ stem: '無題', ext: '.log' });
+    expect(splitFilename('archive.tar.gz')).toEqual({ stem: 'archive.tar', ext: '.gz' });
+    expect(splitFilename('.gitignore')).toEqual({ stem: '.gitignore', ext: '' });
+    expect(splitFilename('noext')).toEqual({ stem: 'noext', ext: '' });
+    expect(splitFilename('trailing.')).toEqual({ stem: 'trailing.', ext: '' });
+    expect(splitFilename('song.verylongextension')).toEqual({
+      stem: 'song.verylongextension',
+      ext: '',
+    });
   });
 
   test('duration ms, interval, and countdown helpers format human units', () => {
