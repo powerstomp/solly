@@ -169,6 +169,7 @@ func TestNetManagerServerLoginAndReconnect(t *testing.T) {
 				case reconnCh <- struct{}{}:
 				default:
 				}
+			case StateDisconnected, StateConnecting, StateHandshaking, StateAuthFailed, StateShuttingDown:
 			}
 		},
 	})

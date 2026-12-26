@@ -574,6 +574,7 @@ func (sr *streamReader) readFileAttributes() (FileAttributes, error) {
 		case AttrBitDepth:
 			attrs.BitDepth = val
 			attrs.Present |= AttrPresentBitDepth
+		case AttrEncoder:
 		}
 	}
 	return attrs, nil

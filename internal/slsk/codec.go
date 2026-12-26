@@ -522,6 +522,8 @@ func (a FileAttributes) Has(attr FileAttribute) bool {
 		return a.Present&AttrPresentSampleRate != 0
 	case AttrBitDepth:
 		return a.Present&AttrPresentBitDepth != 0
+	case AttrEncoder:
+		return false
 	default:
 		return false
 	}
@@ -689,6 +691,7 @@ func (r *Reader) ReadFileAttributes() (FileAttributes, error) {
 		case AttrBitDepth:
 			attrs.BitDepth = val
 			attrs.Present |= AttrPresentBitDepth
+		case AttrEncoder:
 		}
 	}
 	return attrs, nil

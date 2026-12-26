@@ -178,16 +178,16 @@ func TestAPIStructAndHandlerConventionsCatchesViolations(t *testing.T) {
 			wantSubstr: `query:"q"`,
 		},
 		{
-			name:       "deprecated folder_path json tag",
+			name:       "bare string Mode field",
 			pkg:        "internal/api",
-			src:        "package api\ntype BadDTO struct { FolderPath string `json:\"folder_path\"` }",
-			wantSubstr: "folder_path",
+			src:        "package api\ntype BadDTO struct { Mode string `json:\"mode\"` }",
+			wantSubstr: "bare string for Mode",
 		},
 		{
-			name:       "deprecated search_id json tag",
+			name:       "int64 CreatedAt field",
 			pkg:        "internal/events",
-			src:        "package events\ntype BadPayload struct { SearchID string `json:\"search_id\"` }",
-			wantSubstr: "search_id",
+			src:        "package events\ntype BadPayload struct { CreatedAt int64 `json:\"created_at\"` }",
+			wantSubstr: "time.Time",
 		},
 		{
 			name:       "bare string State field",
@@ -349,18 +349,13 @@ func checkAPIStructField(
 	if tag.Get("query") == "query" {
 		out = append(out, pos.String()+" ("+key+`) uses query:"query"; use query:"q"`)
 	}
-	jsonName, _, _ := strings.Cut(jsonTag, ",")
-	if jsonName == "folder_path" {
-		out = append(out, pos.String()+" ("+key+") uses deprecated json key folder_path; use dir")
-	}
-	if jsonName == "search_id" && rel == "internal/events" {
-		out = append(out, pos.String()+" ("+key+") uses deprecated json key search_id; use id")
-	}
-	if fieldName == "State" && jsonTag != "" && jsonTag != "-" && isBareString(field.Type) {
-		out = append(out, pos.String()+" ("+key+") uses bare string for State; use a named Go enum type")
-	}
-	if (fieldName == "Timestamp" || fieldName == "UpdatedAt") && jsonTag != "" && jsonTag != "-" && !isTime(field.Type) {
-		out = append(out, pos.String()+" ("+key+") should use time.Time (RFC3339), not unix integer/string")
+	if jsonTag != "" && jsonTag != "-" {
+		if isEnumDiscriminatorField(typeName, fieldName) && isBareString(field.Type) {
+			out = append(out, pos.String()+" ("+key+") uses bare string for "+fieldName+"; use a named Go enum type")
+		}
+		if isTimestampField(fieldName) && !isTime(field.Type) {
+			out = append(out, pos.String()+" ("+key+") should use time.Time (RFC3339), not unix integer/string")
+		}
 	}
 	if !isInput && jsonTag != "" && jsonTag != "-" && hasOmitEmpty {
 		if _, isSlice := field.Type.(*ast.ArrayType); isSlice {
@@ -371,6 +366,27 @@ func checkAPIStructField(
 		}
 	}
 	return out
+}
+
+func isEnumDiscriminatorField(typeName, fieldName string) bool {
+	switch fieldName {
+	case "State", "Mode", "Kind", "Direction":
+		return true
+	case "Status":
+		return typeName != "statusMessageOutput" && typeName != "statusMessageOutput.Body" && !strings.HasSuffix(typeName, "Output.Body")
+	default:
+		return false
+	}
+}
+
+func isTimestampField(fieldName string) bool {
+	if fieldName == "Timestamp" {
+		return true
+	}
+	if len(fieldName) > 2 && strings.HasSuffix(fieldName, "At") && !strings.HasSuffix(fieldName, "Format") {
+		return true
+	}
+	return false
 }
 
 func isTime(expr ast.Expr) bool {

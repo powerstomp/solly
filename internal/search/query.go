@@ -504,6 +504,8 @@ func compareHitPair(snap *sessionSnapshot, field SortField, a Hit, pa Peer, b Hi
 		return compareFoldString(pa.Country, pb.Country)
 	case SortExt:
 		return strings.Compare(snap.extString(a.ExtID), snap.extString(b.ExtID))
+	case SortDefault, SortRank:
+		return 0
 	default:
 		return 0
 	}

@@ -62,7 +62,7 @@ func (m *Manager) EnqueueDownload(ctx context.Context, req DownloadRequest) (Tra
 		return snap, nil
 	}
 
-	now := time.Now()
+	now := time.Now().UTC()
 	m.nextSeq++
 	tr := &Transfer{
 		ID:        makeTransferID(DirDownload, req.Username, req.VirtPath),
@@ -186,6 +186,7 @@ func (m *Manager) failOrRetryDownloadLocked(tr *Transfer, err error, msg string)
 			})
 			return m.transitionLocked(tr, StateQueued, msg), ""
 		}
+	case dlFailErrored:
 	}
 	return m.transitionLocked(tr, StateErrored, msg), ""
 }
@@ -233,7 +234,7 @@ func (m *Manager) dispatchDownloadRequest(ctx context.Context, tr *Transfer) {
 	}
 	sender := m.deps.Sender
 	tr.Err = ""
-	tr.UpdatedAt = time.Now()
+	tr.UpdatedAt = time.Now().UTC()
 	username := tr.Username
 	virtPath := tr.VirtPath
 	m.mu.Unlock()

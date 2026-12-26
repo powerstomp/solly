@@ -1754,111 +1754,111 @@ func (s *failingQueueSender) callCount() int {
 }
 
 func TestDownloadOfflineWaitsAndResumesOnUserStatus(t *testing.T) {
-	ctx := context.Background()
-	watched := make(chan string, 2)
-	sender := &failingQueueSender{err: ErrUserOffline}
-	mgr := NewManager(
-		WithConfig(DefaultConfig()),
-		WithDependencies(Dependencies{
-			Sender: sender,
-			OnWatchUser: func(_ context.Context, username string) {
-				watched <- username
-			},
-		}),
-	)
-	mgr.SetOnline(ctx, true)
-	defer func() { _ = mgr.Close(ctx) }()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		watched := make(chan string, 2)
+		sender := &failingQueueSender{err: ErrUserOffline}
+		mgr := NewManager(
+			WithConfig(DefaultConfig()),
+			WithDependencies(Dependencies{
+				Sender: sender,
+				OnWatchUser: func(_ context.Context, username string) {
+					watched <- username
+				},
+			}),
+		)
+		mgr.SetOnline(ctx, true)
+		defer func() { _ = mgr.Close(ctx) }()
 
-	snap, err := mgr.EnqueueDownload(ctx, DownloadRequest{Username: "offlinepeer", VirtPath: `music\a.m4a`, Size: 100})
-	if err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case u := <-watched:
-		if u != "offlinepeer" {
-			t.Fatalf("watched %q, want offlinepeer", u)
+		snap, err := mgr.EnqueueDownload(ctx, DownloadRequest{Username: "offlinepeer", VirtPath: `music\a.m4a`, Size: 100})
+		if err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for OnWatchUser")
-	}
+		synctest.Wait()
 
-	got, ok := mgr.Get(snap.ID)
-	if !ok || got.State != StatePaused || got.Err != "user offline" {
-		t.Fatalf("expected paused/user offline, got %+v ok=%v", got, ok)
-	}
-	if waiting := mgr.OfflineWaitingUsers(); len(waiting) != 1 || waiting[0] != "offlinepeer" {
-		t.Fatalf("OfflineWaitingUsers = %v, want [offlinepeer]", waiting)
-	}
+		select {
+		case u := <-watched:
+			if u != "offlinepeer" {
+				t.Fatalf("watched %q, want offlinepeer", u)
+			}
+		default:
+			t.Fatal("expected OnWatchUser to be called")
+		}
 
-	// Peer comes back online -> auto-resumes via HandleUserStatus.
-	sender.mu.Lock()
-	sender.err = nil
-	sender.mu.Unlock()
-	mgr.HandleUserStatus(ctx, "offlinepeer", true)
+		got, ok := mgr.Get(snap.ID)
+		if !ok || got.State != StatePaused || got.Err != "user offline" {
+			t.Fatalf("expected paused/user offline, got %+v ok=%v", got, ok)
+		}
+		if waiting := mgr.OfflineWaitingUsers(); len(waiting) != 1 || waiting[0] != "offlinepeer" {
+			t.Fatalf("OfflineWaitingUsers = %v, want [offlinepeer]", waiting)
+		}
 
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
+		// Peer comes back online -> auto-resumes via HandleUserStatus.
+		sender.mu.Lock()
+		sender.err = nil
+		sender.mu.Unlock()
+		mgr.HandleUserStatus(ctx, "offlinepeer", true)
+		synctest.Wait()
+
 		got, _ = mgr.Get(snap.ID)
-		if got.State == StateQueued && got.Err == "" {
-			break
+		if got.State != StateQueued || got.Err != "" {
+			t.Fatalf("expected auto-resume to queued, got %+v", got)
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got.State != StateQueued || got.Err != "" {
-		t.Fatalf("expected auto-resume to queued, got %+v", got)
-	}
+	})
 }
 
 func TestDownloadTransientRetryBoundedAndTerminalNoRetry(t *testing.T) {
-	orig := downloadRetryBackoff
-	downloadRetryBackoff = []time.Duration{15 * time.Millisecond, 25 * time.Millisecond}
-	defer func() { downloadRetryBackoff = orig }()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		sender := &failingQueueSender{err: context.DeadlineExceeded}
+		mgr := NewManager(
+			WithConfig(DefaultConfig()),
+			WithDependencies(Dependencies{Sender: sender}),
+		)
+		mgr.SetOnline(ctx, true)
+		defer func() { _ = mgr.Close(ctx) }()
 
-	ctx := context.Background()
-	sender := &failingQueueSender{err: context.DeadlineExceeded}
-	mgr := NewManager(
-		WithConfig(DefaultConfig()),
-		WithDependencies(Dependencies{Sender: sender}),
-	)
-	mgr.SetOnline(ctx, true)
-	defer func() { _ = mgr.Close(ctx) }()
-
-	// Transient timeout retries twice (1 initial + 2 retries = 3 calls), then stops in StateErrored.
-	snap, err := mgr.EnqueueDownload(ctx, DownloadRequest{Username: "flaky", VirtPath: `music\b.flac`, Size: 100})
-	if err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		got, _ := mgr.Get(snap.ID)
-		if got.State == StateErrored {
-			break
+		// Transient timeout retries twice (15s, 60s -> 3 total calls), then stops in StateErrored.
+		snap, err := mgr.EnqueueDownload(ctx, DownloadRequest{Username: "flaky", VirtPath: `music\b.flac`, Size: 100})
+		if err != nil {
+			t.Fatal(err)
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	got, _ := mgr.Get(snap.ID)
-	if got.State != StateErrored || sender.callCount() != 3 {
-		t.Fatalf("transient retry got state=%s calls=%d, want errored/3", got.State, sender.callCount())
-	}
+		synctest.Wait()
+		if got, _ := mgr.Get(snap.ID); got.State != StateQueued || sender.callCount() != 1 {
+			t.Fatalf("after initial failure got state=%s calls=%d, want queued/1", got.State, sender.callCount())
+		}
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+		if got, _ := mgr.Get(snap.ID); got.State != StateQueued || sender.callCount() != 2 {
+			t.Fatalf("after first retry got state=%s calls=%d, want queued/2", got.State, sender.callCount())
+		}
+		time.Sleep(60 * time.Second)
+		synctest.Wait()
+		got, _ := mgr.Get(snap.ID)
+		if got.State != StateErrored || sender.callCount() != 3 {
+			t.Fatalf("transient retry got state=%s calls=%d, want errored/3", got.State, sender.callCount())
+		}
 
-	// Terminal reject (File not shared.) must go straight to StateErrored without retrying.
-	sender2 := &failingQueueSender{}
-	mgr2 := NewManager(
-		WithConfig(DefaultConfig()),
-		WithDependencies(Dependencies{Sender: sender2}),
-	)
-	mgr2.SetOnline(ctx, true)
-	defer func() { _ = mgr2.Close(ctx) }()
+		// Terminal reject (File not shared.) must go straight to StateErrored without retrying.
+		sender2 := &failingQueueSender{}
+		mgr2 := NewManager(
+			WithConfig(DefaultConfig()),
+			WithDependencies(Dependencies{Sender: sender2}),
+		)
+		mgr2.SetOnline(ctx, true)
+		defer func() { _ = mgr2.Close(ctx) }()
 
-	snap2, err := mgr2.EnqueueDownload(ctx, DownloadRequest{Username: "missing", VirtPath: `music\c.flac`, Size: 100})
-	if err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(15 * time.Millisecond)
-	mgr2.HandleUploadDenied(ctx, "missing", `music\c.flac`, ReasonFileNotShared)
-	time.Sleep(60 * time.Millisecond)
-	got2, _ := mgr2.Get(snap2.ID)
-	if got2.State != StateErrored || sender2.callCount() != 1 {
-		t.Fatalf("terminal reject got state=%s calls=%d, want errored/1", got2.State, sender2.callCount())
-	}
+		snap2, err := mgr2.EnqueueDownload(ctx, DownloadRequest{Username: "missing", VirtPath: `music\c.flac`, Size: 100})
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		mgr2.HandleUploadDenied(ctx, "missing", `music\c.flac`, ReasonFileNotShared)
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		got2, _ := mgr2.Get(snap2.ID)
+		if got2.State != StateErrored || sender2.callCount() != 1 {
+			t.Fatalf("terminal reject got state=%s calls=%d, want errored/1", got2.State, sender2.callCount())
+		}
+	})
 }

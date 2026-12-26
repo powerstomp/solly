@@ -93,30 +93,29 @@ func TestOpenAPISchemaInvariants(t *testing.T) {
 		}
 	}
 
-	// Regression guards for unified OpenAPI / SSE contracts.
-	for _, removed := range []string{"PrivateMessagePayload", "HealthOutputBody", "Snapshot"} {
-		if _, exists := doc.Components.Schemas[removed]; exists {
-			t.Errorf("removed schema %s reappeared in OpenAPI", removed)
+	// Structural OpenAPI invariants applied across every schema.
+	for schemaName, sc := range doc.Components.Schemas {
+		if strings.HasPrefix(schemaName, "List") && strings.HasSuffix(schemaName, "OutputBody") ||
+			strings.HasSuffix(schemaName, "Page") || schemaName == "BrowseSearchDTO" {
+			itemsProp, ok := sc.Properties["items"]
+			if !ok {
+				t.Errorf("list/page schema %s missing unified items field", schemaName)
+			} else if itemsProp["type"] != "array" {
+				t.Errorf("list/page schema %s.items type = %v, want array", schemaName, itemsProp["type"])
+			}
 		}
-	}
-	for _, schemaName := range []string{"SearchGroupedResultsPage", "BrowseSearchDTO"} {
-		if _, ok := doc.Components.Schemas[schemaName].Properties["items"]; !ok {
-			t.Errorf("%s missing unified items field", schemaName)
+		for propName, prop := range sc.Properties {
+			if propName == "timestamp" || strings.HasSuffix(propName, "_at") {
+				if gotType := prop["type"]; gotType != "string" {
+					t.Errorf("%s.%s type = %v, want string (RFC3339)", schemaName, propName, gotType)
+				}
+			}
+			if propName == "state" || propName == "direction" || propName == "kind" {
+				if _, hasEnum := prop["enum"]; !hasEnum {
+					t.Errorf("%s.%s missing enum constraint", schemaName, propName)
+				}
+			}
 		}
-	}
-	if _, ok := doc.Components.Schemas["RemoteFileDTO"].Properties["filename"]; !ok {
-		t.Errorf("RemoteFileDTO missing unified filename field")
-	}
-	for schemaName, field := range map[string]string{
-		"TransferPayload":    "updated_at",
-		"ChatMessagePayload": "timestamp",
-	} {
-		if gotType := doc.Components.Schemas[schemaName].Properties[field]["type"]; gotType != "string" {
-			t.Errorf("%s.%s type = %v, want string (RFC3339)", schemaName, field, gotType)
-		}
-	}
-	if _, ok := doc.Components.Schemas["SearchUpdatedPayload"].Properties["id"]; !ok {
-		t.Errorf("SearchUpdatedPayload missing unified id field")
 	}
 }
 

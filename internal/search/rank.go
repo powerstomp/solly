@@ -292,6 +292,7 @@ func (r compiledRanker) compareWithinFolder(snap *sessionSnapshot, a, b Hit) int
 			c = cmp.Compare(bitDepthRankTier(a.BitDepth, true), bitDepthRankTier(b.BitDepth, true))
 		case rankRuleBitDepth24:
 			c = cmp.Compare(bitDepthRankTier(a.BitDepth, false), bitDepthRankTier(b.BitDepth, false))
+		case rankRuleHasLog, rankRuleBuddy, rankRuleFreeSlot, rankRuleSpeed, rankRuleQueue:
 		}
 		if c != 0 {
 			return c

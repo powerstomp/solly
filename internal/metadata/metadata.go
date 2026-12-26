@@ -172,6 +172,7 @@ func Parse(r io.ReadSeeker, ext string, size int64) (AudioInfo, error) {
 		err error
 	)
 	switch kind {
+	case formatUnknown:
 	case formatID3OrAudio:
 		raw, err = parseID3Container(r, normExt, size)
 	case formatMPEG:

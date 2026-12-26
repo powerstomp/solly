@@ -373,6 +373,8 @@ func parseSearchMode(s events.SearchMode) search.Mode {
 		return search.ModeUser
 	case events.SearchModeWishlist:
 		return search.ModeWishlist
+	case events.SearchModeGlobal:
+		return search.ModeGlobal
 	default:
 		return search.ModeGlobal
 	}
@@ -385,6 +387,7 @@ func toSearchSessionDTO(sum search.SessionSummary, prefMatches int) api.SearchSe
 		room = sum.Target
 	case search.ModeUser:
 		username = sum.Target
+	case search.ModeGlobal, search.ModeBuddy, search.ModeWishlist:
 	}
 	return api.SearchSessionDTO{
 		ID:               sum.ID,
@@ -447,6 +450,7 @@ func (s searchService) StartSearch(ctx context.Context, req api.StartSearchReque
 		sess.SetTarget(req.Room)
 	case search.ModeUser:
 		sess.SetTarget(req.Username)
+	case search.ModeGlobal, search.ModeBuddy, search.ModeWishlist:
 	}
 
 	var sendErr error
@@ -457,7 +461,7 @@ func (s searchService) StartSearch(ctx context.Context, req api.StartSearchReque
 		sendErr = nm.SendServer(ctx, &slsk.UserSearch{Username: req.Username, Token: sess.Token, SearchTerm: sess.Query})
 	case search.ModeWishlist:
 		sendErr = nm.SendServer(ctx, &slsk.WishlistSearch{Token: sess.Token, SearchTerm: sess.Query})
-	default:
+	case search.ModeGlobal, search.ModeBuddy:
 		sendErr = nm.SendServer(ctx, &slsk.FileSearch{Token: sess.Token, SearchTerm: sess.Query})
 	}
 	if sendErr != nil {
@@ -1708,6 +1712,9 @@ func (s peerService) enrichPeer(rec store.PeerRecord) api.PeerDTO {
 			case slsk.StatusAway:
 				dto.Online = true
 				dto.Status = api.PeerStatusAway
+			case slsk.StatusOffline:
+				dto.Online = false
+				dto.Status = api.PeerStatusOffline
 			default:
 				dto.Online = false
 				dto.Status = api.PeerStatusOffline

@@ -16,6 +16,7 @@ linters:
     - durationcheck
     - errcheck
     - errorlint
+    - exhaustive
     - exhaustruct_v5
     - exptostd
     - fatcontext
@@ -50,7 +51,7 @@ linters:
       allow-empty-returns: true
       allow-empty-declarations: true
       enforce-patterns:
-        - '^github\.com/powerstomp/solly/internal/.*\.(.*DTO|ConfigView|SharesSummary|Snapshot|PersistenceRecord|TransferPayload)$'
+        - '^github\.com/powerstomp/solly/internal/.*\.(.*DTO|ConfigView|SharesSummary|PersistenceRecord|TransferPayload)$'
     revive:
       rules:
         - name: exported

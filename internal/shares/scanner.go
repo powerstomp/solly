@@ -928,6 +928,7 @@ func orderRoots(roots []ShareRoot) []ShareRoot {
 			pub = append(pub, r)
 		case PermBuddy:
 			bud = append(bud, r)
+		case PermBanned:
 		}
 	}
 	sortByPathLen := func(a, b ShareRoot) int {

@@ -772,7 +772,7 @@ func (m *Manager) transitionLocked(tr *Transfer, next State, errMsg string) tran
 	}
 	tr.State = next
 	tr.Err = errMsg
-	tr.UpdatedAt = time.Now()
+	tr.UpdatedAt = time.Now().UTC()
 
 	if next == StateQueued || next == StateTransferring {
 		m.live[tr.ID] = tr

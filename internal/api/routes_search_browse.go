@@ -50,6 +50,9 @@ func (p SearchFilterParams) toQuery(offset, limit int, dir SortDir) SearchResult
 		sortField = SearchSortRank
 	case SearchSortArrival, SearchSortNone:
 		sortField = ""
+	case SearchSortRank, SearchSortSize, SearchSortBitrate, SearchSortQuality,
+		SearchSortDuration, SearchSortFilename, SearchSortDir, SearchSortExt,
+		SearchSortUsername, SearchSortUser, SearchSortCountry, SearchSortSpeed, SearchSortQueue:
 	}
 	var slotPtr *bool
 	switch p.SlotAvailable {

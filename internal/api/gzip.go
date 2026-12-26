@@ -81,6 +81,7 @@ func (g *gzipResponseWriter) Write(p []byte) (int, error) {
 		return g.w.Write(p)
 	case stateGzip:
 		return g.gz.Write(p)
+	case stateUndecided:
 	}
 
 	if g.statusCode == 0 {
@@ -207,6 +208,8 @@ func (g *gzipResponseWriter) close() error {
 		if g.statusCode != 0 || len(g.buf) > 0 {
 			return g.commitPassThrough()
 		}
+		return nil
+	case statePassThrough:
 		return nil
 	case stateGzip:
 		if g.gz == nil {

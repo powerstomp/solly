@@ -349,6 +349,8 @@ func transferStatePriority(st State) int {
 		return 2
 	case StatePaused, StateErrored:
 		return 1
+	case StateCompleted:
+		return 0
 	default:
 		return 0
 	}

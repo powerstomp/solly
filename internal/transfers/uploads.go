@@ -119,7 +119,7 @@ func (m *Manager) validateUploadRequest(username, virtPath string) (allowed bool
 
 func (m *Manager) enqueueUpload(ctx context.Context, username, virtPath string, size uint64) {
 	m.mu.Lock()
-	now := time.Now()
+	now := time.Now().UTC()
 	key := Key{Dir: DirUpload, Username: username, VirtPath: virtPath}
 	tr, exists := m.byKey[key]
 	if !exists {
@@ -170,7 +170,7 @@ func (m *Manager) HandlePlaceInQueueRequest(ctx context.Context, username, virtP
 		return
 	}
 	place := m.computeQueuePositionLocked(tr)
-	tr.UpdatedAt = time.Now()
+	tr.UpdatedAt = time.Now().UTC()
 	ev := m.eventPayloadLocked(tr)
 	sender := m.deps.Sender
 	m.mu.Unlock()

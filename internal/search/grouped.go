@@ -359,6 +359,7 @@ func compareUserNodes(
 
 	var c int
 	switch field {
+	case SortDefault, SortRank:
 	case SortUser:
 		c = compareFoldString(pa.Username, pb.Username)
 	case SortCountry:
