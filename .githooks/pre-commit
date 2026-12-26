@@ -4,80 +4,53 @@ set -eu
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
-staged="$(git diff --cached --name-only --diff-filter=ACMR)"
-[ -n "$staged" ] || exit 0
+has_go="$(git diff --cached --name-only --diff-filter=ACMR -- '*.go')"
+has_web_fmt="$(git diff --cached --name-only --diff-filter=ACMR -- 'web/*.ts' 'web/*.svelte' 'web/*.js' 'web/*.mjs' 'web/*.json' 'web/*.css' 'web/*.html' ':!web/openapi.json' ':!web/src/lib/api/generated/')"
+has_web_lint="$(git diff --cached --name-only --diff-filter=ACMR -- 'web/*.ts' 'web/*.svelte' 'web/*.js' 'web/*.mjs' ':!web/src/lib/api/generated/')"
 
-nl="$(printf '\nx')"
-nl="${nl%x}"
-
-go_files=""
-web_fmt_files=""
-web_lint=0
-
-set -f
-IFS="$nl"
-for f in $staged; do
-	[ -n "$f" ] || continue
-	case "$f" in
-	*.go)
-		go_files="${go_files}${go_files:+$nl}${f}"
-		;;
-	esac
-	case "$f" in
-	web/openapi.json | web/src/lib/api/generated/*)
-		;;
-	web/*.ts | web/*.svelte | web/*.js | web/*.mjs | web/*.json | web/*.css | web/*.html)
-		rel="${f#web/}"
-		web_fmt_files="${web_fmt_files}${web_fmt_files:+$nl}${rel}"
-		;;
-	esac
-	case "$f" in
-	web/*.ts | web/*.svelte | web/*.js | web/*.mjs)
-		web_lint=1
-		;;
-	esac
-done
-set +f
-unset IFS
-
-if [ -z "$go_files" ] && [ -z "$web_fmt_files" ] && [ "$web_lint" -eq 0 ]; then
+if [ -z "$has_go" ] && [ -z "$has_web_fmt" ] && [ -z "$has_web_lint" ]; then
 	exit 0
+fi
+
+# Refuse partial staging on Go files so re-staging cannot pull in unstaged hunks.
+if [ -n "$has_go" ]; then
+	git diff --cached --name-only -z --diff-filter=ACMR -- '*.go' |
+		xargs -0 sh -c '
+			rc=0
+			for f do
+				if ! git diff --quiet -- "$f"; then
+					echo "[pre-commit] $f has both staged and unstaged changes; stage or stash the rest first" >&2
+					rc=1
+				fi
+			done
+			exit "$rc"
+		' _
 fi
 
 go_pid=""
 web_pid=""
 status=0
 
-# Run Go formatting and Web format/lint in parallel; re-stage sequentially after both finish
-# so two git add calls never race on .git/index.lock.
-if [ -n "$go_files" ]; then
+# Run Go formatting and Web format/lint in parallel.
+# Re-stage Go files only after both jobs finish so bun fmt --staged and git add
+# never contend on .git/index.lock.
+if [ -n "$has_go" ]; then
 	(
-		set -f
-		IFS="$nl"
-		# shellcheck disable=SC2086
-		set -- $go_files
-		set +f
-		unset IFS
-		echo "[pre-commit] golangci-lint fmt ($# file(s))"
-		golangci-lint fmt -- "$@"
+		echo "[pre-commit] golangci-lint fmt"
+		git diff --cached --name-only -z --diff-filter=ACMR -- '*.go' |
+			xargs -0 golangci-lint fmt --
 	) &
 	go_pid=$!
 fi
 
-if [ -n "$web_fmt_files" ] || [ "$web_lint" -eq 1 ]; then
+if [ -n "$has_web_fmt" ] || [ -n "$has_web_lint" ]; then
 	(
 		cd web
-		if [ -n "$web_fmt_files" ]; then
-			set -f
-			IFS="$nl"
-			# shellcheck disable=SC2086
-			set -- $web_fmt_files
-			set +f
-			unset IFS
-			echo "[pre-commit] bun fmt ($# file(s))"
-			bun fmt --no-script -- "$@"
+		if [ -n "$has_web_fmt" ]; then
+			echo "[pre-commit] bun fmt --staged"
+			bun fmt --no-script --staged
 		fi
-		if [ "$web_lint" -eq 1 ]; then
+		if [ -n "$has_web_lint" ]; then
 			echo "[pre-commit] bun run lint"
 			bun run lint
 		fi
@@ -96,27 +69,7 @@ if [ "$status" -ne 0 ]; then
 	exit "$status"
 fi
 
-restage=""
-if [ -n "$go_files" ]; then
-	restage="$go_files"
-fi
-if [ -n "$web_fmt_files" ]; then
-	set -f
-	IFS="$nl"
-	for rel in $web_fmt_files; do
-		[ -n "$rel" ] || continue
-		restage="${restage}${restage:+$nl}web/${rel}"
-	done
-	set +f
-	unset IFS
-fi
-
-if [ -n "$restage" ]; then
-	set -f
-	IFS="$nl"
-	# shellcheck disable=SC2086
-	set -- $restage
-	set +f
-	unset IFS
-	git add -- "$@"
+if [ -n "$has_go" ]; then
+	git diff --cached --name-only -z --diff-filter=ACMR -- '*.go' |
+		xargs -0 git add --
 fi
