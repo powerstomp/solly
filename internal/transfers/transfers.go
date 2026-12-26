@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"slices"
@@ -1221,7 +1222,14 @@ func (m *Manager) emitTick(now time.Time) {
 				if done >= tr.lastTickBytes {
 					delta = done - tr.lastTickBytes
 				}
-				bps := uint64(float64(delta) / dt)
+				inst := float64(delta) / dt
+				var bps uint64
+				if prev := tr.SpeedBps.Load(); prev == 0 {
+					bps = uint64(inst)
+				} else {
+					alpha := 1 - math.Exp(-dt/3.0)
+					bps = uint64(float64(prev)*(1-alpha) + inst*alpha)
+				}
 				tr.SpeedBps.Store(bps)
 				tr.lastTickBytes = done
 				tr.lastTickAt = now
