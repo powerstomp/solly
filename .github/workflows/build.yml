@@ -15,14 +15,12 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
-  build:
-    name: Test & Build Binaries
+  verify:
+    name: Verify Web, Test & Lint
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
@@ -44,6 +42,14 @@ jobs:
           bun run verify
           bun run build
 
+      - name: Upload Web UI dist
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
@@ -58,9 +64,47 @@ jobs:
         with:
           version: v2.16.0
 
-      - name: Build Linux and Windows binaries
+  build:
+    name: Build (${{ matrix.os }}/${{ matrix.arch }})
+    needs: verify
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            arch: amd64
+            ext: ""
+          - os: linux
+            arch: arm64
+            ext: ""
+          - os: windows
+            arch: amd64
+            ext: ".exe"
+          - os: windows
+            arch: arm64
+            ext: ".exe"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download Web UI dist
+        uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Build binary
         env:
           CGO_ENABLED: "0"
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
         run: |
           mkdir -p dist
           commit="$(git rev-parse --short=7 HEAD)"
@@ -73,26 +117,16 @@ jobs:
             snapshot="true"
           fi
           ldflags="-s -w -X github.com/powerstomp/solly/internal/buildinfo.Version=${version} -X github.com/powerstomp/solly/internal/buildinfo.Commit=${commit} -X github.com/powerstomp/solly/internal/buildinfo.Snapshot=${snapshot}"
-          echo "Building solly version=${version} commit=${commit} snapshot=${snapshot}"
-          for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
-            os="${target%/*}"
-            arch="${target#*/}"
-            ext=""
-            if [ "$os" = "windows" ]; then
-              ext=".exe"
-            fi
-            echo "Building solly-${os}-${arch}${ext}..."
-            GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="$ldflags" \
-              -o "dist/solly-${os}-${arch}${ext}" ./cmd/solly
-          done
-          (cd dist && sha256sum solly-* > SHA256SUMS.txt)
-          ls -lh dist
+          out="dist/solly-${GOOS}-${GOARCH}${{ matrix.ext }}"
+          echo "Building ${out} version=${version} commit=${commit} snapshot=${snapshot}"
+          go build -trimpath -ldflags="$ldflags" -o "$out" ./cmd/solly
+          ls -lh "$out"
 
-      - name: Upload build artifacts
+      - name: Upload build artifact
         uses: actions/upload-artifact@v7
         with:
-          name: solly-binaries
-          path: dist/*
+          name: solly-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/solly-*
           if-no-files-found: error
           retention-days: 14
 
@@ -107,8 +141,15 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
-          name: solly-binaries
+          pattern: solly-*
+          merge-multiple: true
           path: dist
+
+      - name: Generate checksums
+        working-directory: dist
+        run: |
+          sha256sum solly-* > SHA256SUMS.txt
+          ls -lh
 
       - name: Publish release
         env:
