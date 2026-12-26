@@ -358,7 +358,7 @@ func scanFolderCompanions(snap *sessionSnapshot, requireExts []string, needLog b
 			continue
 		}
 		ext := snap.extString(h.ExtID)
-		if needLog && ext == "log" {
+		if needLog && ext == "log" && !isNonRipLog(snap.nameBytes(h)) {
 			idx.flags[h.FolderID] |= compFlagHasLog
 		}
 		if idx.hasReq {
@@ -368,6 +368,30 @@ func scanFolderCompanions(snap *sessionSnapshot, requireExts []string, needLog b
 		}
 	}
 	return idx
+}
+
+func isNonRipLog(name []byte) bool {
+	lower := strings.ToLower(string(name))
+	switch lower {
+	case "audiochecker.log", "aucdtect.log", "foo_dr.log", "dr.log", "dr14.log",
+		"spek.log", "replaygain.log", "beets.log", "verify.log", "integrity.log",
+		"shntool.log", "debug.log", "error.log", "download.log":
+		return true
+	}
+	for _, tok := range []string{
+		"audiochecker",
+		"aucdtect",
+		"fakin_the_funk",
+		"fakinthefunk",
+		"lossless_audio_checker",
+		"foo_dr",
+		"spek_",
+	} {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return false
 }
 
 func (idx *folderCompanionIndex) folderHasLog(folderID uint32) bool {

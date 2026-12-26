@@ -311,3 +311,45 @@ func TestSearchLossyBitrateBeatsSpeedAndCutoffHighlights(t *testing.T) {
 		t.Fatalf("expected PreferredMatchCount=0 when cutoff=0, got %d", prefOff)
 	}
 }
+
+func TestSearchIgnoresNonRipLogsForHasLog(t *testing.T) {
+	mgr := search.NewManager()
+	sess, err := mgr.StartSession("dreaming", search.ModeGlobal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sess.AddResponse(search.PeerResponse{
+		Username:      "fake_log_fast",
+		UploadSpeed:   5_000_000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Music\Dreaming\01.flac`, Size: 30_000_000, BitDepth: 16, SampleRate: 44100},
+			{VirtPath: `Music\Dreaming\audiochecker.log`, Size: 800},
+			{VirtPath: `Music\Dreaming\foo_dr.log`, Size: 1200},
+		},
+	})
+	sess.AddResponse(search.PeerResponse{
+		Username:      "real_log_slower",
+		UploadSpeed:   1_000_000,
+		SlotAvailable: true,
+		Files: []search.ResponseFile{
+			{VirtPath: `Music\Dreaming\01.flac`, Size: 30_000_000, BitDepth: 16, SampleRate: 44100},
+			{VirtPath: `Music\Dreaming\Dreaming.log`, Size: 4_000},
+		},
+	})
+
+	res := sess.QueryGroupedResults(search.QueryParams{
+		Sort:  search.SortRank,
+		Limit: 10,
+	})
+	if len(res.Users) != 2 {
+		t.Fatalf("got %d users, want 2", len(res.Users))
+	}
+	if res.Users[0].Username != "real_log_slower" || !res.Users[0].Folders[0].HasLog {
+		t.Fatalf("expected real_log_slower (Dreaming.log) ranked first with HasLog=true, got %+v", res.Users[0])
+	}
+	if res.Users[1].Username != "fake_log_fast" || res.Users[1].Folders[0].HasLog {
+		t.Fatalf("expected fake_log_fast with HasLog=false, got %+v", res.Users[1])
+	}
+}
