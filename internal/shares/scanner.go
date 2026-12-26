@@ -5,6 +5,7 @@ import (
 	"hash/fnv"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -72,6 +73,9 @@ type ScanOptions struct {
 	// If nil, DefaultShareFilters() is used; pass an empty non-nil slice to disable filtering.
 	Filters       []string
 	IncludeHidden bool
+	// FS optionally overrides OS filesystem traversal for share roots.
+	// When nil, each root is traversed via os.DirFS(root.RealPath).
+	FS fs.FS
 }
 
 // DefaultShareFilters returns the default nicotine-plus share exclusion patterns.
@@ -177,7 +181,14 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 			continue
 		}
 		cleanReal := filepath.Clean(root.RealPath)
-		info, err := os.Stat(cleanReal)
+		rootFS := opts.FS
+		rootFSPath := "."
+		if rootFS == nil {
+			rootFS = os.DirFS(cleanReal)
+		} else {
+			rootFSPath = toFSRelPath(root.RealPath)
+		}
+		info, err := fs.Stat(rootFS, rootFSPath)
 		if err != nil || !info.IsDir() {
 			allEnabledRootsScanned = false
 			continue
@@ -208,6 +219,8 @@ func (s *Scanner) Scan(ctx context.Context, opts ScanOptions) (*ShareCatalog, er
 		futureRoots := collectFutureRoots(orderedRoots[rootIdx+1:], claimedRoots)
 		scannedFolders, visitedFuture, err := walkRootParallel(
 			ctx,
+			rootFS,
+			rootFSPath,
 			cleanReal,
 			vName,
 			opts.IncludeHidden,
@@ -523,6 +536,7 @@ type scannedFolder struct {
 }
 
 type dirWork struct {
+	fsPath   string
 	realPath string
 	virtPath string
 }
@@ -624,9 +638,19 @@ func (s *shardedDirSet) contains(path string) bool {
 	return ok
 }
 
+func toFSRelPath(realPath string) string {
+	rel := path.Clean(strings.ReplaceAll(realPath, `\`, `/`))
+	rel = strings.TrimPrefix(rel, "/")
+	if rel == "" {
+		return "."
+	}
+	return rel
+}
+
 func walkRootParallel(
 	ctx context.Context,
-	rootReal, rootVirt string,
+	rootFS fs.FS,
+	rootFSPath, rootReal, rootVirt string,
 	includeHidden bool,
 	fileRe, folderRe *regexp.Regexp,
 	claimedRoots map[string]struct{},
@@ -636,7 +660,7 @@ func walkRootParallel(
 	if workers < 1 {
 		workers = 1
 	}
-	q := newWalkQueue(dirWork{realPath: rootReal, virtPath: rootVirt})
+	q := newWalkQueue(dirWork{fsPath: rootFSPath, realPath: rootReal, virtPath: rootVirt})
 	stopCancel := context.AfterFunc(ctx, q.close)
 	defer stopCancel()
 
@@ -655,7 +679,7 @@ func walkRootParallel(
 				var subdirs []dirWork
 				_, seenClaimed := claimedRoots[cur.realPath]
 				if !seenClaimed && visited.markVisited(cur.realPath) {
-					sf, subs := scanSingleDir(cur, includeHidden, fileRe, folderRe, claimedRoots)
+					sf, subs := scanSingleDir(rootFS, cur, includeHidden, fileRe, folderRe, claimedRoots)
 					subdirs = subs
 					local = append(local, sf)
 				}
@@ -773,13 +797,14 @@ func escapeVirtSegment(s string) string {
 }
 
 func scanSingleDir(
+	rootFS fs.FS,
 	cur dirWork,
 	includeHidden bool,
 	fileRe, folderRe *regexp.Regexp,
 	claimedRoots map[string]struct{},
 ) (scannedFolder, []dirWork) {
 	sf := scannedFolder{virtPath: cur.virtPath}
-	entries, err := os.ReadDir(cur.realPath)
+	entries, err := fs.ReadDir(rootFS, cur.fsPath)
 	if err != nil {
 		return sf, nil
 	}
@@ -816,7 +841,7 @@ func scanSingleDir(
 			if _, claimed := claimedRoots[childReal]; claimed {
 				continue
 			}
-			subdirs = append(subdirs, dirWork{realPath: childReal, virtPath: virtChild})
+			subdirs = append(subdirs, dirWork{fsPath: path.Join(cur.fsPath, name), realPath: childReal, virtPath: virtChild})
 			continue
 		}
 		if typ != 0 && !typ.IsRegular() {
@@ -841,7 +866,7 @@ func scanSingleDir(
 			if _, claimed := claimedRoots[childReal]; claimed {
 				continue
 			}
-			subdirs = append(subdirs, dirWork{realPath: childReal, virtPath: virtChild})
+			subdirs = append(subdirs, dirWork{fsPath: path.Join(cur.fsPath, name), realPath: childReal, virtPath: virtChild})
 			continue
 		}
 		if !entryInfo.Mode().IsRegular() {

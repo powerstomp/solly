@@ -67,6 +67,9 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o solly ./cmd/solly
 ### Development & Verification
 
 ```sh
+# Enable repository git hooks (pre-commit autofix/lint, pre-push lint/tests)
+git config core.hooksPath .githooks
+
 # Frontend formatting, typecheck, lint, and unit tests
 cd web && bun run verify
 

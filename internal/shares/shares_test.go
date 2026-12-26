@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/powerstomp/solly/internal/shares"
@@ -814,19 +815,17 @@ func (p *cancelAfterCallsParser) ParseAudio(path string) (shares.AudioMeta, erro
 }
 
 func TestChunkedMetadataCheckpointingAcrossCancel(t *testing.T) {
-	tmp := t.TempDir()
-	pubDir := filepath.Join(tmp, "music")
+	const (
+		pubDir     = "music"
+		totalFiles = 2600
+	)
 	artistDir := filepath.Join(pubDir, "Artist")
-	if err := os.MkdirAll(artistDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	const totalFiles = 2600
+	mapFS := make(fstest.MapFS, totalFiles)
 	baseParser := newMockParser()
 	for i := range totalFiles {
-		p := filepath.Join(artistDir, fmt.Sprintf("%04d.flac", i))
-		writeTestFile(t, p, []byte("x"))
-		baseParser.meta[p] = shares.AudioMeta{Bitrate: 1000, Flags: shares.FlagLossless}
+		name := fmt.Sprintf("%04d.flac", i)
+		mapFS[pubDir+"/Artist/"+name] = &fstest.MapFile{Data: []byte("x")}
+		baseParser.meta[filepath.Join(artistDir, name)] = shares.AudioMeta{Bitrate: 1000, Flags: shares.FlagLossless}
 	}
 
 	cache := &checkpointTrackingCache{
@@ -844,6 +843,7 @@ func TestChunkedMetadataCheckpointingAcrossCancel(t *testing.T) {
 	opts := shares.ScanOptions{
 		Roots:   []shares.ShareRoot{{VirtualName: "Music", RealPath: pubDir, Tier: shares.PermPublic}},
 		Filters: []string{},
+		FS:      mapFS,
 	}
 
 	_, err := shares.NewScanner(cache, cancelParser).Scan(ctx, opts)

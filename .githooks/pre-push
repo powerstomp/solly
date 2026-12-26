@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+status=0
+
+echo "[pre-push] running golangci-lint, go test, and web tests in parallel..."
+
+golangci-lint run &
+lint_pid=$!
+
+go test ./... &
+gotest_pid=$!
+
+(cd web && bun test) &
+webtest_pid=$!
+
+wait "$lint_pid" || status=1
+wait "$gotest_pid" || status=1
+wait "$webtest_pid" || status=1
+
+exit "$status"

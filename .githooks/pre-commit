@@ -1,0 +1,122 @@
+#!/bin/sh
+set -eu
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+staged="$(git diff --cached --name-only --diff-filter=ACMR)"
+[ -n "$staged" ] || exit 0
+
+nl="$(printf '\nx')"
+nl="${nl%x}"
+
+go_files=""
+web_fmt_files=""
+web_lint=0
+
+set -f
+IFS="$nl"
+for f in $staged; do
+	[ -n "$f" ] || continue
+	case "$f" in
+	*.go)
+		go_files="${go_files}${go_files:+$nl}${f}"
+		;;
+	esac
+	case "$f" in
+	web/openapi.json | web/src/lib/api/generated/*)
+		;;
+	web/*.ts | web/*.svelte | web/*.js | web/*.mjs | web/*.json | web/*.css | web/*.html)
+		rel="${f#web/}"
+		web_fmt_files="${web_fmt_files}${web_fmt_files:+$nl}${rel}"
+		;;
+	esac
+	case "$f" in
+	web/*.ts | web/*.svelte | web/*.js | web/*.mjs)
+		web_lint=1
+		;;
+	esac
+done
+set +f
+unset IFS
+
+if [ -z "$go_files" ] && [ -z "$web_fmt_files" ] && [ "$web_lint" -eq 0 ]; then
+	exit 0
+fi
+
+go_pid=""
+web_pid=""
+status=0
+
+# Run Go formatting and Web format/lint in parallel; re-stage sequentially after both finish
+# so two git add calls never race on .git/index.lock.
+if [ -n "$go_files" ]; then
+	(
+		set -f
+		IFS="$nl"
+		# shellcheck disable=SC2086
+		set -- $go_files
+		set +f
+		unset IFS
+		echo "[pre-commit] golangci-lint fmt ($# file(s))"
+		golangci-lint fmt -- "$@"
+	) &
+	go_pid=$!
+fi
+
+if [ -n "$web_fmt_files" ] || [ "$web_lint" -eq 1 ]; then
+	(
+		cd web
+		if [ -n "$web_fmt_files" ]; then
+			set -f
+			IFS="$nl"
+			# shellcheck disable=SC2086
+			set -- $web_fmt_files
+			set +f
+			unset IFS
+			echo "[pre-commit] bun fmt ($# file(s))"
+			bun fmt --no-script -- "$@"
+		fi
+		if [ "$web_lint" -eq 1 ]; then
+			echo "[pre-commit] bun run lint"
+			bun run lint
+		fi
+	) &
+	web_pid=$!
+fi
+
+if [ -n "$go_pid" ]; then
+	wait "$go_pid" || status=1
+fi
+if [ -n "$web_pid" ]; then
+	wait "$web_pid" || status=1
+fi
+
+if [ "$status" -ne 0 ]; then
+	exit "$status"
+fi
+
+restage=""
+if [ -n "$go_files" ]; then
+	restage="$go_files"
+fi
+if [ -n "$web_fmt_files" ]; then
+	set -f
+	IFS="$nl"
+	for rel in $web_fmt_files; do
+		[ -n "$rel" ] || continue
+		restage="${restage}${restage:+$nl}web/${rel}"
+	done
+	set +f
+	unset IFS
+fi
+
+if [ -n "$restage" ]; then
+	set -f
+	IFS="$nl"
+	# shellcheck disable=SC2086
+	set -- $restage
+	set +f
+	unset IFS
+	git add -- "$@"
+fi
